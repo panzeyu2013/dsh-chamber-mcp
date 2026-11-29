@@ -38,8 +38,9 @@ export interface ToolViewHost {
 }
 
 /**
- * Registered-view cap. One server may legally list up to `MAX_SYNC_TOOLS`
- * (2000) tools, and the keyed dispatch projects the slot's whole entry list on
+ * Registered-view cap. One server may legally list up to its capture cap
+ * (default 2000, `maxSyncTools` up to 10000) of tools, and the keyed dispatch
+ * projects the slot's whole entry list on
  * every rendered row (`entriesOfSlot` is computed per call, not memoized), so
  * the row lane registers at most this many names and leaves the rest on the
  * shipped generic row.

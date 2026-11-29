@@ -50,9 +50,12 @@ import {
   MCP_SCOPE_ACTION_PATH,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
+  type HostFleetView,
+  type HostServerView,
   type RuntimeActionRequest,
   type RuntimeActionResult,
   type RuntimeAuthorizeResult,
+  type RuntimeProbeOptions,
   type RuntimeStatusView,
   type RuntimeTestResult,
   type ServerRuntimeView,
@@ -75,8 +78,11 @@ export type {
   RuntimeAuthorizationView,
   RuntimeAuthorizeResult,
   RuntimeErrorCode,
+  HostFleetView,
+  HostServerView,
   RuntimeErrorView,
   RuntimePhase,
+  RuntimeProbeOptions,
   RuntimeStatusView,
   RuntimeTestResult,
   RuntimeToolEntry,
@@ -95,6 +101,8 @@ export interface RuntimeSnapshot {
   phase: 'loading' | 'ready' | 'unavailable' | 'error'
   at?: number
   servers: Readonly<Record<string, ServerRuntimeView>>
+  /** Official-plane ledger (full views only; absent on single-server refreshes). */
+  host?: HostFleetView
   /** Host-fixed fallback message of the last failed refresh (never upstream text). */
   error?: string
 }
@@ -110,6 +118,8 @@ export interface RuntimeRefreshOptions {
    * snapshot exactly as it was (the detail renders its own error).
    */
   server?: string
+  /** Background long-poll wait in seconds (1..25); ignored by per-server passes. */
+  wait?: number
 }
 
 /** Observable runtime store + the actions the views call (see module docs). */
@@ -122,7 +132,7 @@ export interface RuntimeStore {
   /** POST connect/disconnect/restart; resolves to the post-action projection. */
   act(name: string, action: 'connect' | 'disconnect' | 'restart'): Promise<RuntimeActionResult>
   /** POST the read-only probe; resolves to the fixed probe result. */
-  test(name: string): Promise<RuntimeTestResult>
+  test(name: string, probe?: RuntimeProbeOptions): Promise<RuntimeTestResult>
   /** Start one browser authorization attempt and return its token-free view. */
   authorize(name: string): Promise<RuntimeAuthorizeResult>
   /** Cancel one attempt by its opaque id (stale ids are ignored host-side). */
@@ -168,6 +178,142 @@ interface Envelope<T> {
 }
 
 const EMPTY: RuntimeSnapshot = Object.freeze({ phase: 'loading', servers: Object.freeze({}) }) as RuntimeSnapshot
+
+const HOST_PHASES: ReadonlySet<string> = new Set([
+  'connected',
+  'connecting',
+  'reconnecting',
+  'waiting-credentials',
+  'waiting-authorization',
+  'failed',
+  'stopped',
+  'disabled',
+  'unknown',
+])
+
+const AUTH_PHASES: ReadonlySet<string> = new Set([
+  'starting',
+  'waiting-browser',
+  'exchanging',
+  'committing',
+  'authorized',
+  'cancelled',
+  'failed',
+])
+
+const AUTH_REASONS: ReadonlySet<string> = new Set(['missing', 'expired', 'binding', 'rejected', 'scope'])
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+/** Validate one plugin status row; an unknown/new phase is skipped, never rendered. */
+function isServerRow(value: unknown): value is ServerRuntimeView {
+  if (!isRecord(value)) return false
+  if (typeof value.name !== 'string' || value.name === '') return false
+  if (typeof value.phase !== 'string' || !HOST_PHASES.has(value.phase)) return false
+  if (typeof value.configured !== 'boolean') return false
+  for (const key of ['attempts', 'maxAttempts', 'toolCount', 'nextRetryAt', 'syncedAt', 'connectedAt'] as const) {
+    const raw = value[key]
+    if (raw !== undefined && !isFiniteNumber(raw)) return false
+  }
+  if (value.authReason !== undefined && (typeof value.authReason !== 'string' || !AUTH_REASONS.has(value.authReason))) {
+    return false
+  }
+  if (value.error !== undefined && (!isRecord(value.error) || typeof value.error.code !== 'string')) return false
+  return true
+}
+
+/** Validate one official-plane row BEFORE it can reach a render path. */
+function isHostRow(value: unknown): value is HostServerView {
+  if (!isRecord(value)) return false
+  if (typeof value.name !== 'string' || value.name === '') return false
+  if (typeof value.configured !== 'boolean') return false
+  if (typeof value.phase !== 'string' || !HOST_PHASES.has(value.phase)) return false
+  for (const key of ['toolCount', 'attempts', 'maxAttempts', 'nextRetryAt', 'connectedAt'] as const) {
+    const raw = value[key]
+    if (raw !== undefined && !isFiniteNumber(raw)) return false
+  }
+  if (value.authReason !== undefined && (typeof value.authReason !== 'string' || !AUTH_REASONS.has(value.authReason))) return false
+  if (
+    value.authorizationPhase !== undefined &&
+    (typeof value.authorizationPhase !== 'string' || !AUTH_PHASES.has(value.authorizationPhase))
+  ) {
+    return false
+  }
+  if (value.error !== undefined) {
+    if (!isRecord(value.error) || typeof value.error.code !== 'string') return false
+  }
+  return true
+}
+
+/** Project one validated row onto the fixed wire fields (never copy extras). */
+function projectHostRow(row: HostServerView): HostServerView {
+  return {
+    name: row.name,
+    configured: row.configured,
+    phase: row.phase,
+    ...(row.toolCount === undefined ? {} : { toolCount: row.toolCount }),
+    ...(row.attempts === undefined ? {} : { attempts: row.attempts }),
+    ...(row.maxAttempts === undefined ? {} : { maxAttempts: row.maxAttempts }),
+    ...(row.nextRetryAt === undefined ? {} : { nextRetryAt: row.nextRetryAt }),
+    ...(row.connectedAt === undefined ? {} : { connectedAt: row.connectedAt }),
+    ...(row.authReason === undefined ? {} : { authReason: row.authReason }),
+    ...(row.authorizationPhase === undefined ? {} : { authorizationPhase: row.authorizationPhase }),
+    ...(row.error === undefined ? {} : { error: { code: row.error.code } }),
+  }
+}
+
+/**
+ * Normalize the optional official-plane ledger. A missing ledger is `absent`;
+ * a malformed top-level shape (or an all-malformed non-empty ledger) becomes
+ * `{available:false,reason:'error'}`; individual malformed rows are skipped so
+ * one bad official row cannot hide a healthy fleet. This also caps at 200 and
+ * de-duplicates names, mirroring the host projection.
+ */
+function normalizeHost(value: unknown, at: number): HostFleetView {
+  const unavailable = (reason: 'absent' | 'error'): HostFleetView => ({
+    v: 1,
+    at,
+    available: false,
+    reason,
+    servers: [],
+    truncated: false,
+    total: 0,
+  })
+  if (value === undefined) return unavailable('absent')
+  if (!isRecord(value) || typeof value.available !== 'boolean' || !Array.isArray(value.servers)) {
+    return unavailable('error')
+  }
+  const servers: HostServerView[] = []
+  const seen = new Set<string>()
+  let malformed = 0
+  for (const row of value.servers) {
+    if (!isHostRow(row) || seen.has(row.name)) {
+      malformed += 1
+      continue
+    }
+    if (servers.length >= 200) continue
+    seen.add(row.name)
+    servers.push(projectHostRow(row))
+  }
+  // Keep a healthy fleet usable; only an all-malformed non-empty ledger is a
+  // projection failure. The host itself degrades one row at a time.
+  if (malformed > 0 && servers.length === 0) return unavailable('error')
+  return {
+    v: 1,
+    at: isFiniteNumber(value.at) ? value.at : at,
+    available: value.available,
+    ...(value.reason === 'absent' || value.reason === 'error' ? { reason: value.reason } : {}),
+    servers,
+    truncated: value.truncated === true,
+    total: isFiniteNumber(value.total) ? value.total : servers.length,
+  }
+}
 
 /** Store construction options (fetch is injectable for tests). */
 export interface RuntimeStoreOptions {
@@ -468,6 +614,10 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
   let snapshot: RuntimeSnapshot = EMPTY
   /** The full pass in flight, if any (deduped as before). */
   let fullInFlight: Promise<void> | undefined
+  /** Abort controller of the pending background long-poll, if any. */
+  let waitAbort: AbortController | undefined
+  /** False after a full response without `waited:true`: stop offering wait. */
+  let waitSupported = true
   /** A full refresh asked for while one was in flight: one trailing pass. */
   let trailing = false
   /**
@@ -684,6 +834,16 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     // generation: its answer must not be published (the instance on screen may
     // have changed with it).
     const generation = baseGeneration
+    const requestedWait = refreshOptions?.wait ?? 0
+    const waitSeconds = waitSupported ? requestedWait : 0
+    if (waitSeconds <= 0) {
+      // An immediate pass (mount/action/detail) must never be delayed by a
+      // pending background long-poll: cancel it and let the trailing pass run.
+      if (waitAbort !== undefined) {
+        waitAbort.abort()
+        waitAbort = undefined
+      }
+    }
     if (fullInFlight !== undefined) {
       // An action's post-action refresh must not be absorbed by a poll that was
       // already in flight when the click landed.
@@ -691,17 +851,29 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
       return fullInFlight
     }
     if (refreshOptions?.silent !== true && snapshot.phase !== 'ready') publish({ ...snapshot, phase: 'loading' })
+    const controller = waitSeconds > 0 ? new AbortController() : undefined
+    if (controller !== undefined) waitAbort = controller
+    const path = waitSeconds > 0 ? RUNTIME_STATUS_PATH + '?wait=' + String(waitSeconds) : RUNTIME_STATUS_PATH
     const run = (async () => {
       try {
-        const value = await call<RuntimeStatusView>(RUNTIME_STATUS_PATH)
+        const value = await call<RuntimeStatusView>(path, controller === undefined ? undefined : { signal: controller.signal })
         if (generation !== baseGeneration) return
         const servers: Record<string, ServerRuntimeView> = {}
-        for (const server of value.servers) servers[server.name] = server
-        publish({ phase: 'ready', at: value.at, servers })
+        for (const server of value.servers) {
+          if (!isServerRow(server)) continue
+          servers[server.name] = server
+        }
+        if (requestedWait > 0) waitSupported = value.waited === true
+        publish({ phase: 'ready', at: value.at, servers, host: normalizeHost(value.host, value.at) })
       } catch (error) {
         // A failure learned against the PREVIOUS connection generation must not
-        // paint the new one (its bases may be fine).
+        // paint the new one (its bases may be fine). An abort is a deliberate
+        // cancellation (immediate refresh/action/reset), never a failure.
         if (generation !== baseGeneration) return
+        if (controller?.signal.aborted === true) return
+        // A wait-path failure may mean the route/host does not support wait:
+        // stop offering it and let the caller's backoff + plain GET take over.
+        if (requestedWait > 0) waitSupported = false
         const runtimeError =
           error instanceof RuntimeCallError ? error : new RuntimeCallError('error', String(error))
         publish({
@@ -715,6 +887,7 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     try {
       await run
     } finally {
+      if (waitAbort === controller) waitAbort = undefined
       if (fullInFlight === run) fullInFlight = undefined
       if (trailing) {
         trailing = false
@@ -786,6 +959,11 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     // request that never settles would hold the panel on loading forever). The
     // passes' own finally blocks use identity checks, so they cannot clear the
     // fresh ones.
+    waitAbort?.abort()
+    waitAbort = undefined
+    // A new connection generation may support wait again (a host/route upgrade,
+    // or a transient proxy failure that has since cleared).
+    waitSupported = true
     serverInFlight.clear()
     fullInFlight = undefined
     deadBases.clear()
@@ -825,8 +1003,12 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     act(name, action) {
       return callAction<RuntimeActionResult>({ action, server: name })
     },
-    test(name) {
-      return callAction<RuntimeTestResult>({ action: 'test', server: name })
+    test(name, probe) {
+      return callAction<RuntimeTestResult>({
+        action: 'test',
+        server: name,
+        ...(probe === undefined ? {} : { probe }),
+      })
     },
     authorize(name) {
       // The host answers the attempt view (with the authorization URL while

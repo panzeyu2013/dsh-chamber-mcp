@@ -34,6 +34,7 @@ import {
   setServerDisabled,
   templateFor,
   templatedValuesOf,
+  transportExtrasOf,
   validateDoc,
   type McpScopeDoc,
   type ServerDef,
@@ -384,6 +385,29 @@ describe('model defaults parity with the installed alpha.2 packages', () => {
     expect(SERVER_DEFAULTS.toolLoading).toBe('eager')
     expect(SERVER_DEFAULTS.catalogDescriptionMaxLength).toBe(160)
     expect(Object.isFrozen(RECONNECT_DEFAULTS)).toBe(true)
+  })
+})
+
+describe('canonicalDoc cross-transport fields', () => {
+  it('identifies raw fields that are not valid for the row transport', () => {
+    const stdioRaw = { serverName: 'a', transport: 'stdio', command: 'node', url: 'https://example.test/mcp' }
+    expect(transportExtrasOf(stdioRaw)).toEqual(['url'])
+    expect(validateDoc(canonicalDoc({ servers: [stdioRaw] }))).toEqual([])
+    const httpRaw = { serverName: 'b', transport: 'streamable-http', url: 'https://example.test/mcp', command: 'node' }
+    expect(transportExtrasOf(httpRaw)).toEqual(['command'])
+    expect(validateDoc(canonicalDoc({ servers: [httpRaw] }))).toEqual([])
+  })
+})
+
+describe('canonicalDoc custom capture cap', () => {
+  it('preserves maxSyncTools and validates its 1..10000 range', () => {
+    const doc = canonicalDoc({
+      servers: [{ serverName: 'a', transport: 'stdio', command: 'x', maxSyncTools: 5_000 }],
+    })
+    expect(doc.servers[0]?.maxSyncTools).toBe(5_000)
+    expect(validateDoc(doc)).toEqual([])
+    expect(validateDoc({ ...doc, servers: [{ ...doc.servers[0]!, maxSyncTools: 0 }] }).join('; ')).toMatch(/maxSyncTools/)
+    expect(validateDoc({ ...doc, servers: [{ ...doc.servers[0]!, maxSyncTools: 10_001 }] }).join('; ')).toMatch(/maxSyncTools/)
   })
 })
 

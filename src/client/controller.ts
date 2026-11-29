@@ -37,6 +37,7 @@ import {
   setDisabledKey,
   setServerDisabled,
   templateFor,
+  transportExtrasOf,
   validateDoc,
   type McpScopeDoc,
   type ServerDef,
@@ -107,6 +108,7 @@ function comparableServerDef(def: ServerDef): Record<string, unknown> | undefine
     closeTimeoutMs: row.closeTimeoutMs ?? SERVER_DEFAULTS.closeTimeoutMs,
     reconnect: { ...RECONNECT_DEFAULTS, ...(row.reconnect ?? {}) },
     toolLoading: row.toolLoading ?? SERVER_DEFAULTS.toolLoading,
+    maxSyncTools: row.maxSyncTools ?? 2_000,
     // The read-compat-only fields (maxInstructionBytes / catalogDescriptionMaxLength
     // / failOnStartupError / expandTemplates) are deliberately NOT compared: the
     // editor never writes them (import strips them with a warning), so comparing
@@ -336,11 +338,12 @@ function orphanedRefs(prev: McpScopeDoc, next: McpScopeDoc): string[] {
 export function buildSaveOps(
   prev: McpScopeDoc,
   next: McpScopeDoc,
+  forceServers = false,
 ): { ops: SettingsPathOpView[]; unsetRefs: string[] } {
   const from = normalizeDoc(prev)
   const to = normalizeDoc(next)
   const ops: SettingsPathOpView[] = []
-  if (!serversEqual(from.servers, to.servers)) {
+  if (forceServers || !serversEqual(from.servers, to.servers)) {
     ops.push({ op: 'set', path: ['servers'], value: to.servers as unknown as JsonValue })
   }
   ops.push(...diffOverrides(from, to))
@@ -393,7 +396,9 @@ export type SaveOutcome =
   | { ok: true }
   | {
       ok: false
-      reason: 'invalid' | 'conflict' | 'save-failed' | 'secret-write-failed'
+      reason: 'invalid' | 'conflict' | 'save-failed' | 'secret-write-failed' | 'transport'
+      /** Transport-incompatible field names for a `transport` refusal. */
+      fields?: string[]
       refs?: string[]
       /** Refs this attempt overwrote (had a stored value before) whose new
        * literal remains stored although the document write was refused —
@@ -412,6 +417,8 @@ export function failureKey(failure: SaveFailure): SettingsKey {
       return 'error.secretWriteFailed'
     case 'save-failed':
       return 'error.saveFailed'
+    case 'transport':
+      return 'error.transportFields'
     case 'invalid':
       return 'error.unexpected'
   }
@@ -419,7 +426,9 @@ export function failureKey(failure: SaveFailure): SettingsKey {
 
 /** Interpolation params for the failed-outcome message, when it has any. */
 export function failureParams(failure: SaveFailure): Record<string, string> | undefined {
-  return failure.reason === 'secret-write-failed' ? { refs: (failure.refs ?? []).join(', ') } : undefined
+  if (failure.reason === 'secret-write-failed') return { refs: (failure.refs ?? []).join(', ') }
+  if (failure.reason === 'transport') return { fields: (failure.fields ?? []).join(', ') }
+  return undefined
 }
 
 /** Minimal structural translate seat (compatible with the injected `t`). */
@@ -740,6 +749,8 @@ export class McpScopeController {
     if (!base.doc.servers.some((server) => server.serverName === oldServerName)) {
       return { ok: false, reason: 'conflict' }
     }
+    const extras = transportExtrasOf(input.server)
+    if (extras.length > 0) return { ok: false, reason: 'transport', fields: extras }
     const renamed = input.server.serverName !== oldServerName
     const servers = base.doc.servers.map((server) => (server.serverName === oldServerName ? input.server : server))
     const overrides = renamed
@@ -758,7 +769,10 @@ export class McpScopeController {
       input.enabled === undefined
         ? carried
         : setDisabledKey(carried, input.server.serverName, input.enabled === false)
-    return this.submitPlan(base, { servers, overrides, disabled }, input.secrets)
+    // Force the servers array write even if the canonical rows compare equal:
+    // this is the write that STRIPS raw cross-transport extras the canonical
+    // comparison intentionally ignores, repairing the edited row.
+    return this.submitPlan(base, { servers, overrides, disabled }, input.secrets, true)
   }
 
   /** Remove one server; credentials orphaned by the removal are cleared. */
@@ -970,6 +984,7 @@ export class McpScopeController {
     base: McpStoreSnapshot,
     next: McpScopeDoc,
     secrets: readonly SecretWrite[],
+    forceServers = false,
   ): Promise<SaveOutcome> {
     if (validateDoc(next).length > 0) return { ok: false, reason: 'invalid' }
     const dirty: SecretWrite[] = secrets.filter((s) => s.value.length > 0)
@@ -1012,7 +1027,7 @@ export class McpScopeController {
       await this.cleanupNewlyStored(newlyStored, protectedRefs)
       return { ok: false, reason: 'secret-write-failed', refs: failedRefs }
     }
-    const plan = buildSaveOps(base.doc, next)
+    const plan = buildSaveOps(base.doc, next, forceServers)
     if (plan.ops.length > 0) {
       const written = await this.applyOps(plan.ops, base.revision, next)
       if (!written.ok) {

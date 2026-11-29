@@ -8,8 +8,9 @@ the live smoke installs and boots through an anchor CLI of that line
 (`DSH_ANCHOR_CLI`, read at run time; the CI smoke job requires
 `DSH_SMOKE_ANCHORS`). Current release state: the GitHub Releases page; scope,
 cuts and known limitations: `docs/acceptance.md`; release process:
-`docs/RELEASE.md`. **Architecture A is LANDED at `0.2.6`:** the
-plugin's own connection layer is retired into a mounted official
+`docs/RELEASE.md`. **Architecture A is LANDED at `0.2.6`; 0.2.7 adds the read-only official-plane
+ledger, long-poll refresh and probe diagnostics.** The plugin's own connection
+layer is retired into a mounted official
 `@deepseek-ai/dsh-mcp-client` instance per configured server, with capture-only
 façades and an applier-owned per-agent fan-out. §5(g) is the authoritative
 description of that architecture, its behaviour-change ledger and the deferred
@@ -299,6 +300,7 @@ breaking a child's creation.
 | `src/upstream.ts` | lazy, memoized `@deepseek-ai/dsh-mcp-client` acquisition (structural `McpClientHostLike`; a failed load is never cached), definition fingerprinting, config/mount/dispose helpers |
 | `src/oauth-authorization.ts` | host-side OAuth (O2): credential-key helpers, token-free wire mapping, the owner wrapper over `host.authorization`, and the registry behind the three OAuth actions (sign-out ordering) |
 | `src/status.ts` | pure status projection: the wire error-code classifier, probe-failure classifier and connection-status to `RuntimePhase` projector (no I/O; imported directly by the manager/routes — no re-export shims) |
+| `src/fleet.ts` | read-only official-plane projection: structural `ctx.get('mcpManager')?.list()` → `HostFleetView` (cap 200, fixed fields, no upstream text); never mounts/probes/registers |
 | `src/log.ts` | the one host logger surface (`HostLogger`) and control-character sanitizer used by the manager, seat, applier, OAuth registry and entry |
 | `src/agents.ts` | the ONLY per-agent fan-out owner: tool registrations, per-epoch section/resource replay, loaded-tool bookkeeping/admission, delegation narrowing, revoke-on-gate-flip |
 | `src/delegation.ts` | subagent `toolFilter` descriptor narrowing (folded from the child's OWN event window) |
@@ -308,9 +310,9 @@ breaking a child's creation.
 | `src/shared/{model,defaults,wire,oauth}.ts` | pure shared model: canonical document + `validateDoc`, the ONE defaults table / field vocabulary / normalizer, the frozen host↔browser wire contract (zero imports), and the browser-safe OAuth vocabulary |
 | `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.2.3 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture and the section harnesses |
 | `tests/fixture/{mcp-fixture-server.mjs,oauth-auth-server.mjs}` | spawnable real MCP stdio fixture (add/greet/fail/image/crash/admin.reset/dyn_add/env_probe; instructions, one resource and one URI TEMPLATE; the unused oversized/no-resources experiment switches were removed) and the in-process fake OAuth authorization server |
-| `tests/tools.spec.ts`, `tests/host/*.spec.ts` | 17 host suites (17 files) + `tests/tools.spec.ts`; browser half 15 client suites; 3 acceptance suites; `tests/delegation.spec.ts` — repo total **812 tests / 37 files** |
+| `tests/tools.spec.ts`, `tests/host/*.spec.ts` | 19 host suites + `tests/tools.spec.ts`; browser half 17 client suites; 3 acceptance suites; `tests/delegation.spec.ts` — repo total **883 tests / 41 files** |
 
-Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green at `0.2.6` on the release commit (2026-11-27): **37 spec files / 812 tests**, coverage statements/lines **93.27 %**, branches **87.27 %**, functions **89.22 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/release-0.2.6-check.log` (EXIT 0), `.scratch/exec/release-0.2.6-verify-gen.log` (`verify-generation 0.2.3-alpha.2` PASS, no `--pin`) and `.scratch/exec/release-0.2.6-smoke.log` (alpha.2 M0 live smoke PASS). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract.
+Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green at `0.2.7` on the final27 working tree (2026-11-29): **41 spec files / 883 tests**, coverage statements/lines **93.43 %**, branches **87.01 %**, functions **89.57 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/check-0.2.7-final27.log` (EXIT 0), `.scratch/exec/verify-gen-0.2.7-final8.log` (`verify-generation 0.2.3-alpha.2` PASS, no `--pin`) and `.scratch/exec/smoke-0.2.7-final8.log` (alpha.2 M0 live smoke PASS). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract.
 
 **Deleted by this line:** `src/server.ts`, `src/transport.ts`, `src/server-context.ts`, `src/tools.ts` (the plugin's own connection layer) and `src/client/nav-icon.ts` (the retired DOM patch). The host half no longer owns a transport, a definition builder or a resource-provider registrar of its own.
 
@@ -548,8 +550,8 @@ behaviour-change ledger and the deferred register.
    `~4.2.0-alpha.1`) and the live smoke runs one anchor of that line. The
    multi-line window (0.2.0/0.2.1/0.2.2) is closed: **0.2.5 is frozen as the
    last release of the old line**, and this tree carries no compatibility shims
-   for older generations. Measured on 2026-11-23: `npm run check` green
-   (37 files / 812 tests, coverage thresholds, packed artifact + determinism),
+   for older generations. Measured on 2026-11-29: `npm run check` green
+   (41 files / 883 tests, coverage thresholds, packed artifact + determinism),
    `verify-generation 0.2.3-alpha.2` PASS with NO `--pin` (the dev pin IS the
    generation under test) and the alpha.2 M0 live smoke PASS. The mounted
    client layer is still the v2 SDK, owned by the official instance: this
@@ -889,9 +891,9 @@ written — through the platform's own seams rather than a new channel:
 - Two client modules join `dsh.client.inject` for this
   (`dsh-client-ui-chat`, `dsh-client-ui-conversation`).
 
-### (g) Landed architecture A (0.2.6 line)
+### (g) Landed architecture A (0.2.6 line, extended at 0.2.7)
 
-**Status: LANDED at `0.2.6`.** This section is the authoritative
+**Status: LANDED at `0.2.6`; 0.2.7 adds the read-only official-plane ledger (Host MCP tab), long-poll status refresh and probe diagnostics.** This section is the authoritative
 description of the shipped architecture; §4 and §5(c) describe its runtime
 consequences, and §5 lists the module inventory. User-facing limitations:
 `docs/acceptance.md` §"Known limitations".
@@ -1058,7 +1060,8 @@ seam-exempt) and never fans out from the façade.
    entry has no `rawName` field at all: `publicName` + the capped description
    only (the raw MCP name is never on the wire).
 6. Listing details follow upstream: `cwd:''` when absent, `listMaxPages`(64),
-   tool-call 60 s / startup 30 s / close 5 s defaults, and mount never blocks
+   tool-call 60 s / close 5 s defaults; the **manager** supplies the 30 s startup
+   default (the client schema has none), and mount never blocks
    activation (`failOnStartupError` is forced `false`; every server degrades to
    a fixed wire code instead).
 7. Reconnect becomes a document pass-through with upstream defaults
@@ -1100,18 +1103,47 @@ seam-exempt) and never fans out from the façade.
 16. Settings-document downgrade remains NOT promised; import strips the
     unexposed knob fields with a warning.
 
-**Deferred register (out of the 0.2.6 line).** Reconnect editor fields;
+**0.2.7 additive surface (read-only official plane + diagnostics).**
+`src/fleet.ts` projects the official `mcpManager.list()` fleet onto
+`RuntimeStatusView.host` (cap 200, fixed phase/code fields, no `lastError`,
+cleanup text, attempt id/URL or transport/config fields). The Host MCP tab is
+read-only: it never calls probe/restart/authorize/sign-out, never writes the
+official settings namespace and never registers a tool. The settings poll no
+longer gates on a non-empty document, so a late official plane recovers. Status
+refresh adds `GET /api/mcp-scope.status?wait=1..25` (full view only): only
+background polling waits; mount/action/Host-tab refreshes are immediate and
+abort a pending wait; `waited:true` marks the wait path and an old route falls
+back to 10 s; waiters are capped at 64, and the official `mcpManager.watch`
+stream (when present) is used only to wake those waiters (no upstream text).
+`test` probes globally disabled/
+manually stopped rows through a temporary released seat (OAuth/attempt exempt),
+accepts bounded `timeoutMs` (≤30 s, inside the gateway's 45 s window)/
+`maxPages`/`maxToolNames`, exposes the caps in the server detail's Test options
+disclosure, and returns sanitised `durationMs`/`serverInfo` (a connected row
+still uses the live count by default; `probe.fresh: true` or any explicit cap
+opens a fresh client and is exposed in the Test options checkbox); the custom `maxSyncTools` hidden field
+(1..10000, default 2000) overrides the per-server capture cap;
+`safeErrorText` redacts URL query/fragment, Bearer/Basic and credential-shaped
+assignments in host logs. The workspace gate, per-agent fan-out, capture-only
+façades and token-free wire are unchanged.
+
+**Deferred register (out of the 0.2.7 line).** Reconnect editor fields;
 `maxInstructionBytes`/`catalogDescriptionMaxLength`/`failOnStartupError` as
-editor fields (the schema carries them for hand-edited documents; the import
-strips + warns only); mixed
+editor fields (unknown keys pass schemastery and the normalizer keeps the known
+ones for hand-edited documents; the import strips + warns only); mixed
 env/header template values (command/args/cwd/url templates and bare token refs
-are supported, mixed values reject + warn); probe caps / retained
-`configured:false` rows beyond the cleanup guard (restart only); an
-official-plane panel (conflict detection only); `watch()` streaming status
-(status is pull-only: action response + `credentials/record-updated` + the
-10 s visible poll); OAuth request/authorization budget / fast-poll / grant
+are supported, mixed values reject + warn); retained `configured:false`
+rows beyond the cleanup guard (restart only); an official-plane panel beyond the
+read-only Host tab (official fleet actions and a full management surface);
+`watch()` push streaming (0.2.7 uses a 25 s long-poll on the existing status
+route; no event stream); OAuth request/authorization budget / fast-poll / grant
 editors; raw-MCP-name exposure restoration (this line carries `publicName`
 only); finer error codes.
+
+**The remaining upstream capability differences are feature-positioning
+differences** from the per-workspace gate, read-only official-plane ledger,
+token-free wire, bounded capture/probe safety caps and local long-poll.
+Non-functional divergences are sync work, not positioning cuts.
 
 **Limits the line carries** (the canonical register; user-facing copy in
 `docs/acceptance.md` §Known limitations): the same-name hard conflict; OAuth's
@@ -1121,7 +1153,10 @@ on the declared `0.2.3-alpha.2` line and only in compositions that mount
 `authorization`+`webServer`; on-demand catalog text may name tools a
 subagent's `toolFilter` excludes (eager fan-out is filtered and `admit()`
 refuses the load, but the catalog is upstream-formatted); the template support
-boundary above; no settings-document downgrade promise.
+boundary above; no settings-document downgrade promise; the official-plane Host
+tab is read-only (web-app global/ACP management stays official; headless/CLI
+has no official MCP manager); long-poll
+falls back to the 10 s pull when the wait route is unavailable.
 
 ## 6. Browser half — section, forms and lane (overview)
 
@@ -1295,7 +1330,7 @@ boundary above; no settings-document downgrade promise.
 | `src/client/styles.ts` | style seat: the plugin's stylesheet, its class-name map, and the `data-plugin-css` tag mount (§9) |
 | `src/client/workspaces.ts` | minimal workspace-row narrowing (typed items) |
 | `src/client/tool-card/{names,icon,row,view,register}.ts(x)` | transcript lane: MCP tool identity from the session's request header (including the on-demand loader marker and lossy-name detection), the keyed tool view and its registration lifecycle, plus the official icon-seat glyph (§6, §5(f), §9.4) |
-| `tests/client/{controller,locales,styles,section-render,section-editor,section-repaint,tool-card,tool-register,import,runtime,injection,injection-row,draft,view-model,apply}.spec.ts(x)` | browser-half vitest suites (15 files; the section suites cover list/detail/workspaces/editor, document-status transitions, optimistic rollback, queue ordering, draft restore, focus, the OAuth/catalog wire-v2 views, and the real browser-entry registration incl. the icon seat) |
+| `tests/client/{controller,locales,styles,section-render,section-editor,section-repaint,tool-card,tool-register,import,runtime,runtime-host,host-list,injection,injection-row,draft,view-model,apply}.spec.ts(x)` | browser-half vitest suites (17 files; the section suites cover list/detail/workspaces/editor, document-status transitions, optimistic rollback, queue ordering, draft restore, focus, the OAuth/catalog wire-v2 views, the read-only Host ledger and the real browser-entry registration incl. the icon seat) |
 | `tests/acceptance/{store,host-route,section}.acceptance.spec.ts(x)` | component/route acceptance suites; `host-route` keeps only the real-manager projection (the route matrix is in `routes.spec.ts`), and copy/style invariants live in their owner suites (`locales.spec.ts` / `styles.spec.tsx`) |
 | `src/client/injection.ts` (contract) + `tests/client/injection.spec.ts` | see §5(f) for the notice and §6 for the lane |
 

@@ -101,6 +101,22 @@ describe('plugin entry shape', () => {
     expect(Object.keys(entry).sort()).toEqual(['Config', 'apply', 'inject', 'managedPlaneNames', 'name'])
   })
 
+  it('warns once for a raw cross-transport field and strips it from the document', async () => {
+    const { ctx } = build({ connection: false, settings: false })
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    await entry.apply(ctx, {
+      servers: [{ serverName: 'bad', transport: 'stdio', command: 'node', url: 'https://example.test/mcp' }],
+      overrides: {},
+      disabled: {},
+    } as unknown as import('../../src/schema.js').McpScopeConfig)
+    const options = managerMock.options.at(-1) as { getDoc(): { servers: Array<{ serverName: string; url?: string }> } }
+    const first = options.getDoc()
+    const second = options.getDoc()
+    expect(first.servers[0]?.url).toBeUndefined()
+    expect(second.servers[0]?.url).toBeUndefined()
+    expect(warn.mock.calls.some((call) => String(call[0]).includes('url'))).toBe(true)
+  })
+
   it('Config resolves the mcp-scope document with live volatile fields', () => {
     const resolved = entry.Config({} as never)
     expect(readDocument(resolved)).toEqual({ servers: [], overrides: {}, disabled: {} })

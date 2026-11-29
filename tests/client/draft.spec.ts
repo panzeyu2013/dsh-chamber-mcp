@@ -268,6 +268,13 @@ describe('draft materialization', () => {
     })
   })
 
+  it('preserves the custom maxSyncTools cap across draft round-trips', () => {
+    const built = draftToServer(base({ name: 'a', command: 'node', maxSyncTools: '5000' })).server
+    expect(built.maxSyncTools).toBe(5_000)
+    const draft = draftFromServer({ ...(built as ServerDef), maxSyncTools: 5_000 })
+    expect(draft.maxSyncTools).toBe('5000')
+  })
+
   it('prefills an edit draft from a disabled stdio server without secret values', () => {
     const draft = draftFromServer(
       {

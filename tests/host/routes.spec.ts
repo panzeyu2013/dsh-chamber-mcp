@@ -57,6 +57,7 @@ function fakeManager(patch: Partial<ManagerHandle> = {}): ManagerHandle {
     disconnect: async (name: string) => action(name, 'stopped'),
     restart: async (name: string) => action(name),
     test: async () => ({ ok: true, toolCount: 3 }),
+    waitForChange: async () => {},
     authorize: async (name: string) => authorizeResult(name),
     cancelAuthorization: async (name: string) => action(name, 'waiting-authorization'),
     signOut: async (name: string) => action(name, 'waiting-authorization'),
@@ -87,10 +88,14 @@ interface Mounted {
   ready: Promise<void>
 }
 
-async function mount(manager: ManagerHandle, options: { connection?: boolean } = {}): Promise<Mounted> {
+async function mount(
+  manager: ManagerHandle,
+  options: { connection?: boolean; mcpManager?: unknown } = {},
+): Promise<Mounted> {
   const routes = new Map<string, RegisteredRoute>()
   const disposers: Array<() => Promise<void>> = []
   const ctx = new Context()
+  if (options.mcpManager !== undefined) ctx.provide('mcpManager', options.mcpManager as never)
   if (options.connection !== false) {
     ctx.provide('connection', {
       fetch: {
@@ -154,7 +159,134 @@ describe('mcp-scope runtime routes', () => {
     const response = await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl())
     expect(response.status).toBe(200)
     expect(response.headers.get('cache-control')).toBe('no-store')
-    expect(await response.json()).toEqual({ ok: true, value: view })
+    expect(await response.json()).toEqual({
+      ok: true,
+      value: {
+        ...view,
+        host: expect.objectContaining({ available: false, reason: 'absent', servers: [] }),
+      },
+    })
+  })
+
+  it('adds the read-only official-plane ledger to the full status view', async () => {
+    const view = { v: 1 as const, at: 7, servers: [serverView('github')] }
+    const mcpManager = {
+      list: () => [
+        {
+          name: 'official',
+          configured: true,
+          status: { state: 'connected', toolCount: 4, connectedAt: 99 },
+        },
+      ],
+    }
+    const { routes, ready } = await mount(fakeManager({ runtimeStatus: () => view }), { mcpManager })
+    await ready
+    const response = await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl())
+    const body = (await response.json()) as {
+      ok: boolean
+      value: { host: { available: boolean; servers: Array<Record<string, unknown>> } }
+    }
+    expect(body.ok).toBe(true)
+    expect(body.value.host.available).toBe(true)
+    expect(body.value.host.servers).toEqual([
+      expect.objectContaining({ name: 'official', phase: 'connected', toolCount: 4, connectedAt: 99 }),
+    ])
+    expect(JSON.stringify(body)).not.toContain('lastError')
+  })
+
+  it('long-polls the full status view and marks the wait response', async () => {
+    const waits: Array<{ timeoutMs: number; aborted: boolean }> = []
+    const view = { v: 1 as const, at: 7, servers: [serverView('github')] }
+    const { routes, ready } = await mount(
+      fakeManager({
+        runtimeStatus: () => view,
+        waitForChange: async (signal, timeoutMs) => {
+          waits.push({ timeoutMs, aborted: signal.aborted })
+        },
+      }),
+    )
+    await ready
+    const response = await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?wait=1'))
+    const body = (await response.json()) as { ok: boolean; value: Record<string, unknown> }
+    expect(body.ok).toBe(true)
+    expect(body.value.waited).toBe(true)
+    expect(waits).toEqual([{ timeoutMs: 1_000, aborted: false }])
+  })
+
+  it('passes the request abort signal to the waiter and still answers', async () => {
+    let seen: AbortSignal | undefined
+    const view = { v: 1 as const, at: 7, servers: [serverView('github')] }
+    const { routes, ready } = await mount(
+      fakeManager({
+        runtimeStatus: () => view,
+        waitForChange: async (signal) => {
+          seen = signal
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve()
+            else signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+        },
+      }),
+    )
+    await ready
+    const controller = new AbortController()
+    const pending = routes
+      .get(MCP_SCOPE_STATUS_PATH)!
+      .fetch(new Request(statusUrl('?wait=1'), { signal: controller.signal }))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(seen).toBeDefined()
+    controller.abort()
+    const response = await pending
+    expect(response.status).toBe(200)
+    expect(seen?.aborted).toBe(true)
+    expect(((await response.json()) as { value: { waited?: boolean } }).value.waited).toBe(true)
+  })
+
+  it('refuses wait on a single-server view and out-of-range waits', async () => {
+    const { routes, ready } = await mount(fakeManager())
+    await ready
+    expect((await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?server=github&wait=1'))).status).toBe(400)
+    expect((await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?wait=0'))).status).toBe(400)
+    expect((await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?wait=26'))).status).toBe(400)
+  })
+
+  it('passes validated probe options to the test action and rejects them elsewhere', async () => {
+    const calls: unknown[] = []
+    const signals: AbortSignal[] = []
+    const { routes, ready } = await mount(
+      fakeManager({
+        test: async (_name, probe, signal) => {
+          calls.push(probe)
+          signals.push(signal as AbortSignal)
+          return { ok: true, toolCount: 2 }
+        },
+      }),
+    )
+    await ready
+    const ok = await post(routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
+      action: 'test',
+      server: 'github',
+      probe: { timeoutMs: 500, maxPages: 3, maxToolNames: 10, fresh: true },
+    })
+    expect(ok.status).toBe(200)
+    expect(calls).toEqual([{ timeoutMs: 500, maxPages: 3, maxToolNames: 10, fresh: true }])
+    expect(signals[0]).toBeInstanceOf(AbortSignal)
+    expect(
+      (
+        await post(routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
+          action: 'connect',
+          server: 'github',
+          probe: { timeoutMs: 500 },
+        })
+      ).status,
+    ).toBe(400)
+    for (const probe of [{ timeoutMs: 0 }, { timeoutMs: 30_001 }, { timeoutMs: 120_001 }, { maxPages: 0 }, { maxPages: 513 }, { maxToolNames: 4_097 }]) {
+      expect(
+        (
+          await post(routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, { action: 'test', server: 'github', probe })
+        ).status,
+      ).toBe(400)
+    }
   })
 
   it('dispatches all seven actions to the manager and returns their values', async () => {
@@ -357,7 +489,12 @@ describe('mcp-scope runtime routes', () => {
       expect(response.headers.get('cache-control')).toBe('no-store')
       expect(await response.json()).toEqual({
         ok: true,
-        value: { v: 1, at: 7, servers: [serverView('github')] },
+        value: {
+          v: 1,
+          at: 7,
+          servers: [serverView('github')],
+          host: expect.objectContaining({ available: false, reason: 'absent', servers: [] }),
+        },
       })
     }
     // Every full-view read is the untouched no-argument manager call.

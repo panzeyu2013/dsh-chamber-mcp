@@ -535,6 +535,40 @@ describe('runtime store refresh', () => {
     expect(store.getSnapshot().at).toBe(2)
   })
 
+  it('aborts a pending long-poll when an immediate pass arrives', async () => {
+    let waitSignal: AbortSignal | undefined
+    let waitRejected = false
+    let immediate = 0
+    const store = createRuntimeStore({
+      fetchLike: (input, init) => {
+        if (String(input).includes('?wait=')) {
+          waitSignal = init?.signal ?? undefined
+          return new Promise<Response>((_resolve, reject) => {
+            waitSignal?.addEventListener(
+              'abort',
+              () => {
+                waitRejected = true
+                reject(new DOMException('aborted', 'AbortError'))
+              },
+              { once: true },
+            )
+          })
+        }
+        immediate += 1
+        return Promise.resolve(json({ ok: true, value: { v: 1, at: 2, servers: [] } }))
+      },
+    })
+    const waiting = store.refresh({ silent: true, wait: 25 })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(waitSignal).toBeDefined()
+    await store.refresh({ silent: true })
+    await waiting
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(waitRejected).toBe(true)
+    expect(immediate).toBeGreaterThanOrEqual(1)
+    expect(store.getSnapshot().at).toBe(2)
+  })
+
   it('folds business failures into the error phase and dedupes in-flight runs', async () => {
     let resolveFetch!: (response: Response) => void
     let fetches = 0

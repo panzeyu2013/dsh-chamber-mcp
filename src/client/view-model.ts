@@ -21,6 +21,8 @@ import {
   type ServerDef,
 } from '../shared/model.js'
 import type {
+  HostFleetView,
+  HostServerView,
   RuntimeActionErrorCode,
   RuntimeAuthorizationPhase,
   RuntimeAuthorizationReason,
@@ -304,6 +306,57 @@ function serverViewEqual(a: ServerRuntimeView, b: ServerRuntimeView): boolean {
   return (Object.keys(SERVER_VIEW_FIELDS) as Array<keyof ViewFieldChecks>).every((field) => SERVER_VIEW_FIELDS[field](a, b))
 }
 
+type HostServerFieldChecks = {
+  [K in keyof Required<HostServerView>]: (a: HostServerView, b: HostServerView) => boolean
+}
+
+/** Row comparator for the official-plane ledger (compile-enforced like SERVER_VIEW_FIELDS). */
+const HOST_SERVER_FIELDS: HostServerFieldChecks = {
+  name: (a, b) => a.name === b.name,
+  configured: (a, b) => a.configured === b.configured,
+  phase: (a, b) => a.phase === b.phase,
+  toolCount: (a, b) => a.toolCount === b.toolCount,
+  attempts: (a, b) => a.attempts === b.attempts,
+  maxAttempts: (a, b) => a.maxAttempts === b.maxAttempts,
+  nextRetryAt: (a, b) => a.nextRetryAt === b.nextRetryAt,
+  connectedAt: (a, b) => a.connectedAt === b.connectedAt,
+  authReason: (a, b) => a.authReason === b.authReason,
+  authorizationPhase: (a, b) => a.authorizationPhase === b.authorizationPhase,
+  error: (a, b) => a.error?.code === b.error?.code,
+}
+
+function hostServerEqual(a: HostServerView, b: HostServerView): boolean {
+  return (Object.keys(HOST_SERVER_FIELDS) as Array<keyof HostServerFieldChecks>)
+    .every((field) => HOST_SERVER_FIELDS[field](a, b))
+}
+
+/**
+ * Equality of two official-plane views. `at` is ignored (like the top-level
+ * snapshot timestamp): a poll that returns the same fleet must not repaint the
+ * whole settings page every 10 s. Row order is part of the view (the manager
+ * defines it), and each row is compared field-by-field.
+ */
+function hostViewsEqual(a: HostFleetView | undefined, b: HostFleetView | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b
+  if (
+    a.v !== b.v ||
+    a.available !== b.available ||
+    a.reason !== b.reason ||
+    a.truncated !== b.truncated ||
+    a.total !== b.total ||
+    a.servers.length !== b.servers.length
+  ) {
+    return false
+  }
+  for (let index = 0; index < a.servers.length; index += 1) {
+    const left = a.servers[index]
+    const right = b.servers[index]
+    if (left === undefined || right === undefined) return false
+    if (!hostServerEqual(left, right)) return false
+  }
+  return true
+}
+
 /**
  * Value equality for two runtime snapshots, ignoring the wall-clock at field.
  * The section subscribes through this comparator so an unchanged 10 s poll does
@@ -316,6 +369,7 @@ export function runtimeSnapshotsEqual(
 ): boolean {
   if (left === right) return true
   if (left.phase !== right.phase || left.error !== right.error) return false
+  if (!hostViewsEqual(left.host, right.host)) return false
   const leftKeys = Object.keys(left.servers)
   const rightKeys = Object.keys(right.servers)
   if (leftKeys.length !== rightKeys.length) return false

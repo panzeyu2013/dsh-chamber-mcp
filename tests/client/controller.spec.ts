@@ -683,6 +683,26 @@ function makePipeline(
 }
 
 describe('McpScopeController save pipeline (FE-4)', () => {
+  it('lets a clean edit repair a raw cross-transport row and refuses a raw submitted row', async () => {
+    const bad = { ...stdioServer('bad'), url: 'https://example.test/mcp' } as ServerDef
+    const { controller, scope, stop } = makePipeline(doc([bad]))
+    try {
+      await flush()
+      const replaced = await controller.replaceServer('bad', { server: stdioServer('bad'), secrets: [] })
+      expect(replaced).toEqual({ ok: true })
+      expect((scope.mirror.servers[0] as { url?: string }).url).toBeUndefined()
+      const submitted = await controller.replaceServer('bad', {
+        server: { ...stdioServer('bad'), url: 'https://example.test/mcp' } as ServerDef,
+        secrets: [],
+      })
+      expect(submitted).toEqual({ ok: false, reason: 'transport', fields: ['url'] })
+      const added = await controller.addServer({ server: stdioServer('ok'), secrets: [] })
+      expect(added).toEqual({ ok: true })
+    } finally {
+      stop()
+    }
+  })
+
   it('writes secrets before the document mutation on a successful add', async () => {
     const log: string[] = []
     const { scope, creds, controller, stop } = makePipeline(doc([]), log)

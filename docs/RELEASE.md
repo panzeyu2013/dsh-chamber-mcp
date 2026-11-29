@@ -117,11 +117,17 @@ npm run test:smoke
 #       - an OAuth round-trip (Authorize opens the popup, the callback completes,
 #         the detail flips to authorized, Sign out clears the grant);
 #       - coexistence with an official-plane manager server (no visual/name
-#         collision beyond the documented failed{conflict} row).
-#     0.2.6 ships with the pass RECORDED (2026-11-27: scripted Chromium 131 over
-#     CDP against a scratch 0.2.3-alpha.2 instance running the packed 0.2.6;
-#     evidence .scratch/browser-pass/report.md). The pass (or an explicit
-#     maintainer waiver) remains required before every stable tag.
+#         collision beyond the documented failed{conflict} row);
+#       - 0.2.7: Settings → MCP with an EMPTY plugin document shows the read-only
+#         `Host MCP` tab, its official-plane rows have no action controls, and the
+#         tab appears/recovers while the plugin document has zero servers;
+#         optionally exercise `?wait=25` through the chamber gateway (the proxy
+#         idle timeout is the residual risk recorded in acceptance.md).
+#     0.2.7 ships with the pass RECORDED (2026-11-29: scripted Chromium 131 over
+#     CDP against a scratch 0.2.3-alpha.2 instance running the packed 0.2.7;
+#     evidence .scratch/browser-pass/report.md and shots/15-host-tab-final.png).
+#     The pass (or an explicit maintainer waiver) remains required before every
+#     stable tag.
 
 # 3b. commit, push main, and wait for the CI run on main to finish GREEN.
 #     The Release workflow runs `npm run check` only, and the tag-triggered

@@ -36,6 +36,7 @@ import type { Context } from '@deepseek-ai/cordis'
 // Type-only: merges `ctx.connection` (HostConnectionHandle) into this program.
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { RuntimeActionError, type ManagerHandle } from './manager.js'
+import { readHostFleet } from './fleet.js'
 import type { HostLogger } from './log.js'
 import { SERVER_NAME_PATTERN } from './shared/model.js'
 import {
@@ -44,6 +45,7 @@ import {
   MCP_SCOPE_TOOLS_PATH,
   type RuntimeActionErrorCode,
   type RuntimeActionRequest,
+  type RuntimeProbeOptions,
   type ToolListView,
 } from './shared/wire.js'
 
@@ -144,7 +146,7 @@ async function readActionBody(request: Request): Promise<RuntimeActionRequest | 
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return failure('bad-request', 'body must be a JSON object', 400)
   }
-  const body = parsed as { action?: unknown; server?: unknown; attemptId?: unknown }
+  const body = parsed as { action?: unknown; server?: unknown; attemptId?: unknown; probe?: unknown }
   if (typeof body.server !== 'string' || !SERVER_NAME_PATTERN.test(body.server)) {
     return badServerName()
   }
@@ -158,11 +160,64 @@ async function readActionBody(request: Request): Promise<RuntimeActionRequest | 
   if (action === 'cancel-authorization' && body.attemptId === undefined) {
     return failure('bad-request', 'cancel-authorization requires an attemptId', 400)
   }
+  let probe: RuntimeProbeOptions | undefined
+  if (body.probe !== undefined) {
+    if (action !== 'test') return failure('bad-request', 'probe is accepted only for test', 400)
+    const parsedProbe = readProbeOptions(body.probe)
+    if (parsedProbe instanceof Response) return parsedProbe
+    probe = parsedProbe
+  }
   return {
     action,
     server: body.server,
     ...(body.attemptId === undefined ? {} : { attemptId: body.attemptId }),
+    ...(probe === undefined ? {} : { probe }),
   }
+}
+
+/** Fixed probe-option bounds (never forwarded unvalidated). */
+const PROBE_LIMITS = {
+  // 30 s: the chamber gateway's non-long-RPC header window is 45 s, so a
+  // A probe longer than 30 s could be cut before the upstream probe finishes.
+  timeoutMs: { min: 1, max: 30_000 },
+  maxPages: { min: 1, max: 512 },
+  maxToolNames: { min: 1, max: 4096 },
+} as const
+
+/** Parse the optional long-poll wait (seconds, 1..25); absent means immediate. */
+function parseWait(value: string | null): number | Response {
+  if (value === null || value === '') return 0
+  if (!/^\d{1,2}$/.test(value)) return failure('bad-request', 'wait must be 1-25 seconds', 400)
+  const seconds = Number(value)
+  if (seconds < 1 || seconds > 25) return failure('bad-request', 'wait must be 1-25 seconds', 400)
+  return seconds * 1000
+}
+
+/** Validate the optional probe options object; a bad value is a 400. */
+function readProbeOptions(value: unknown): RuntimeProbeOptions | Response {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return failure('bad-request', 'probe must be an object', 400)
+  }
+  const record = value as Record<string, unknown>
+  const out: { timeoutMs?: number; maxPages?: number; maxToolNames?: number; fresh?: boolean } = {}
+  for (const key of ['timeoutMs', 'maxPages', 'maxToolNames'] as const) {
+    const raw = record[key]
+    if (raw === undefined) continue
+    const limits = PROBE_LIMITS[key]
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < limits.min || raw > limits.max) {
+      return failure('bad-request', key + ' must be an integer in [' + limits.min + ',' + limits.max + ']', 400)
+    }
+    out[key] = raw
+  }
+  if (record.fresh !== undefined) {
+    if (typeof record.fresh !== 'boolean') return failure('bad-request', 'fresh must be a boolean', 400)
+    out.fresh = record.fresh
+  }
+  const unknown = Object.keys(record).filter(
+    (key) => !['timeoutMs', 'maxPages', 'maxToolNames', 'fresh'].includes(key),
+  )
+  if (unknown.length > 0) return failure('bad-request', 'unknown probe option', 400)
+  return out
 }
 
 /**
@@ -179,23 +234,27 @@ export function registerMcpScopeRoutes(ctx: Context, manager: ManagerHandle, log
           path: MCP_SCOPE_STATUS_PATH,
           methods: ['GET'],
           requestBody: 'buffered',
-          fetch: (request) => {
+          fetch: async (request) => {
             // A repeated param resolves to its first value (URLSearchParams.get)
             // deterministically. Absent or empty 'server' keeps the untouched
             // full-document view.
-            const server = new URL(request.url).searchParams.get('server')
-            if (server !== null && server !== '' && !SERVER_NAME_PATTERN.test(server)) {
-              return Promise.resolve(badServerName())
-            }
+            const url = new URL(request.url)
+            const server = url.searchParams.get('server')
+            const full = server === null || server === ''
+            if (!full && !SERVER_NAME_PATTERN.test(server)) return badServerName()
+            const waitMs = parseWait(url.searchParams.get('wait'))
+            if (waitMs instanceof Response) return waitMs
+            if (!full && waitMs > 0) return failure('bad-request', 'wait is supported only on the full view', 400)
             try {
-              const value = server === null || server === ''
-                ? manager.runtimeStatus()
+              if (waitMs > 0) await manager.waitForChange(request.signal, waitMs)
+              const value: unknown = full
+                ? { ...manager.runtimeStatus(), host: readHostFleet(ctx), ...(waitMs > 0 ? { waited: true } : {}) }
                 : manager.runtimeStatus(server)
-              return Promise.resolve(json({ ok: true, value }))
+              return json({ ok: true, value })
             } catch (error) {
               // Never throw into the carrier: a failed read folds into the same
               // business envelope every other route uses.
-              return Promise.resolve(actionFailure(error))
+              return actionFailure(error)
             }
           },
         }),
@@ -215,7 +274,7 @@ export function registerMcpScopeRoutes(ctx: Context, manager: ManagerHandle, log
                 case 'restart':
                   return json({ ok: true, value: await manager.restart(body.server) })
                 case 'test':
-                  return json({ ok: true, value: await manager.test(body.server) })
+                  return json({ ok: true, value: await manager.test(body.server, body.probe, request.signal) })
                 case 'authorize':
                   // The manager performs a bounded wait (outside its mutation
                   // chain) for the attempt to reach waiting-browser, so the

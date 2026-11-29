@@ -5,8 +5,9 @@ runtime-visibility / configuration-completeness line (0.0.3); re-based on 0.1.0
 by the default flip (**R2/R3**: MCP is OFF until a workspace enables the pair)
 and the UI review that followed (E7); re-based again on 0.2.6 by the single-line
 generation move to dsh **0.2.3-alpha.2** and the architecture-A landing
-(connection layer retired into the official `McpClientHost` instance; §Known
-limitations). Each row: requirement → how we prove it (smoke / unit / E2E) →
+(connection layer retired into the official `McpClientHost` instance), and on
+0.2.7 by the read-only official-plane ledger/long-poll/probe diagnostics
+(E14–E15; §Known limitations). Each row: requirement → how we prove it (smoke / unit / E2E) →
 evidence location.
 
 ## Must (MVP)
@@ -18,7 +19,7 @@ evidence location.
 | R3 | Explicit per-workspace ENABLE; a workspace without the enable record has the server's tools excluded from its session's model-visible tool set (injection gate, not mere exec denial) | E2E: session tool listing per workspace (remote-mux capture) | `npm run test:smoke` — historical: **`R3-live-capture: PASS`** on the 0.1.5-rc.2 chamber anchor with the 0.1.0 tarball (the enabled workspace's turn carries `mcp__fixture__echo` / `mcp__fixture__env_report`; the disabled one carries none), `not-captured` on every headless anchor measured since (no turn starts without a UI surface claim; see §Known limitations); the current line runs one 0.2.3-alpha.2 anchor. Unit/integration: tests/host/agents.spec.ts |
 | R4 | Distribution: ordinary third-party dsh plugin, user-installed per dsh; chamber not seeded, not bundled, zero code involvement | install test on scratch instance; chamber untouched | `npm run test:smoke` (M0) |
 
-## Extended (0.0.3 — supersedes the original cuts C3–C5; 0.2.6 adds E12–E13)
+## Extended (0.0.3 — supersedes the original cuts C3–C5; 0.2.6 adds E12–E13, 0.2.7 adds E14–E15)
 
 | # | Requirement | Proof method | Evidence |
 |---|---|---|---|
@@ -35,6 +36,8 @@ evidence location.
 | E11 | Destructive actions are specific: remove names the server, enabled-workspace count and orphaned refs; clear-credential names every server sharing the ref (the unset is global); sign-out names the stored authorization it deletes; all use a focus-trapped confirmation and reversible switches never confirm | flow tests + controller cascade tests | tests/client/section-render.spec.tsx, tests/client/controller.spec.ts |
 | E12 | **On-demand tool loading (0.2.6):** per-server `toolLoading: 'eager'` / `'on-demand'`; the mounted client lists only the loader tool (`mcp__<serverName>__load_tools`) and renders the per-server catalog; a loaded tool enters an agent scope only through the applier's admission (workspace gate + delegation `toolFilter` narrowing, revocable); loaded records survive gate flips and same-epoch reconnects, and a generation change forgets them. The UI shows the catalog count/hint, the transcript titles the loader row "Load tools", and the registered-tools notice parses the catalog with an anti-spoof loader-sentence signature | applier-admission tests + fail-closed visibility tests + production-seam gate + client tests | tests/host/applier-admission.spec.ts, tests/host/facade.spec.ts, tests/host/upstream-mount-gate.spec.ts, tests/client/section-render.spec.tsx, tests/client/tool-card.spec.tsx, tests/client/injection.spec.ts |
 | E13 | **OAuth browser authorization (0.2.6, O2):** http-only `oauth` block (refused for stdio and beside an `Authorization` header), derived credential key `mcp-client/mcp-scope-<sha256[:16]>`, the official browser flow through the seat's private isolated host (PKCE S256/DCR/`webserver/request` callback), a token-free attempt view on the wire, the authorize/cancel/sign-out actions, the grant committed in the credentials domain and refreshed by the mounted instance, and the sign-out ordering with its cleanup guard; the UI renders reason lines, Authorize/Authorize again, Cancel, confirmed Sign out and a copyable URL fallback | owner/registry/wire tests + real-host acceptance against the fake authorization server + route tests + client section tests | tests/host/oauth-authorization.spec.ts, tests/host/oauth-acceptance.spec.ts, tests/host/routes.spec.ts, tests/client/section-render.spec.tsx |
+| E14 | **Official-plane read-only ledger (0.2.7):** the full runtime status carries `host: HostFleetView` projected from the official `mcpManager.list()` (cap 200 fleet rows; `configured` flag only — upstream does not distinguish registered vs configured origins), with fixed phases/codes and no `lastError`/cleanup text/attempt id/URL; the settings section shows a read-only Host MCP tab with no test/restart/authorize controls; polling no longer gates on a non-empty document so a late official plane recovers | host projection/route/client tests + jsdom host-tab render + SECRET canary | tests/host/fleet.spec.ts, tests/host/routes.spec.ts, tests/client/host-list.spec.tsx, tests/client/runtime-host.spec.ts, tests/client/section-render.spec.tsx |
+| E15 | **Refresh and probe diagnostics (0.2.7):** full status `?wait=1..25` long-poll with `waited:true`, immediate mount/action/Host-tab paths and abort-on-immediate, 10 s fallback; `test` accepts bounded probe options; its fresh-probe path returns sanitised `durationMs`/`serverInfo` (the bare connected test returns only the live count); a globally disabled/manual-stopped row is probeable through a temporary released seat (OAuth/attempt exempt); `safeErrorText` redacts URL query/fragment, Bearer/Basic and credential assignments | route/runtime/manager tests + log redaction tests | tests/host/routes.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/log.spec.ts, tests/client/runtime-host.spec.ts |
 
 ## Cut (must NOT exist)
 
@@ -55,9 +58,10 @@ evidence location.
   `closeTimeoutMs`, `toolLoading`, `reconnect` import pass-through) and, for
   http rows, an explicit `oauth` block. The three hidden knobs
   (`maxInstructionBytes`/`catalogDescriptionMaxLength`/`failOnStartupError`)
-  are NOT import pass-through: the schema keeps them so hand-edited documents
-  survive, and the editor import strips them (with `expandTemplates`) and
-  warns. Credential carriers are the editor-written `env`/`headers` **template
+  are NOT import pass-through: the schema does not declare them, but unknown
+  keys pass through schemastery and the normalizer preserves the known ones, so
+  hand-edited documents survive; the editor import strips them (with
+  `expandTemplates`) and warns. Credential carriers are the editor-written `env`/`headers` **template
   maps**: the document stores the `${credential:REF}` template string, the
   mounted host resolves it to the credential value at connect time and never
   persists the value; the old `envKeys`/`{name,ref}` rows remain read-compat
@@ -93,6 +97,24 @@ The architecture that produces the shipped-line limitations is
 register of the limits the line carries; this page keeps the user-facing copy
 plus the repo evidence/process limitations. The deferred register is canonical
 there too (§5(g) "Deferred register"), not duplicated here.
+
+**All remaining upstream capability differences below are FEATURE-POSITIONING
+differences, not accidental drift or un-fixed bugs** (the A2 row is explicitly a
+near-sync validation tradeoff; the peer-range note is provenance, not a
+capability cut). They follow from the plugin's chosen
+scope: per-workspace gate/default OFF, read-only official-plane ledger,
+token-free wire, no global/ACP/register/public service API, bounded capture/probe
+safety caps, and the local long-poll instead of upstream's push stream. Any
+non-functional divergence inside that scope (config validation, probe lifecycle,
+tool-description sanitization, status row validation, watch wake) is treated as
+sync work and is not listed here as a positioning cut.
+
+The positioning differences are specifically: per-workspace gate/default OFF;
+read-only Host ledger vs official fleet actions; token-free/raw-text-free wire;
+no global manager service / ACP / `register()` / public Remote; 2000 default
+capture cap (configurable 10000) and 30 s/512/4096 probe caps; local long-poll
+instead of upstream push; default live `test` with explicit fresh; per-server
+probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 
 - No SCRIPTED in-GUI `Settings → MCP servers` click-through exists. An
   unscripted real-session pass did happen during the 0.1.0 UI review (the panel
@@ -148,8 +170,9 @@ there too (§5(g) "Deferred register"), not duplicated here.
   structural; an absent service means no pre-check), maps it to
   `failed{conflict}`, and also classifies the mount-race rejection text into
   the same fixed code — not shadowing and not two independent processes. Keep a
-  given server name in one place. There is no official-plane panel — conflict
-  detection only (the server row shows the localized "Name conflict" tag/notice). The plugin's keyed tool-card row keys
+  given server name in one place. The 0.2.7 Host MCP tab is a READ-ONLY
+  official-plane fleet panel; same-name conflict detection remains a separate
+  `failed{conflict}` row/notice. The plugin's keyed tool-card row keys
   on the exact wire name, so it still renders those official-manager calls. The
   M0 smoke boots with the official manager mounted and checks the plugin's own
   namespace/row stay healthy.
@@ -226,9 +249,71 @@ there too (§5(g) "Deferred register"), not duplicated here.
   knob fields (`maxInstructionBytes`, `catalogDescriptionMaxLength`,
   `failOnStartupError`, `expandTemplates`) with a warning; `reconnect` is
   import pass-through only.
-- **Deferred features (intentionally out of the 0.2.6 line):** the canonical
-  register lives in `docs/design.md` §5(g), "Deferred register (out of the
-  0.2.6 line)"; this page does not duplicate it.
+- **Official-plane ledger is read-only (0.2.7).** The Host MCP tab shows the official
+  `mcpManager.list()` fleet with fixed fields (name/configured/phase/counts/auth
+  reason) and **no** test/restart/authorize/sign-out controls; web-app global
+  management remains the official `dsh-mcp-manager` job, ACP is the official
+  per-session plane, and headless/CLI has no official MCP manager. The plugin
+  never writes the official settings namespace or registers a global tool. The
+  official plane can
+  appear late: the settings poll no longer gates on a non-empty document.
+- **Long-poll boundary (0.2.7).** Background polling uses `?wait=1..25` only when
+  the Host tab is not active and the document has rows; mount/action/Host-tab
+  refreshes are immediate (a pending wait is aborted), `waited:true` marks a
+  wait-path answer, and an old/unavailable route falls back to the 10 s poll.
+  Waiters are capped at 64; excess readers get an immediate answer. When the
+  official `mcpManager.watch` exists, its list changes wake pending status
+  waiters (no upstream text is copied). The Host tab itself still polls on a
+  10 s frame and does not use `?wait`, so its visible latency is unchanged;
+  without watch the wait timeout is the fallback.
+- **Long-poll proxy path (0.2.7).** Measured PASS against the gateway proxy
+  behavior: installed gateway 0.4.5 arms a 45 s non-long-RPC upstream header
+  window, while the plugin caps `?wait` at 25 s (20 s margin). An equivalent
+  local proxy (gateway 0.4.6-beta.1 proxy source; 0.4.5 matcher/constants
+  statically checked) returned **200 at 25.015 s** for a 25 s answer and
+  **504 `upstream_timeout` at 45.012 s** for a 50 s answer. Our action route is
+  not long-RPC either, so probe `timeoutMs` is capped at 30 s to stay inside the
+  same window. Evidence: `.scratch/research/gateway-longpoll-probe.md`.
+- **Probe options are exposed (0.2.7).** The server detail renders a
+  `Test options` disclosure for bounded `timeoutMs` (≤30 s; kept inside the
+  gateway's 45 s non-long-RPC header window), `maxPages` (≤512),
+  `maxToolNames` (≤4096) and a `fresh` checkbox for a new client on a connected
+  row; blank fields use the upstream 10 s / 16 / 512 defaults, invalid values are
+  ignored. A fresh-probe result carries `durationMs` and a sanitised
+  `serverInfo` (a bare connected test returns only the live count); raw
+  advertised tool names and upstream messages never cross the wire.
+- **Disabled-row probe uses a temporary seat (0.2.7).** A non-OAuth disabled or
+  manually stopped row provisions a seat for the explicit probe and releases it
+  afterwards; OAuth rows and in-flight authorization attempts are exempt so a
+  probe can never abort a browser flow.
+- **Peer range wording.** `^0.2.3-alpha.2` is semver syntax and can be satisfied by
+  later 0.2.x releases; only **0.2.3-alpha.2** is compile-verified and live-smoke
+  verified. The dsh runtime preflight does not reject a later 0.2.x host, so read
+  "one declared line" as the supported/verified line, not an exact-version
+  guard.
+- **Cross-transport fields: host warning + clean-edit repair (near-sync).** A
+  stdio row carrying `url`/`headers`/`oauth` or an HTTP row carrying `command`/
+  `args`/`cwd`/`env`/`envKeys` is logged once by the host and stripped from the
+  canonical row. The editor re-submits a clean row, so opening and saving that
+  row REPAIRS it; a caller that submits raw extras is refused with the field
+  names. Unrelated add/remove/global toggles stay usable — a whole-document gate
+  would block them and deadlock when two bad rows exist.
+- **Capture cap is tighter than upstream (feature-positioning tradeoff).** One eager generation is
+  truncated-and-flagged at 2000 tools by default; upstream registers every
+  listed page. This is a deliberate safety bound, not a superset, and is visible
+  in the host log + the capture's internal `truncated` flag; the wire tool-list
+  has a separate 200-entry cap, so the detail may show fewer rows than the
+  captured count without a cap badge (on-demand mode is not forced through it).
+  A hand-edited (schema/draft-preserved) per-server `maxSyncTools` field
+  (1..10000) can raise the cap; it has no editor input yet.
+- **Fresh probe is opt-in (feature-positioning tradeoff, G2).** When a server is already connected,
+  a bare `test` returns the live tool count; `probe.fresh: true` or any explicit
+  probe cap (Test options checkbox/fields) opens a new client, matching upstream
+  `probe` for that call. There is no separate fresh-probe action; the
+  disabled/manual-stopped path is always fresh.
+- **Deferred features (intentionally out of the 0.2.7 line):** the canonical
+  register lives in `docs/design.md` §5(g), "Deferred register"; this page does
+  not duplicate it.
 - **Headless runtime surface.** The three routes live on the Connection carrier;
   a host that mounts no carrier shows "status unavailable" while every document
   feature keeps working.
@@ -236,40 +321,38 @@ there too (§5(g) "Deferred register"), not duplicated here.
   formatting are the mounted client's; the plugin only titles the transcript row
   ("Load tools") and parses the catalog for the registered-tools notice.
 
-## Gate evidence (0.2.6)
+## Gate evidence (0.2.7)
 
-- **Real-browser pass: RECORDED on 2026-11-27.** A stock Chromium 131
+- **Real-browser pass: RECORDED on 2026-11-29.** A stock Chromium 131
   (Playwright build 1148) over CDP against a scratch `dsh@0.2.3-alpha.2`
-  instance running the packed `0.2.6`: the Factory settings-section render, the
-  same section reused from the shell's Plugins page, the
-  `settings.section.icon` plug mark in the sidebar, an OAuth popup/callback
-  round-trip (fake authorization server; the row flips to authorized, Sign out
-  clears the grant and restarts the row as `waiting-authorization`), and an
-  official-plane same-name server rendering `failed{conflict}` (`名称冲突`)
-  instead of shadowing or a second process. Evidence:
-  `.scratch/browser-pass/report.md` and its `shots/` (local, gitignored).
-- `npm run check` — PASS: typecheck (both tsconfigs); **37 spec files / 812
-  tests**; coverage statements/lines **93.27 %**, branches **87.27 %**,
-  functions **89.22 %** against the floors 93 / 85 / 86 / 93; build;
-  `verify:package` (65 tarball entries, consumer types, host entry,
-  client-bundle purity, `verify-client-artifact`, determinism over 61 files).
-  Log: `.scratch/exec/release-0.2.6-check.log` (EXIT 0).
+  instance running the packed `0.2.7` with an **empty plugin document** and an
+  **empty official manager**. The Settings → MCP section renders the third
+  `官方 Host MCP` tab (0 rows); the script then clicks the tab, seeds `hostdemo`
+  into `mcp-manager` **while the page is open**, waits one 10 s Host-tab poll, and
+  the tab lists the `hostdemo` row (global tag, connected, 2 tools) with **no
+  action controls**. This is the zero-document + late official-plane scenario the
+  Host tab exists for.
+  Evidence: `.scratch/browser-pass/shots/15-host-tab-late-final.png`; the earlier 0.2.6
+  Factory/Plugins/icon/OAuth/conflict pass remains in the same folder.
+- `npm run check` — PASS: typecheck (both tsconfigs); **41 spec files / 883
+  tests**; coverage statements/lines **93.43 %**, branches **87.01 %**,
+  functions **89.57 %** against the floors 93 / 85 / 86 / 93; build;
+  `verify:package` (68 tarball entries, consumer types, host entry,
+  client-bundle purity, `verify-client-artifact`, determinism over 64 files).
+  Log: `.scratch/exec/check-0.2.7-final27.log` (EXIT 0).
 - `node scripts/verify-generation.mjs 0.2.3-alpha.2` — PASS: 28
   `@deepseek-ai/dsh-*` devDeps pinned, exact scratch install, `tsc` over src +
-  tests. Log: `.scratch/exec/release-0.2.6-verify-gen.log`.
+  tests. Log: `.scratch/exec/verify-gen-0.2.7-final8.log`.
 - Alpha.2 M0 live smoke — PASS: the packed tree installs and boots through an
   `0.2.3-alpha.2` anchor; settings write → volatile commit → reconcile →
   connect; `/api/mcp-scope.tools` lists both fixture tools before and after a
-  restart; the workspace flips are driven and a stale-revision write is refused
-  (per-workspace tool visibility itself is asserted by the real-mount seam spec
-  `tests/host/upstream-mount-gate.spec.ts` and the applier integration suites,
-  not by this headless smoke). Log: `.scratch/exec/release-0.2.6-smoke.log`
-  (EXIT 0); transcript under `.smoke/logs/M0-raw.log` (gitignored). M1's
-  model-facing capture remains `not-captured` headlessly — transcript evidence,
-  not a gate.
+  restart; the workspace flips are driven and a stale-revision write is refused.
+  Log: `.scratch/exec/smoke-0.2.7-final8.log` (EXIT 0); transcript under
+  `.smoke/logs/M0-raw.log` (gitignored). M1's model-facing capture remains
+  `not-captured` headlessly — transcript evidence, not a gate.
 - `node scripts/verify-workflow-action-pins.mjs` — PASS (CI/release action
-  pins), and `node scripts/release-notes.mjs 0.2.6` composes the release body
+  pins), and `node scripts/release-notes.mjs 0.2.7` composes the release body
   from the dated CHANGELOG section.
-- **The shipped code is identical to `0.2.6-alpha.0`** — only the version
-  identity, this evidence and the CHANGELOG differ (see the release commit's
-  diff); the prerelease's acceptance status is superseded by the pass above.
+- **The shipped code is NOT identical to `0.2.6`**: 0.2.7 adds the read-only
+  Host ledger, long-poll, disabled-row probe, probe detail/options and host-log
+  redaction (see the 0.2.7 CHANGELOG section).

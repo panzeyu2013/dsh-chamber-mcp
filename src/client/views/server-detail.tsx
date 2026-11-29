@@ -19,6 +19,7 @@ import type {
   RuntimeAuthorizationView,
   RuntimeErrorView,
   RuntimePhase,
+  RuntimeProbeOptions,
   RuntimeSnapshot,
   RuntimeTestResult,
   ServerRuntimeView,
@@ -59,7 +60,7 @@ export interface ServerDetailProps {
   onBulkScope(enabled: boolean, workspaceIds: readonly string[]): void
   onConnect(): Promise<unknown>
   onDisconnect(): Promise<unknown>
-  onTest(): Promise<RuntimeTestResult>
+  onTest(probe?: RuntimeProbeOptions): Promise<RuntimeTestResult>
   onRestart(): Promise<unknown>
   /** Starts one attempt; the owning section owns the popup + failure surface. */
   onAuthorize(): void
@@ -208,7 +209,7 @@ function ActionRow(props: {
       <button
         type="button"
         className={cx(styles.button, styles.buttonOutline)}
-        disabled={props.testPending}
+        disabled={props.testPending || waiting}
         onClick={props.onTest}
       >
         {props.testPending ? t('action.testing') : t('action.test')}
@@ -662,6 +663,10 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
   const [runtimeFailure, setRuntimeFailure] = useState<{ message: string; retry: () => void } | null>(null)
   const [refreshFailure, setRefreshFailure] = useState<string | null>(null)
   const [testNote, setTestNote] = useState<string | null>(null)
+  const [probeTimeout, setProbeTimeout] = useState('')
+  const [probePages, setProbePages] = useState('')
+  const [probeTools, setProbeTools] = useState('')
+  const [freshProbe, setFreshProbe] = useState(false)
   const autoTested = useRef(false)
   /**
    * Synchronous action locks. State alone cannot stop a double click: BOTH
@@ -705,22 +710,45 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
     server.transport === 'streamable-http' &&
     (server.oauth !== undefined || runtime?.phase === 'waiting-authorization' || attempt !== undefined)
 
-  const runTest = useCallback(async (): Promise<void> => {
+  const probeOptions = useMemo<RuntimeProbeOptions | undefined>(() => {
+    const budget = (raw: string, min: number, max: number): number | undefined => {
+      if (raw.trim() === '') return undefined
+      const value = Number(raw)
+      return Number.isInteger(value) && value >= min && value <= max ? value : undefined
+    }
+    const timeoutMs = budget(probeTimeout, 1, 30_000)
+    const maxPages = budget(probePages, 1, 512)
+    const maxToolNames = budget(probeTools, 1, 4_096)
+    const options: RuntimeProbeOptions = {
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(maxPages === undefined ? {} : { maxPages }),
+      ...(maxToolNames === undefined ? {} : { maxToolNames }),
+    }
+    const withFresh: RuntimeProbeOptions = freshProbe ? { ...options, fresh: true } : options
+    return Object.keys(withFresh).length === 0 ? undefined : withFresh
+  }, [probeTimeout, probePages, probeTools, freshProbe])
+
+  const runTest = useCallback(async (probe?: RuntimeProbeOptions): Promise<void> => {
     if (!lock('test')) return
     setRuntimeFailure(null)
     setTestNote(null)
     setTestPending(true)
     try {
-      const result = await props.onTest()
+      const result = await props.onTest(probe)
       if (!mounted.current) return
       if (!result.ok) {
         const key = result.code !== undefined ? runtimeErrorKey(result.code) : undefined
         setRuntimeFailure({
           message: key !== undefined ? t(key) : t('server.testFailed'),
-          retry: () => void runTest(),
+          retry: () => void runTest(probe),
         })
       } else {
-        setTestNote(t('server.testNote', { count: result.toolCount ?? 0 }))
+        const parts = [t('server.testNote', { count: result.toolCount ?? 0 })]
+        if (result.durationMs !== undefined) parts.push(t('server.testDuration', { duration: result.durationMs }))
+        if (result.serverInfo !== undefined) {
+          parts.push(t('server.testServerInfo', { name: result.serverInfo.name, version: result.serverInfo.version }))
+        }
+        setTestNote(parts.join(' · '))
       }
     } catch {
       if (mounted.current) {
@@ -855,10 +883,63 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
           refreshing={refreshing}
           onConnect={() => void runConnect('connect')}
           onDisconnect={() => void runConnect('disconnect')}
-          onTest={() => void runTest()}
+          onTest={() => void runTest(probeOptions)}
           onRestart={() => void runRestart()}
           onRefresh={() => void runRefresh()}
         />
+        <details className={styles.field} data-mcp-test-options>
+          <summary className={styles.fieldLabel}>{t('server.testOptions')}</summary>
+          <p className={styles.fieldHint}>{t('server.testOptionsHint')}</p>
+          <div className={styles.searchToolbar}>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>{t('server.probeTimeout')}</span>
+              <input
+                className={styles.input}
+                type="number"
+                min={1}
+                max={30000}
+                step={1}
+                placeholder="10000"
+                value={probeTimeout}
+                onChange={(event) => setProbeTimeout(event.target.value)}
+              />
+            </label>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>{t('server.probePages')}</span>
+              <input
+                className={styles.input}
+                type="number"
+                min={1}
+                max={512}
+                step={1}
+                placeholder="16"
+                value={probePages}
+                onChange={(event) => setProbePages(event.target.value)}
+              />
+            </label>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>{t('server.probeTools')}</span>
+              <input
+                className={styles.input}
+                type="number"
+                min={1}
+                max={4096}
+                step={1}
+                placeholder="512"
+                value={probeTools}
+                onChange={(event) => setProbeTools(event.target.value)}
+              />
+            </label>
+          </div>
+          <label className={styles.field}>
+            <input
+              type="checkbox"
+              checked={freshProbe}
+              onChange={(event) => setFreshProbe(event.target.checked)}
+            />{' '}
+            {t('server.probeFresh')}
+          </label>
+        </details>
       </div>
 
       <div className={styles.detailStatusRow}>

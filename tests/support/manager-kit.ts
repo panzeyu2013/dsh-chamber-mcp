@@ -118,6 +118,8 @@ interface BootManagerOptions {
   seat?: FakeSeatOptions | ((serverName: string) => FakeSeatOptions)
   /** Read-only official-plane conflict pre-check. */
   managedNames?: () => readonly string[]
+  /** Optional official manager service used as a watch wake source. */
+  mcpManager?: unknown
   /** Applier override (defaults to a fresh RecordingApplier). */
   applier?: AgentApplier
   /** Logger override (defaults to a capturing logger). */
@@ -171,6 +173,7 @@ export async function bootManager(options: BootManagerOptions = {}): Promise<Boo
   } as never)
   ctx.provide('workspaceRegistry', { list: () => [...workspaces] } as never)
   ctx.provide('credentials', fakeCredentials() as never)
+  if (options.mcpManager !== undefined) ctx.provide('mcpManager', options.mcpManager as never)
 
   const manager = createManager({
     ctx,

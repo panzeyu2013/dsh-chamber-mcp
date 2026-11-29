@@ -15,6 +15,7 @@
 
 import type { McpConnectionStatus } from '@deepseek-ai/dsh-mcp-client'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { sanitizeLogText } from './log.js'
 import type {
   RuntimeErrorCode,
   RuntimeTestCode,
@@ -113,7 +114,7 @@ export function capToolList(defs: ReadonlyMap<string, ToolDefinition>): ToolList
     tools.push({
       // ADR-5 degradation: only the model-facing name crosses the wire.
       publicName: name.slice(0, TOOL_NAME_MAX),
-      description: (definition.description ?? '').slice(0, TOOL_DESCRIPTION_MAX),
+      description: sanitizeLogText(definition.description ?? '', TOOL_DESCRIPTION_MAX),
     })
   }
   return { mode: 'definitions', tools, truncated, total: defs.size }

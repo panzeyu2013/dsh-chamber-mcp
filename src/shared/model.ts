@@ -45,6 +45,7 @@ import {
   templateOccurrencesIn,
   templatedValuesOf,
   templatesAreExpanded,
+  transportExtrasOf,
   type ServerDef,
   type ServerHeaderRow,
   type StdioServerDef,
@@ -69,6 +70,7 @@ export {
   normalizeServerDef,
   templateOccurrencesIn,
   templatedValuesOf,
+  transportExtrasOf,
 } from './defaults.js'
 export { credentialTemplateFor as templateFor } from './defaults.js'
 export { CREDENTIAL_TOKEN_SOURCE, TEMPLATE_OCCURRENCE_SOURCE } from './defaults.js'
@@ -413,6 +415,16 @@ function validateKnobs(serverName: string, server: ServerDef, errors: string[]):
     errors.push(
       'server "' + serverName + '": ' + LEGACY_TIMEOUT_FIELD + ' must be an integer between ' + TIMEOUT_BUDGET_MIN_MS + ' and ' + MAX_TIMER_DELAY_MS,
     )
+  }
+  if (server.maxSyncTools !== undefined) {
+    if (
+      typeof server.maxSyncTools !== 'number' ||
+      !Number.isInteger(server.maxSyncTools) ||
+      server.maxSyncTools < 1 ||
+      server.maxSyncTools > 10_000
+    ) {
+      errors.push('server "' + serverName + '": maxSyncTools must be an integer in [1,10000]')
+    }
   }
   if (server.toolLoading !== undefined && !isToolLoading(server.toolLoading)) {
     const modes = TOOL_LOADING_MODES.map((mode) => '"' + mode + '"').join(', ')

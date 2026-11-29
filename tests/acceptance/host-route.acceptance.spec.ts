@@ -75,6 +75,12 @@ describe('acceptance correctness: host status route with the real manager', () =
       expect(fullResponse.status).toBe(200)
       expect(fullResponse.headers.get('cache-control')).toBe('no-store')
       const full = ((await fullResponse.json()) as { value: RuntimeStatusView }).value
+      // Closed top-level status shape (additive 0.2.7 host/waited are the only
+      // permitted additions; never upstream diagnostics).
+      for (const key of Object.keys(full)) {
+        expect(['v', 'at', 'servers', 'host', 'waited']).toContain(key)
+      }
+      expect(JSON.stringify(full)).not.toContain('lastError')
       expect(full.servers.map((server) => server.name).sort()).toEqual(['alpha', 'beta'])
       // Wire shape is closed: no credential material, upstream text or internal
       // fields. The v2 additions are explicit members.
@@ -98,6 +104,8 @@ describe('acceptance correctness: host status route with the real manager', () =
         }
         expect(server.configured).toBe(true)
       }
+      expect(full.host?.available).toBe(false)
+      expect(full.host?.reason).toBe('absent')
       const alphaView = full.servers.find((server) => server.name === 'alpha')!
       expect(alphaView.phase).toBe('connected')
       expect(alphaView.toolCount).toBe(1)
@@ -108,6 +116,7 @@ describe('acceptance correctness: host status route with the real manager', () =
       ).json()) as { ok: boolean; value: RuntimeStatusView }
       expect(projected.ok).toBe(true)
       expect(projected.value.v).toBe(full.v)
+      expect(projected.value.host).toBeUndefined()
       expect(JSON.stringify(projected.value.servers)).toBe(JSON.stringify([alphaView]))
       // Unknown names are a normal empty view, not an error.
       const ghost = (await (

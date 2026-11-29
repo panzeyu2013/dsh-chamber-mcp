@@ -5,6 +5,7 @@ import type { McpScopeDoc } from '../../src/shared/model.ts'
 import type { SaveOutcome, ServerSaveInput } from '../../src/client/controller.ts'
 import type {
   RuntimeAuthorizeResult,
+  RuntimeProbeOptions,
   RuntimeTestResult,
   ToolListView,
 } from '../../src/client/runtime.ts'
@@ -22,7 +23,7 @@ interface Actions {
   connectServer?(serverName: string): Promise<unknown>
   disconnectServer?(serverName: string): Promise<unknown>
   restartServer?(serverName: string): Promise<unknown>
-  testServer?(serverName: string): Promise<RuntimeTestResult>
+  testServer?(serverName: string, probe?: RuntimeProbeOptions): Promise<RuntimeTestResult>
   authorizeServer?(serverName: string): Promise<RuntimeAuthorizeResult>
   cancelAuthorization?(serverName: string, attemptId: string): Promise<void>
   signOutServer?(serverName: string): Promise<void>

@@ -36,7 +36,7 @@ import {
 } from './controller.js'
 import { McpScopeSection } from './section.js'
 import { mountStyles } from './styles.js'
-import { createRuntimeStore, readShellBasePath } from './runtime.js'
+import { createRuntimeStore, readShellBasePath, type RuntimeProbeOptions } from './runtime.js'
 import { McpSectionGlyph } from './tool-card/icon.js'
 import { mcpToolView } from './tool-card/view.js'
 import {
@@ -273,11 +273,11 @@ export function apply(ctx: Context): void {
             inject: () => ({
               ...face,
               hooks: { ...face.hooks, runtime },
-              refreshRuntime: (options?: { silent?: boolean; server?: string }) => runtime.refresh(options),
+              refreshRuntime: (options?: { silent?: boolean; server?: string; wait?: number }) => runtime.refresh(options),
               connectServer: (serverName: string) => runtime.act(serverName, 'connect'),
               disconnectServer: (serverName: string) => runtime.act(serverName, 'disconnect'),
               restartServer: (serverName: string) => runtime.act(serverName, 'restart'),
-              testServer: (serverName: string) => runtime.test(serverName),
+              testServer: (serverName: string, probe?: RuntimeProbeOptions) => runtime.test(serverName, probe),
               authorizeServer: (serverName: string) => runtime.authorize(serverName),
               cancelAuthorization: (serverName: string, attemptId: string) =>
                 runtime.cancelAuthorization(serverName, attemptId),

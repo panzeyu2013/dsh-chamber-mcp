@@ -965,6 +965,32 @@ describe('manager integration', () => {
     await harness.manager.dispose()
   })
 
+  it('tests a disabled OAuth row without dropping its seat (attempt owner exempt)', async () => {
+    const harness = await bootManager({
+      doc: { servers: [httpDef()], overrides: {}, disabled: { [SERVER_NAME]: true } },
+      seat: {
+        probeResult: { ok: true, toolNames: ['add'], truncated: false, durationMs: 1, closeConfirmed: true },
+      },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    expect(harness.seats).toHaveLength(0)
+    const probed = await harness.manager.test(SERVER_NAME)
+    expect(probed.ok).toBe(true)
+    // OAuth rows keep their seat: it owns a possible authorization attempt.
+    expect(harness.seats[0]?.disposeSeatCalls).toBe(0)
+    await harness.manager.dispose()
+  })
+
+  it('refuses test while an OAuth attempt is active', async () => {
+    const harness = await bootManager()
+    harness.manager.reconcile()
+    await harness.flush()
+    await harness.manager.authorize(SERVER_NAME)
+    await expect(harness.manager.test(SERVER_NAME)).rejects.toMatchObject({ code: 'oauth-busy' })
+    await harness.manager.dispose()
+  })
+
   it('signs out in order, deletes the derived key and remounts', async () => {
     const harness = await bootManager()
     harness.manager.reconcile()
@@ -990,7 +1016,14 @@ describe('manager integration', () => {
   })
 
   it('keeps the grant and retains failed{cleanup} when owner cleanup is unconfirmed', async () => {
-    const harness = await bootManager({ seat: { owner: { disposeResult: { closeConfirmed: false } } } })
+    const harness = await bootManager({
+      seat: {
+        owner: {
+          disposeResult: { closeConfirmed: false },
+          startView: attemptView({ phase: 'waiting-browser', authorizationUrl: 'https://as.example/authorize?state=1' }),
+        },
+      },
+    })
     harness.manager.reconcile()
     await harness.flush()
     await harness.manager.authorize(SERVER_NAME)

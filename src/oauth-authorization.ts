@@ -36,7 +36,7 @@ import type {
 import { deriveCredentialKey } from './host-config.js'
 import { OAUTH_CREDENTIAL_KEY_PATTERN } from './shared/defaults.js'
 import { lastDefinitionOf } from './status.js'
-import { sanitizeLogText, type HostLogger } from './log.js'
+import { safeErrorText, sanitizeLogText, type HostLogger } from './log.js'
 import type {
   OAuthActionCode,
   OAuthAttemptFailure,
@@ -275,7 +275,7 @@ export function createOAuthOwner(deps: OAuthOwnerDeps): OAuthOwnerHandle {
     try {
       upstream = authorization(binding.config, deps.onChanged)
     } catch (error) {
-      deps.logger.warn('mcp-scope(' + binding.serverName + '): the OAuth owner could not be created: ' + sanitizeLogText(error))
+      deps.logger.warn('mcp-scope(' + binding.serverName + '): the OAuth owner could not be created: ' + safeErrorText(error))
       throw translateOwnerFailure(error)
     }
     return upstream
@@ -350,6 +350,8 @@ export interface OAuthRegistryDeps {
   /** The live per-server binding, owned by the lifecycle (seat host + resolved config). */
   readonly bindings: { get(serverName: string): ResolvedOAuthBinding | undefined }
   readonly lifecycle: OAuthLifecyclePort
+  /** Wake long-poll status waiters when an attempt phase/view changes. */
+  readonly onAttemptChanged?: (serverName: string) => void
 }
 
 /** The plugin-level OAuth action surface the manager exposes to the routes. */
@@ -454,10 +456,10 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
         handle = createOAuthOwner({
           binding,
           logger,
-          // Status is pull-only in this plugin: the browser refreshes through
-          // the action response and the forwarded credentials/record-updated
-          // event, so the owner needs no push callback.
-          onChanged: () => undefined,
+          // The action response and credentials/record-updated still drive the
+          // acting panel; this callback only wakes a background long-poll held by
+          // another panel so an attempt phase change is not delayed by 25 s.
+          onChanged: () => deps.onAttemptChanged?.(binding.serverName),
         })
       } catch (error) {
         throw translateOwnerFailure(error)
@@ -519,7 +521,7 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
         try {
           clean = await deps.lifecycle.unmount(serverName)
         } catch (error) {
-          logger.warn('mcp-scope(' + serverName + '): unmount during sign-out failed: ' + sanitizeLogText(error))
+          logger.warn('mcp-scope(' + serverName + '): unmount during sign-out failed: ' + safeErrorText(error))
           throw new OAuthActionError('oauth-failed', { cause: error })
         }
         if (!clean) throw new OAuthActionError('oauth-cleanup')

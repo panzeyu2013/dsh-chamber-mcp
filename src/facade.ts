@@ -49,6 +49,7 @@ import { scopeOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { AssembleContext, PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition, ToolRegistrationOptions } from '@deepseek-ai/dsh-tools'
 import { INVALID_CREDENTIAL_VALUE_PATTERN } from './shared/defaults.js'
+import { safeErrorText } from './log.js'
 
 /** Default cap on one server's captured eager tool generation (SEC-05 fan-out bound). */
 const DEFAULT_MAX_SYNC_TOOLS = 2_000
@@ -112,7 +113,7 @@ export interface FacadeHooks {
   readonly isApplied?: (agent: Agent, serverName: string) => boolean
   /** Real prompt registry order lookup; absent in a headless composition. */
   readonly getSectionOrder?: (name: string) => number | undefined
-  /** Capture cap override (tests); defaults to DEFAULT_MAX_SYNC_TOOLS. */
+  /** Capture cap override (production documents / tests); defaults to DEFAULT_MAX_SYNC_TOOLS. */
   readonly maxSyncTools?: number
   /** Diagnostic sink (legacy capture trim, inactive-fiber fallbacks). */
   readonly warn?: (message: string) => void
@@ -155,7 +156,11 @@ export class CaptureStore {
 
   /** Maximum captured eager definitions (SEC-05). */
   private get cap(): number {
-    return this.hooks.maxSyncTools ?? DEFAULT_MAX_SYNC_TOOLS
+    const value = this.hooks.maxSyncTools
+    if (value === undefined) return DEFAULT_MAX_SYNC_TOOLS
+    // Defense in depth: a hand-edited/invalid document cannot disable capture or
+    // exceed the bounded fan-out ceiling.
+    return Math.max(1, Math.min(10_000, Math.trunc(value)))
   }
 
   /** Fresh snapshot of the current capture (maps copied; definitions untouched). */
@@ -264,7 +269,7 @@ export class CaptureStore {
     try {
       sink(() => this.snapshot())
     } catch (error) {
-      this.hooks.warn?.('mcp-scope(' + this.hooks.serverName + '): capture notification failed: ' + String(error))
+      this.hooks.warn?.('mcp-scope(' + this.hooks.serverName + '): capture notification failed: ' + safeErrorText(error))
     }
   }
 }
@@ -321,7 +326,7 @@ class ToolsFacade extends Service {
     } catch (error) {
       // Fail closed: a broken visibility predicate must not expose a name (and
       // must never throw into the upstream prompt assembly path).
-      this.hooks.warn?.('mcp-scope(' + this.hooks.serverName + '): catalog visibility check failed: ' + String(error))
+      this.hooks.warn?.('mcp-scope(' + this.hooks.serverName + '): catalog visibility check failed: ' + safeErrorText(error))
       return undefined
     }
   }
@@ -349,7 +354,7 @@ class SystemPromptFacade extends Service {
       const order = this.hooks.getSectionOrder?.(name)
       if (typeof order === 'number' && Number.isFinite(order)) return order
     } catch (error) {
-      this.hooks.warn?.('mcp-scope(' + this.hooks.serverName + '): prompt order lookup failed: ' + String(error))
+      this.hooks.warn?.('mcp-scope(' + this.hooks.serverName + '): prompt order lookup failed: ' + safeErrorText(error))
     }
     return FALLBACK_SECTION_ORDER
   }
@@ -496,7 +501,7 @@ export function createFacades(seatCtx: Context, hooks: FacadeHooks): FacadeSet {
   try {
     seatCtx.effect(() => () => store.clear(), 'mcp-scope: capture store')
   } catch (error) {
-    hooks.warn?.('mcp-scope(' + hooks.serverName + '): could not own the capture set: ' + String(error))
+    hooks.warn?.('mcp-scope(' + hooks.serverName + '): could not own the capture set: ' + safeErrorText(error))
   }
   const tools = new ToolsFacade(seatCtx, store, hooks)
   const systemPrompt = new SystemPromptFacade(seatCtx, store, hooks)
@@ -539,7 +544,7 @@ export function replayCapturedContext(
   const created: Array<{ dispose(): Promise<void> | void }> = []
   const contain = (fiber: { dispose(): Promise<void> | void }): void => {
     void Promise.resolve(fiber).catch((error: unknown) => {
-      logger?.warn('mcp-scope: a replayed context contribution failed to load: ' + String(error))
+      logger?.warn('mcp-scope: a replayed context contribution failed to load: ' + safeErrorText(error))
     })
     created.push(fiber)
   }
@@ -557,7 +562,7 @@ export function replayCapturedContext(
         })
       }))
     } catch (error) {
-      logger?.warn('mcp-scope: could not replay a prompt section: ' + String(error))
+      logger?.warn('mcp-scope: could not replay a prompt section: ' + safeErrorText(error))
     }
   }
   for (const [server, provider] of snapshot.resources) {
@@ -566,7 +571,7 @@ export function replayCapturedContext(
         inner.mcpResources.register(server, provider)
       }))
     } catch (error) {
-      logger?.warn('mcp-scope: could not replay a resource provider: ' + String(error))
+      logger?.warn('mcp-scope: could not replay a resource provider: ' + safeErrorText(error))
     }
   }
   let disposed = false
@@ -577,7 +582,7 @@ export function replayCapturedContext(
       try {
         await fiber.dispose()
       } catch (error) {
-        logger?.warn('mcp-scope: failed to unload a replayed context contribution: ' + String(error))
+        logger?.warn('mcp-scope: failed to unload a replayed context contribution: ' + safeErrorText(error))
       }
     }
   }

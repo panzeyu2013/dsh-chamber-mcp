@@ -66,7 +66,7 @@ export const MCP_INJECTION_NODE_KIND = 'mcp-scope-injected'
 
 /**
  * Public names one server may contribute to the expanded body. A server may
- * legally list up to `MAX_SYNC_TOOLS` (2000) tools and the projection runs for
+ * legally list up to the per-server capture cap (default 2000) tools and the projection runs for
  * every header in the loaded window, so the carried list is bounded; the
  * server's `toolCount` stays exact and the body names the remainder.
  */

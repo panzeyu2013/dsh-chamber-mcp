@@ -10,8 +10,10 @@
  * the browser half re-exports the types, so the two halves cannot drift.
  *
  * Boundary rules:
- * - only fixed enums/codes cross the wire — never upstream diagnostic text,
- *   tokens, grants or credential values (upstream errors can embed secrets);
+ * - only fixed enums/codes and bounded sanitized display text (tool
+ *   descriptions / probe `serverInfo`) cross the wire — never upstream
+ *   diagnostic text, tokens, grants or credential values (upstream errors can
+ *   embed secrets);
  * - every payload is plain JSON (numbers, strings, booleans, arrays, objects);
  * - additive evolution only: a new phase/code is an explicit member here, so
  *   the host projection and the browser switch stay exhaustive at compile time.
@@ -100,8 +102,8 @@ export type RuntimeAuthorizationFailure = 'timeout' | 'cleanup' | 'rejected' | '
  * Token-free authorization attempt view: identity + phase + (while
  * `waiting-browser`) the authorization page URL + (while `failed`) the fixed
  * failure identity. No `lastError` text ever crosses the wire — `failure` is
- * the additive field (0.2.6 line) that lets the browser name the reason
- * without receiving upstream prose.
+ * the additive fixed identity (0.2.6 line); the current detail renders the
+ * generic rejected status, while the status comparator consumes the field.
  */
 export interface RuntimeAuthorizationView {
   /** Opaque attempt identity used by cancel-authorization (never echoed in errors). */
@@ -110,7 +112,7 @@ export interface RuntimeAuthorizationView {
   readonly phase: RuntimeAuthorizationPhase
   /** Authorization page to open; present only while `phase === 'waiting-browser'`. */
   readonly authorizationUrl?: string
-  /** Fixed failure identity; present only while `phase === 'failed'`. */
+  /** Fixed failure identity; present only while `phase === 'failed'` (reserved UI detail). */
   readonly failure?: RuntimeAuthorizationFailure
 }
 
@@ -151,19 +153,52 @@ export interface RuntimeErrorView {
   readonly code: RuntimeErrorCode
 }
 
+/** Read-only view of the official manager plane (never carries upstream text). */
+export type HostPlaneReason = 'absent' | 'error'
+
+/** One official-plane server, projected onto the fixed runtime vocabulary. */
+export interface HostServerView {
+  readonly name: string
+  readonly configured: boolean
+  readonly phase: RuntimePhase
+  readonly toolCount?: number
+  readonly attempts?: number
+  readonly maxAttempts?: number
+  readonly nextRetryAt?: number
+  readonly connectedAt?: number
+  readonly authReason?: RuntimeAuthorizationReason
+  readonly authorizationPhase?: RuntimeAuthorizationPhase
+  readonly error?: RuntimeErrorView
+}
+
+/** Read-only official-plane fleet view (cap 200 rows). */
+export interface HostFleetView {
+  readonly v: 1
+  readonly at: number
+  readonly available: boolean
+  readonly reason?: HostPlaneReason
+  readonly servers: readonly HostServerView[]
+  readonly truncated: boolean
+  readonly total: number
+}
+
 /** Whole-document runtime status response (`v` is the wire version). */
 export interface RuntimeStatusView {
   readonly v: 1
   /** Epoch milliseconds the snapshot was produced. */
   readonly at: number
   readonly servers: readonly ServerRuntimeView[]
+  /** Official-plane ledger; present on full views only, never on `?server=`. */
+  readonly host?: HostFleetView
+  /** Set when the response was produced by a wait request (long-poll). */
+  readonly waited?: boolean
 }
 
 /** One capped tool identity (eager definitions or nothing for a catalog-only view). */
 export interface RuntimeToolEntry {
   /** Model-facing name (the upstream public name; the raw MCP name is not on the wire). */
   readonly publicName: string
-  /** First-line description, capped for the wire. */
+  /** Sanitized first-line description, capped for the wire. */
   readonly description: string
 }
 
@@ -184,6 +219,21 @@ export interface ToolListView {
   readonly total: number
 }
 
+/** Probe options accepted by the `test` action (fixed bounds; absent = upstream defaults). */
+export interface RuntimeProbeOptions {
+  readonly timeoutMs?: number
+  readonly maxPages?: number
+  readonly maxToolNames?: number
+  /** Open a fresh client even when the row is already connected (our test semantic; upstream probe is always fresh). */
+  readonly fresh?: boolean
+}
+
+/** Sanitised server identity reported by a successful probe. */
+export interface RuntimeProbeInfo {
+  readonly name: string
+  readonly version: string
+}
+
 /** Phase a probe failure is attributed to. */
 type RuntimeTestStage = 'connect' | 'list'
 
@@ -201,6 +251,14 @@ export interface RuntimeTestResult {
   readonly stage?: RuntimeTestStage
   /** Fixed failure identity (failed probes only). */
   readonly code?: RuntimeTestCode
+  /** Wall-clock duration of the probe (success or failure). */
+  readonly durationMs?: number
+  /**
+   * Sanitised server identity (success only): bounded 64 chars, control/bidi
+   * characters stripped. This is the only peer-derived free text on the wire;
+   * it never carries credentials, URLs, raw tool names or upstream errors.
+   */
+  readonly serverInfo?: RuntimeProbeInfo
 }
 
 /** Runtime phase after a successful action (the post-action projected state). */
@@ -232,6 +290,8 @@ export interface RuntimeActionRequest {
   readonly server: string
   /** Opaque attempt identity, required only for `cancel-authorization` (never echoed). */
   readonly attemptId?: string
+  /** Optional probe budget/caps, accepted only for `test` (never upstream text). */
+  readonly probe?: RuntimeProbeOptions
 }
 
 /**

@@ -64,7 +64,7 @@ import {
 } from './delegation.js'
 import { isEnabled, MCP_TOOL_PREFIX, type DisabledServers, type WorkspaceOverrides } from './shared/model.js'
 import { createWorkspaceResolver, type WorkspaceLike } from './workspace.js'
-import { sanitizeLogText, type HostLogger } from './log.js'
+import { safeErrorText, type HostLogger } from './log.js'
 // Side-effect type imports: declaration-merge ctx.tools / ctx.agents / events.
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -223,7 +223,7 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
   const label = 'mcp-scope(agents)'
 
   /** Log-safe error text (one host sanitizer: src/log.ts). */
-  const fmtError = (error: unknown): string => sanitizeLogText(error)
+  const fmtError = (error: unknown): string => safeErrorText(error)
 
   /** Liveness: the agent is still the live registry entry for its id. */
   const isAlive = (agent: Agent): boolean => agents.get(agent.id) === agent

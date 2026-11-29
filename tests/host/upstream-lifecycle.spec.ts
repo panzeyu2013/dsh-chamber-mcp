@@ -217,6 +217,247 @@ describe('official instance lifecycle through the production manager', () => {
     }
   }, 30_000)
 
+  it('probes a globally disabled row (official parity) and releases the temporary seat', async () => {
+    const b = await bootManager({
+      doc: docOf([stdioRow('fix')], { fix: true }),
+      seat: {
+        probeResult: {
+          ok: true,
+          toolNames: ['add', 'greet'],
+          truncated: false,
+          durationMs: 7,
+          closeConfirmed: true,
+          serverInfo: { name: 'fixture', version: '1.0' },
+        },
+      },
+    })
+    try {
+      const probed = await b.manager.test('fix')
+      expect(probed).toMatchObject({ ok: true, toolCount: 2, durationMs: 7, serverInfo: { name: 'fixture', version: '1.0' } })
+      const seat = b.seats.get('fix')
+      expect(seat).toBeDefined()
+      expect(seat!.probeCalls).toHaveLength(1)
+      expect(seat!.probeCalls[0]!.options?.timeoutMs).toBe(10_000)
+      // The disabled row's temporary seat is released after the explicit probe.
+      await waitFor(() => seat!.disposeSeatCalls === 1, 'temporary probe seat disposed')
+      // A disabled row stays disabled for lifecycle actions.
+      await expect(b.manager.connect('fix')).rejects.toMatchObject({ code: 'disabled' })
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('resolves waitForChange on timeout, wake and abort', async () => {
+    const b = await bootManager({ doc: docOf([stdioRow('fix')]) })
+    try {
+      const timeout = new AbortController()
+      const started = Date.now()
+      await b.manager.waitForChange(timeout.signal, 10)
+      expect(Date.now() - started).toBeGreaterThanOrEqual(5)
+
+      const aborted = new AbortController()
+      const pending = b.manager.waitForChange(aborted.signal, 5_000)
+      aborted.abort()
+      await pending
+
+      // Mount first so the removal below really transitions a live record and
+      // exercises notifyStatusWaiters (a no-op reconcile would just time out).
+      b.manager.reconcile()
+      await b.waitSeat('fix')
+      const woken = new AbortController()
+      const startedWake = Date.now()
+      const waiting = b.manager.waitForChange(woken.signal, 1_000)
+      b.setDoc(docOf([]))
+      b.manager.reconcile()
+      await waiting
+      expect(Date.now() - startedWake).toBeLessThan(900)
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('refuses a second concurrent probe of the same server', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const b = await bootManager({
+      doc: docOf([stdioRow('fix')], { fix: true }),
+      seat: { probeGate: gate, probeResult: { ok: true, toolNames: ['add'], truncated: false, durationMs: 1, closeConfirmed: true } },
+    })
+    try {
+      const first = b.manager.test('fix')
+      await b.waitSeat('fix')
+      await expect(b.manager.test('fix')).rejects.toMatchObject({ code: 'internal' })
+      release()
+      await first
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('uses the official manager watch only to wake pending status readers', async () => {
+    let subscribed = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const watch = async function* (): AsyncIterable<unknown> {
+      subscribed = true
+      yield []
+      await gate
+      yield []
+    }
+    const b = await bootManager({ doc: docOf([stdioRow('fix')]), mcpManager: { watch } })
+    try {
+      await waitFor(() => subscribed, 'official watch subscribed')
+      const controller = new AbortController()
+      const waiting = b.manager.waitForChange(controller.signal, 5_000)
+      const started = Date.now()
+      release()
+      await waiting
+      expect(Date.now() - started).toBeLessThan(1_000)
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('drains an in-flight probe before disposing the seat', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const b = await bootManager({
+      doc: docOf([stdioRow('fix')]),
+      seat: {
+        readyStatus: CONNECTED,
+        probeGate: gate,
+        probeResult: { ok: true, toolNames: ['add'], truncated: false, durationMs: 1, closeConfirmed: true },
+      },
+    })
+    try {
+      b.manager.reconcile()
+      await waitFor(() => b.manager.runtimeStatus().servers[0]?.phase === 'connected', 'row connected')
+      const seat = await b.waitSeat('fix')
+      const probing = b.manager.test('fix', { fresh: true })
+      await waitFor(() => seat.probeCalls.length === 1, 'fresh probe started')
+      b.setDoc(docOf([]))
+      b.manager.reconcile()
+      await probing.catch(() => undefined)
+      await waitFor(() => seat.disposeSeatCalls === 1, 'seat disposed after probe drain')
+      release()
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('opens a fresh probe on a connected row only when fresh is requested', async () => {
+    const b = await bootManager({
+      doc: docOf([stdioRow('fix')]),
+      seat: {
+        readyStatus: CONNECTED,
+        probeResult: { ok: true, toolNames: ['add'], truncated: false, durationMs: 1, closeConfirmed: true },
+      },
+    })
+    try {
+      b.manager.reconcile()
+      await waitFor(() => b.manager.runtimeStatus().servers[0]?.phase === 'connected', 'row connected')
+      const seat = await b.waitSeat('fix')
+      await b.manager.test('fix')
+      expect(seat.probeCalls).toHaveLength(0)
+      const capped = await b.manager.test('fix', { timeoutMs: 500 })
+      expect(capped.ok).toBe(true)
+      expect(seat.probeCalls).toHaveLength(1)
+      const fresh = await b.manager.test('fix', { fresh: true })
+      expect(fresh.ok).toBe(true)
+      expect(seat.probeCalls).toHaveLength(2)
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('reports a successful probe with unconfirmed cleanup as cleanup failure', async () => {
+    const b = await bootManager({
+      doc: docOf([stdioRow('fix')], { fix: true }),
+      seat: { probeResult: { ok: true, toolNames: ['add'], truncated: false, durationMs: 1, closeConfirmed: false } },
+    })
+    try {
+      const result = await b.manager.test('fix')
+      expect(result).toMatchObject({ ok: false, code: 'cleanup' })
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('caps status waiters and answers excess readers immediately', async () => {
+    const b = await bootManager({ doc: docOf([stdioRow('fix')]) })
+    try {
+      const controllers = Array.from({ length: 64 }, () => new AbortController())
+      const pending = controllers.map((controller) => b.manager.waitForChange(controller.signal, 5_000))
+      const excess = new AbortController()
+      const started = Date.now()
+      await b.manager.waitForChange(excess.signal, 5_000)
+      expect(Date.now() - started).toBeLessThan(100)
+      for (const controller of controllers) controller.abort()
+      await Promise.all(pending)
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('does not dispose a seat that an enable mounted while a probe was pending', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const b = await bootManager({
+      doc: docOf([stdioRow('fix')], { fix: true }),
+      seat: { probeGate: gate, readyStatus: CONNECTED, probeResult: { ok: true, toolNames: ['add'], truncated: false, durationMs: 1, closeConfirmed: true } },
+    })
+    try {
+      const probing = b.manager.test('fix')
+      const seat = await b.waitSeat('fix')
+      // Enable the row while the probe is still pending; reconcile mounts on the
+      // SAME seat. The probe's finally must not drop that seat.
+      b.setDoc(docOf([stdioRow('fix')]))
+      b.manager.reconcile()
+      await waitFor(() => b.manager.runtimeStatus().servers[0]?.phase === 'connected', 'row mounted mid-probe')
+      release()
+      await probing
+      expect(seat.disposeSeatCalls).toBe(0)
+      expect(seat.instances[0]?.disposed).toBe(false)
+      expect(b.manager.runtimeStatus().servers[0]?.phase).toBe('connected')
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('caps and sanitises probe serverInfo and forwards probe options', async () => {
+    const b = await bootManager({
+      doc: docOf([stdioRow('fix')], { fix: true }),
+      seat: {
+        probeResult: {
+          ok: true,
+          toolNames: ['add'],
+          truncated: false,
+          durationMs: 2,
+          closeConfirmed: true,
+          serverInfo: { name: 'x'.repeat(80) + '\n', version: '1.0' },
+        },
+      },
+    })
+    try {
+      const probed = await b.manager.test('fix', { timeoutMs: 500, maxPages: 3, maxToolNames: 9 })
+      expect(probed.ok).toBe(true)
+      expect(probed.serverInfo?.name).toHaveLength(64)
+      expect(probed.serverInfo?.name).not.toContain('\n')
+      const seat = b.seats.get('fix')
+      expect(seat?.probeCalls[0]?.options).toMatchObject({ timeoutMs: 500, maxPages: 3, maxToolNames: 9 })
+    } finally {
+      await b.dispose()
+    }
+  }, 30_000)
+
   it('reports failed{load} on an activation rejection and retries the mount on connect()', async () => {
     const b = await bootManager({ doc: docOf([stdioRow('fix')]) })
     try {

@@ -35,7 +35,8 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   `ConfigInput`; the credential-template value space/parser lives in
   `src/shared/defaults.ts` and the derived OAuth key is this module's),
   `upstream.ts` (lazy official-host acquisition), `oauth-authorization.ts`
-  (OAuth owner/registry), `status.ts` (pure status classifier/projection +
+  (OAuth owner/registry), `fleet.ts` (read-only official-plane projection for
+  the Host MCP tab), `status.ts` (pure status classifier/projection +
   wire mapping), `log.ts` (the one host logger surface + sanitizer),
   `agents.ts` + `delegation.ts` (the ONLY per-agent fan-out and the subagent
   narrowing), `routes.ts`, `schema.ts`, `workspace.ts`; shared pure contract `src/shared/{model,defaults,wire,oauth}.ts`
@@ -43,7 +44,8 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   `wire.ts`/`oauth.ts` must keep ZERO runtime imports for the browser bundle;
   `oauth.ts` may import TYPES from `wire.ts`).
   **Browser half** `src/client/`: the settings section, its official
-  `settings.section.icon` seat, `tool-card/` (MCP tool identity + keyed
+  `settings.section.icon` seat, the Host MCP tab (`views/host-list.tsx`, a
+  read-only official-plane ledger), `tool-card/` (MCP tool identity + keyed
   `tool.call.toolview` rows) and `injection*.ts` (the derived
   registered-tools notice). The retired connection layer
   (`server/transport/server-context/tools.ts`) and `client/nav-icon.ts` must
@@ -73,6 +75,9 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   scope, NEVER globally; keys follow the official `mcp__` contract; override
   presence is OWN-property (`Object.hasOwn`, so prototype-member server names
   keep working).
+- The Host MCP tab is READ-ONLY: it projects `mcpManager.list()` onto fixed
+  wire fields and never calls probe/restart/authorize/sign-out, never writes the
+  official settings namespace, and never registers a global tool.
 - Architecture A: one seat child fiber per configured server definition; the
   mounted official instance's registrations are CAPTURED by the isolated
   façades and never reach a real global layer; `src/agents.ts` is the ONLY
@@ -84,9 +89,11 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   plus the mount-race code fallback), never shadowing and never a second
   process. The official host reserves `serverName` per application root.
 - Wire contract: `src/shared/wire.ts` (and the browser-safe `src/shared/oauth.ts`)
-  is the frozen, ZERO-import host↔browser boundary. Only fixed enums/codes and
-  token-free views cross it — never upstream diagnostic text, credential
-  values, tokens or attempt `lastError`. Additive evolution only: a new
+  is the frozen, ZERO-import host↔browser boundary. Only fixed enums/codes,
+  token-free views and bounded sanitized tool descriptions/probe `serverInfo`
+  text cross it —
+  never upstream diagnostic text, credential values, tokens or attempt
+  `lastError`. Additive evolution only: a new
   phase/code is an explicit union member so both halves stay exhaustive.
 - OAuth (O2): the browser flow runs only through a seat's PRIVATE isolated
   `McpClientHost` (`host.authorization`); grants are read/refreshed/redacted by

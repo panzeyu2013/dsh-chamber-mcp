@@ -305,6 +305,15 @@ describe('upstream status -> runtime phase', () => {
     const exact = capToolList(new Map(many.slice(0, TOOL_LIST_MAX).map((definition) => [definition.name, definition])))
     expect(exact.truncated).toBe(false)
     expect(exact.total).toBe(TOOL_LIST_MAX)
+    const dirty = capToolList(
+      new Map([
+        [
+          'mcp__srv__dirty',
+          { ...toolDef('mcp__srv__dirty'), description: 'a\nb\u202ec' },
+        ],
+      ]),
+    )
+    expect(dirty.tools[0]?.description).toBe('a?b?c')
   })
 })
 

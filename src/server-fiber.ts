@@ -57,7 +57,7 @@ import {
   type McpClientHostLike,
   type UpstreamMcpClient,
 } from './upstream.js'
-import { sanitizeLogText, type HostLogger } from './log.js'
+import { safeErrorText, type HostLogger } from './log.js'
 // Side-effect type imports: ctx.fiber / ctx.systemPrompt declaration merges.
 import type {} from '@deepseek-ai/dsh-system-prompt'
 
@@ -69,7 +69,7 @@ export interface SeatHooks {
   admit(agent: Agent, definition: ToolDefinition): () => void
   /** Applier visibility predicate for the on-demand catalog. */
   isApplied(agent: Agent, serverName: string): boolean
-  /** Capture-cap override (tests); defaults to the façade's DEFAULT_MAX_SYNC_TOOLS. */
+  /** Capture-cap override (production documents / tests); defaults to the façade's DEFAULT_MAX_SYNC_TOOLS. */
   maxSyncTools?: number
 }
 
@@ -187,7 +187,7 @@ const seatPlugin = {
           deps.onCaptureChanged(peek, captureVersion)
         } catch (error) {
           deps.logger.warn(
-            'mcp-scope(' + deps.serverName + '): capture sink failed: ' + sanitizeLogText(error),
+            'mcp-scope(' + deps.serverName + '): capture sink failed: ' + safeErrorText(error),
           )
         }
       },
@@ -207,7 +207,7 @@ const seatPlugin = {
           return typeof order === 'number' && Number.isFinite(order) ? order : undefined
         } catch (error) {
           deps.logger.warn(
-            'mcp-scope(' + deps.serverName + '): prompt order lookup failed: ' + sanitizeLogText(error),
+            'mcp-scope(' + deps.serverName + '): prompt order lookup failed: ' + safeErrorText(error),
           )
           return undefined
         }

@@ -231,6 +231,8 @@ export interface ServerKnobDef {
   catalogDescriptionMaxLength?: number
   /** Upstream activation-failure policy (not exposed in the editor). */
   failOnStartupError?: boolean
+  /** Custom eager-capture cap for this server (default 2000; 1..10000). */
+  maxSyncTools?: number
   /** @deprecated Read-compat alias of `toolCallTimeoutMs` (translated by {@link normalizeServerDef}). */
   timeoutMs?: number
 }
@@ -453,7 +455,13 @@ function knobDef(raw: Record<string, unknown>): ServerKnobDef {
     // Legacy read-compat: translate the old name only when the new one is absent.
     out.toolCallTimeoutMs = raw[LEGACY_TIMEOUT_FIELD] as number
   }
-  for (const key of ['startupTimeoutMs', 'closeTimeoutMs', 'maxInstructionBytes', 'catalogDescriptionMaxLength'] as const) {
+  for (const key of [
+    'startupTimeoutMs',
+    'closeTimeoutMs',
+    'maxInstructionBytes',
+    'catalogDescriptionMaxLength',
+    'maxSyncTools',
+  ] as const) {
     const value = raw[key]
     if (typeof value === 'number' && Number.isFinite(value)) out[key] = value
   }
@@ -483,6 +491,18 @@ function knobDef(raw: Record<string, unknown>): ServerKnobDef {
  *   Callers that must surface an invalid row (e.g. a typo'd transport) keep the
  *   raw row themselves and report it through `validateDoc`.
  */
+/** Cross-transport fields present on a RAW row (host warning / import diagnostics). */
+export function transportExtrasOf(row: unknown): string[] {
+  if (!isRecord(row)) return []
+  if (row.transport === 'stdio') {
+    return ['url', 'headers', 'oauth'].filter((key) => row[key] !== undefined)
+  }
+  if (row.transport === 'streamable-http') {
+    return ['command', 'args', 'cwd', 'env', 'envKeys'].filter((key) => row[key] !== undefined)
+  }
+  return []
+}
+
 export function normalizeServerDef(raw: unknown): ServerDef | undefined {
   if (!isRecord(raw)) return undefined
   if (typeof raw.serverName !== 'string') return undefined

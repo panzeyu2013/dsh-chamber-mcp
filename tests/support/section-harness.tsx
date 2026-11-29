@@ -16,6 +16,7 @@ import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import type { McpScopeDoc } from '../../src/shared/model.ts'
 import type {
   RuntimeAuthorizeResult,
+  RuntimeProbeOptions,
   RuntimeSnapshot,
   RuntimeTestResult,
   ToolListView,
@@ -65,6 +66,7 @@ interface RecordedCalls {
   disconnect: string[]
   restart: string[]
   test: string[]
+  testProbe: (RuntimeProbeOptions | undefined)[]
   tools: string[]
   authorize: string[]
   cancel: { server: string; attemptId: string }[]
@@ -99,7 +101,7 @@ interface Actions {
   connectServer?: (name: string) => Promise<unknown>
   disconnectServer?: (name: string) => Promise<unknown>
   restartServer?: (name: string) => Promise<unknown>
-  testServer?: (name: string) => Promise<RuntimeTestResult>
+  testServer?: (name: string, probe?: RuntimeProbeOptions) => Promise<RuntimeTestResult>
   authorizeServer?: (name: string) => Promise<RuntimeAuthorizeResult>
   cancelAuthorization?: (name: string, attemptId: string) => Promise<void>
   signOutServer?: (name: string) => Promise<void>
@@ -193,6 +195,7 @@ export function mountSection(options: MountOptions): Harness {
     disconnect: [],
     restart: [],
     test: [],
+    testProbe: [],
     tools: [],
     authorize: [],
     cancel: [],
@@ -293,9 +296,10 @@ export function mountSection(options: MountOptions): Harness {
     calls.restart.push(name)
     return actions.restartServer !== undefined ? actions.restartServer(name) : {}
   }
-  const testServer = async (name: string): Promise<RuntimeTestResult> => {
+  const testServer = async (name: string, probe?: RuntimeProbeOptions): Promise<RuntimeTestResult> => {
     calls.test.push(name)
-    return actions.testServer !== undefined ? actions.testServer(name) : { ok: true, toolCount: 0 }
+    calls.testProbe.push(probe)
+    return actions.testServer !== undefined ? actions.testServer(name, probe) : { ok: true, toolCount: 0 }
   }
   const authorizeServer = async (name: string): Promise<RuntimeAuthorizeResult> => {
     calls.authorize.push(name)

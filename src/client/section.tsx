@@ -22,6 +22,7 @@ import {
 } from './controller.js'
 import type {
   RuntimeAuthorizeResult,
+  RuntimeProbeOptions,
   RuntimeSnapshot,
   RuntimeTestResult,
   ToolListView,
@@ -31,6 +32,7 @@ import { ServerListView, type ServerFilter } from './views/server-list.js'
 import { ServerDetail } from './views/server-detail.js'
 import { WorkspaceListView } from './views/workspace-list.js'
 import { WorkspaceDetailView } from './views/workspace-detail.js'
+import { HostListView } from './views/host-list.js'
 import { ServerEditor } from './views/server-editor.js'
 import { ConfirmDialog, InlineNotice, Tabs } from './components/ui.js'
 import { useWriteQueue } from './hooks/use-write-queue.js'
@@ -81,11 +83,11 @@ export interface McpScopeSectionProps {
   unsetCredential: McpScopeFace['unsetCredential']
   /** Live runtime-status store (host routes over the Connection carrier). */
   useRuntime: SnapshotHook<RuntimeSnapshot>
-  refreshRuntime(options?: { silent?: boolean; server?: string }): Promise<void>
+  refreshRuntime(options?: { silent?: boolean; server?: string; wait?: number }): Promise<void>
   connectServer(serverName: string): Promise<unknown>
   disconnectServer(serverName: string): Promise<unknown>
   restartServer(serverName: string): Promise<unknown>
-  testServer(serverName: string): Promise<RuntimeTestResult>
+  testServer(serverName: string, probe?: RuntimeProbeOptions): Promise<RuntimeTestResult>
   authorizeServer(serverName: string): Promise<RuntimeAuthorizeResult>
   cancelAuthorization(serverName: string, attemptId: string): Promise<void>
   signOutServer(serverName: string): Promise<void>
@@ -97,6 +99,7 @@ type BaseView =
   | { kind: 'server'; name: string }
   | { kind: 'workspaces' }
   | { kind: 'workspace'; id: string }
+  | { kind: 'host' }
 
 type SectionView =
   | BaseView
@@ -284,17 +287,32 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     void props.refreshRuntime({ silent: true })
   }, [props.refreshRuntime, snapshot.revision])
 
-  /** Poll while the panel is visible; back off after a failed pass. */
+  /**
+   * Poll while the panel is visible; back off after a failed pass. The poll
+   * NEVER gates on the document row count: the official plane can appear while
+   * this document is empty, and the Host tab must recover without a reload.
+   */
   useEffect(() => {
-    if (doc.servers.length === 0) return undefined
     let stopped = false
     let timer = 0
-    const delay = pollDelayOf(runtime)
+    const hostTab = view.kind === 'host'
+    const delay = hostTab
+      ? 10_000
+      : doc.servers.length === 0
+        ? 30_000
+        : pollDelayOf(runtime)
     const tick = async (): Promise<void> => {
       if (stopped) return
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         try {
-          await props.refreshRuntime({ silent: true })
+          // Only background polling on a non-empty document may long-poll; the
+          // Host tab (the official watch wakes status waiters, but this tab uses a
+          // fixed 10 s poll) and an
+          // empty document stay on a plain GET.
+          await props.refreshRuntime({
+            silent: true,
+            ...(hostTab || doc.servers.length === 0 ? {} : { wait: 25 }),
+          })
         } catch {
           /* the store publishes its own phase; polling must not throw into the page */
         }
@@ -306,7 +324,12 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       stopped = true
       window.clearTimeout(timer)
     }
-  }, [props.refreshRuntime, doc.servers.length, runtime.phase])
+  }, [props.refreshRuntime, doc.servers.length, runtime.phase, view.kind])
+
+  /** A disappearing official plane must not leave an orphan Host view. */
+  useEffect(() => {
+    if (view.kind === 'host' && runtime.host?.available !== true) go({ kind: 'servers' })
+  }, [view.kind, runtime.host?.available])
 
   useEffect(() => {
     if (toast === null) return undefined
@@ -708,6 +731,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     if (current.kind === 'server') return current
     if (current.kind === 'workspace') return current
     if (current.kind === 'workspaces') return { kind: 'workspaces' }
+    if (current.kind === 'host') return { kind: 'host' }
     return { kind: 'servers' }
   }
 
@@ -960,7 +984,12 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     reportFailure(outcome, () => void performClear(ref, -1))
   }
 
-  const activeTab = view.kind === 'workspaces' || view.kind === 'workspace' ? 'workspaces' : 'servers'
+  const activeTab =
+    view.kind === 'host'
+      ? 'host'
+      : view.kind === 'workspaces' || view.kind === 'workspace'
+        ? 'workspaces'
+        : 'servers'
   // Hooks may only run when the component renders: the status early returns
   // below are reached on a normal mount and then replaced by the full surface
   // (loading -> ready after the first document describe, or a dropped namespace
@@ -1167,10 +1196,16 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
               label: t('tab.workspaces'),
               ...(workspaceStatus === 'ready' ? { count: workspaces.length } : {}),
             },
+            ...(runtime.host?.available === true
+              ? [{ id: 'host', label: t('tab.host'), count: runtime.host.total }]
+              : []),
           ]}
           active={activeTab}
           onSelect={(id) => {
-            if (id === 'workspaces') go({ kind: 'workspaces' })
+            if (id === 'host') {
+              void props.refreshRuntime({ silent: true })
+              go({ kind: 'host' })
+            } else if (id === 'workspaces') go({ kind: 'workspaces' })
             else go({ kind: 'servers' })
           }}
         />
@@ -1273,7 +1308,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
             onBulkScope={(enabled, ids) => void handleServerBulk(server.serverName, enabled, ids)}
             onConnect={() => props.connectServer(server.serverName)}
             onDisconnect={() => props.disconnectServer(server.serverName)}
-            onTest={() => props.testServer(server.serverName)}
+            onTest={(probe) => props.testServer(server.serverName, probe)}
             onRestart={() => restartServer(server.serverName)}
             onAuthorize={() => beginAuthorization(server.serverName)}
             onCancelAuthorization={(attemptId) => void cancelAuthorization(server.serverName, attemptId)}
@@ -1289,6 +1324,9 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
           />
         )
       })()}
+      {view.kind === 'host' && runtime.host !== undefined && (
+        <HostListView t={t} host={runtime.host} doc={doc} />
+      )}
       {view.kind === 'workspaces' && (
         <WorkspaceListView
           t={t}

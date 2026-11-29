@@ -79,6 +79,8 @@ export interface AddDraft {
   startupTimeoutMs: string
   closeTimeoutMs: string
   toolCallTimeoutMs: string
+  /** Custom eager-capture cap (hand-edited/import-only; '' = default 2000). */
+  maxSyncTools: string
   /** Import-only reconnect policy (not exposed by the editor). */
   reconnect: DraftReconnect
   /** Eager (default) or on-demand tool registration. */
@@ -110,6 +112,7 @@ export const EMPTY_DRAFT: AddDraft = {
   startupTimeoutMs: '',
   closeTimeoutMs: '',
   toolCallTimeoutMs: '',
+  maxSyncTools: '',
   reconnect: { ...EMPTY_RECONNECT },
   toolLoading: 'eager',
   oauthEnabled: false,
@@ -249,6 +252,7 @@ export function draftFromServer(server: ServerDef, disabled = false): AddDraft {
     // canonicalDoc translates the deprecated alias, but an in-memory caller may
     // still hand us one: read it the same way.
     toolCallTimeoutMs: textOf(server.toolCallTimeoutMs ?? server.timeoutMs),
+    maxSyncTools: textOf(server.maxSyncTools),
     reconnect: reconnectFromServer(server.reconnect),
     toolLoading: isToolLoading(server.toolLoading) ? server.toolLoading : 'eager',
   }
@@ -550,6 +554,8 @@ function knobsOf(draft: AddDraft): ServerKnobDef {
   if (close !== undefined && !Number.isNaN(close)) knobs.closeTimeoutMs = close
   const toolCall = integerValue(draft.toolCallTimeoutMs)
   if (toolCall !== undefined && !Number.isNaN(toolCall)) knobs.toolCallTimeoutMs = toolCall
+  const maxSync = integerValue(draft.maxSyncTools)
+  if (maxSync !== undefined && maxSync >= 1 && maxSync <= 10_000) knobs.maxSyncTools = maxSync
   const reconnect = reconnectConfigOf(draft.reconnect)
   if (reconnect !== undefined) knobs.reconnect = reconnect
   // 'eager' is the upstream default: writing it would only pin a representation.

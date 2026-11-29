@@ -63,7 +63,7 @@ import type {
 } from '@deepseek-ai/dsh-mcp-client'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { RECONNECT_DEFAULTS, SERVER_DEFAULTS } from './shared/defaults.js'
-import { safeErrorText, type HostLogger } from './log.js'
+import { safeErrorText, sanitizeLogText, type HostLogger } from './log.js'
 import {
   capToolList,
   classifyActivationFailure,
@@ -80,6 +80,7 @@ import {
   type RuntimeAuthorizeResult,
   type RuntimeErrorCode,
   type RuntimePhase,
+  type RuntimeProbeOptions,
   type RuntimeStatusView,
   type RuntimeTestResult,
   type ServerRuntimeView,
@@ -164,8 +165,10 @@ export interface ManagerHandle {
   disconnect(serverName: string): Promise<RuntimeActionResult>
   /** Remount the live definition (guarded by the cleanup latch). */
   restart(serverName: string): Promise<RuntimeActionResult>
-  /** One-shot probe through the seat host (read-only while connected). */
-  test(serverName: string): Promise<RuntimeTestResult>
+  /** One-shot probe through the seat host (read-only while connected; disabled rows are probeable). */
+  test(serverName: string, probe?: RuntimeProbeOptions, signal?: AbortSignal): Promise<RuntimeTestResult>
+  /** Resolve after the next status/capture change, the timeout, or the abort. */
+  waitForChange(signal: AbortSignal, timeoutMs: number): Promise<void>
   /**
    * Start (or report) explicit browser authorization for one OAuth server.
    * Works for globally disabled and manually stopped servers (the seat/host is
@@ -254,8 +257,8 @@ interface ServerRecord {
    * sync) and revoke the previous generation prematurely.
    */
   attached: boolean
-  /** In-flight probes (aborted on unmount/dispose). */
-  probes: Set<AbortController>
+  /** In-flight probes: controller -> promise (aborted and drained on unmount). */
+  probes: Map<AbortController, Promise<unknown>>
   /** A capture publish is already queued for this record. */
   publishQueued?: boolean
 }
@@ -269,6 +272,8 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   const { ctx, logger } = options
   let disposed = false
   const records = new Map<string, ServerRecord>()
+  /** Host-side single-flight: two panels must not probe/drop the same seat. */
+  const probeInFlight = new Set<string>()
   /** Serialized mutation chain: reconcile diffs, remounts, actions. */
   let mutations: Promise<void> = Promise.resolve()
   /**
@@ -284,6 +289,76 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   const epochs = new Map<string, number>()
   /** Seat-generation sequence (registry keys only; never crosses the wire). */
   const seatEpochs = new Map<string, number>()
+  /** Wake callbacks of long-poll status readers (route-level `?wait=`). */
+  const statusWaiters = new Set<() => void>()
+  /** Status waiters are bounded: excess readers get an immediate answer. */
+  const STATUS_WAITERS_MAX = 64
+
+  /** Wake every pending long-poll reader once; each waiter removes itself. */
+  function notifyStatusWaiters(): void {
+    if (statusWaiters.size === 0) return
+    const waiters = [...statusWaiters]
+    statusWaiters.clear()
+    for (const wake of waiters) wake()
+  }
+
+  /**
+   * Resolve on the next status/capture change, the timeout, or the caller's abort.
+   * The route reads the current view first and then waits; a change landing in
+   * that gap just makes this wait take the full timeout (bounded, never lost
+   * forever).
+   */
+  function waitForChange(signal: AbortSignal, timeoutMs: number): Promise<void> {
+    if (disposed || signal.aborted || timeoutMs <= 0 || statusWaiters.size >= STATUS_WAITERS_MAX) {
+      return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        statusWaiters.delete(wake)
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }
+      const wake = (): void => finish()
+      const onAbort = (): void => finish()
+      const timer = setTimeout(finish, timeoutMs)
+      statusWaiters.add(wake)
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) finish()
+    })
+  }
+
+  // Upstream push is used as a WAKE SOURCE only: each official manager list
+  // change wakes a pending long-poll, but no upstream text/field is copied into
+  // our wire. An absent/unsupported watch is silently ignored (headless).
+  ctx.inject(['mcpManager'], (scope) => {
+    scope.effect(() => {
+      const service = (() => {
+        try {
+          return scope.get('mcpManager') as
+            | { watch?(signal: AbortSignal): AsyncIterable<unknown> }
+            | undefined
+        } catch {
+          return undefined
+        }
+      })()
+      const watch = service?.watch
+      if (service === undefined || typeof watch !== 'function') return () => {}
+      const controller = new AbortController()
+      void (async () => {
+        try {
+          for await (const _ of watch.call(service, controller.signal)) notifyStatusWaiters()
+        } catch {
+          // Watch is an optional accelerant; absent/broken streams just fall
+          // back to the status wait timeout.
+        }
+      })()
+      return () => controller.abort()
+    })
+  })
 
   const nextEpoch = (serverName: string): number => {
     const epoch = (epochs.get(serverName) ?? 0) + 1
@@ -387,6 +462,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     rec.syncedAt = Date.now()
     try {
       applier.syncServerState(rec.serverName, { epoch: rec.epoch, capture })
+      notifyStatusWaiters()
     } catch (error) {
       // The applier is synchronous and total; a throw must not escape into a
       // façade (upstream) path or a status observer.
@@ -470,6 +546,9 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         agentOf: (scope) => agentOf(scope),
         admit: (agent, definition) => applier.admit(agent, definition),
         isApplied: (agent, serverName) => applier.isApplied(agent, serverName),
+        ...(liveDefinition(rec.serverName)?.maxSyncTools === undefined
+          ? {}
+          : { maxSyncTools: liveDefinition(rec.serverName)!.maxSyncTools }),
       },
     }
     const factory = options.seatFactory ?? createServerSeat
@@ -490,6 +569,20 @@ export function createManager(options: ManagerOptions): ManagerHandle {
 
   /** Dispose the current seat (all capture/instance/host effects die with its fiber). */
   async function dropSeat(rec: ServerRecord): Promise<void> {
+    // Detach the seat BEFORE awaiting anything. A settings write can enable the
+    // row while disposeOwner is pending; if rec.seatRef stayed set, beginMount
+    // would reuse this seat and the later dispose would kill the fresh mount
+    // (leaving rec.instance pointing at a dead instance = false connected).
+    const pendingSeat = rec.seat
+    const seat = rec.seatRef
+    rec.seat = undefined
+    rec.seatRef = undefined
+    rec.seatFingerprint = undefined
+    rec.publishedVersion = undefined
+    const pendingProbes = [...rec.probes.values()]
+    for (const controller of [...rec.probes.keys()]) controller.abort()
+    rec.probes.clear()
+    await Promise.allSettled(pendingProbes)
     // The OAuth owner's attempt effects (callback listener, flow registration)
     // live on the seat fiber: retire and dispose it while the fiber is still
     // live, otherwise its effect disposers abort the attempt but lose the
@@ -502,12 +595,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     } catch (error) {
       logger.warn('mcp-scope(' + rec.serverName + '): the OAuth owner could not be disposed: ' + safeErrorText(error))
     }
-    const pendingSeat = rec.seat
-    const seat = rec.seatRef
-    rec.seat = undefined
-    rec.seatRef = undefined
-    rec.seatFingerprint = undefined
-    rec.publishedVersion = undefined
     let target = seat
     if (target === undefined && pendingSeat !== undefined) {
       target = await pendingSeat.catch((): undefined => undefined)
@@ -699,6 +786,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   function onUpstreamStatus(rec: ServerRecord, status: McpConnectionStatus): void {
     if (disposed || rec.retired) return
     rec.status = status
+    notifyStatusWaiters()
     if (status.state === 'failed' && status.reason === 'unclosed-generation') {
       mergeCleanupFailure(rec, rec.handle?.closure())
     }
@@ -730,6 +818,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     rec.detachStatus = undefined
     rec.status = undefined
     rec.loadError = classifyActivationFailure(error)
+    notifyStatusWaiters()
     // The resolved config is kept: it is defined by the definition alone, and
     // mount/probe/authorization must keep sharing ONE validation result until
     // the definition changes (S6).
@@ -830,6 +919,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     rec.instance = instance
     // Optimistic seed: the card shows `connecting` while the handshake settles.
     rec.status = { state: 'connecting', attempt: 0 }
+    notifyStatusWaiters()
     logger.info('mcp-scope(' + rec.serverName + '): server started (' + (def.transport === 'stdio' ? 'stdio' : 'streamable-http') + ')')
     observeReady(rec, instance)
   }
@@ -842,8 +932,11 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   async function unmount(rec: ServerRecord, revokeFirst: boolean): Promise<boolean> {
     rec.retired = true
     rec.attached = false
-    for (const controller of rec.probes) controller.abort()
+    const pendingProbes = [...rec.probes.values()]
+    for (const controller of [...rec.probes.keys()]) controller.abort()
     rec.probes.clear()
+    // Drain before disposing the seat/host the probe uses (upstream allSettled).
+    await Promise.allSettled(pendingProbes)
     rec.detachStatus?.()
     rec.detachStatus = undefined
     const instance = rec.instance
@@ -858,6 +951,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     rec.status = undefined
     rec.publishedVersion = undefined
     rec.captureCount = 0
+    notifyStatusWaiters()
     rec.truncated = false
     rec.syncedAt = undefined
     rec.seam = undefined
@@ -921,7 +1015,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         attached: false,
         captureCount: 0,
         truncated: false,
-        probes: new Set<AbortController>(),
+        probes: new Map<AbortController, Promise<unknown>>(),
       }
       records.set(serverName, rec)
     }
@@ -940,6 +1034,31 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
     }
     return def
+  }
+
+  /**
+   * Guard for probe/test actions: configured and cleanup-confirmed, but a
+   * globally disabled or manually stopped row is PROBEABLE (official manager
+   * parity: test before enabling). Connect/restart keep {@link assertActionable}.
+   */
+  function assertProbeable(serverName: string): ServerDef {
+    const def = liveDefinition(serverName)
+    if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
+    const rec = records.get(serverName)
+    if (rec?.cleanupFailure !== undefined) {
+      warnCleanup(rec)
+      throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
+    }
+    return def
+  }
+
+  /** Display-only server identity: control chars stripped, 64-char cap. */
+  function probeInfoOf(info: { name?: unknown; version?: unknown } | undefined): { name: string; version: string } | undefined {
+    if (info === undefined) return undefined
+    const name = typeof info.name === 'string' ? sanitizeLogText(info.name, 64) : ''
+    const version = typeof info.version === 'string' ? sanitizeLogText(info.version, 64) : ''
+    if (name === '' && version === '') return undefined
+    return { name, version }
   }
 
   /** Fold one thrown action failure into the wire's business failure. */
@@ -1181,6 +1300,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     getDoc: () => options.getDoc(),
     bindings: { get: (serverName) => oauthBinding(serverName) },
     lifecycle: oauthLifecycle,
+    onAttemptChanged: () => notifyStatusWaiters(),
   })
 
   const manager: ManagerHandle = {
@@ -1268,12 +1388,37 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       return { name: serverName, phase: projectedPhase(serverName) }
     },
 
-    async test(serverName: string): Promise<RuntimeTestResult> {
-      const def = assertActionable(serverName)
+    async test(serverName: string, probe?: RuntimeProbeOptions, signal?: AbortSignal): Promise<RuntimeTestResult> {
+      if (probeInFlight.has(serverName)) {
+        throw new RuntimeActionError('internal', 'a probe is already running for this server')
+      }
+      probeInFlight.add(serverName)
+      try {
+      const def = assertProbeable(serverName)
+      const activeAttempt = oauth.attemptView(serverName)
+      if (
+        activeAttempt !== undefined &&
+        (activeAttempt.phase === 'starting' ||
+          activeAttempt.phase === 'waiting-browser' ||
+          activeAttempt.phase === 'exchanging' ||
+          activeAttempt.phase === 'committing')
+      ) {
+        throw new RuntimeActionError('oauth-busy', OAUTH_ACTION_MESSAGES['oauth-busy'])
+      }
+      const doc = options.getDoc()
+      const disabled = isServerDisabled(doc, serverName)
       const rec = ensureRecord(serverName)
       const status = rec.status
       // A live generation is tested read-only: never open a second connection.
-      if (rec.instance !== undefined && status?.state === 'connected') {
+      // A disabled row skips this branch: the point is a real probe before enabling.
+      // An explicit probe budget means the caller wants a real probe; the only
+      // no-network shortcut is the bare Test on a connected row.
+      const wantsProbe =
+        probe?.fresh === true ||
+        probe?.timeoutMs !== undefined ||
+        probe?.maxPages !== undefined ||
+        probe?.maxToolNames !== undefined
+      if (rec.instance !== undefined && status?.state === 'connected' && !disabled && !wantsProbe) {
         return { ok: true, toolCount: status.toolCount }
       }
       let seat: ServerSeat
@@ -1292,27 +1437,87 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         return { ok: false, stage: 'connect', code: classifyTestFailure(error) }
       }
       const controller = new AbortController()
-      rec.probes.add(controller)
+      const onExternalAbort = (): void => controller.abort()
+      if (signal?.aborted === true) controller.abort()
+      else signal?.addEventListener('abort', onExternalAbort, { once: true })
+      rec.probes.set(controller, Promise.resolve())
+      // A disabled/manual-stopped non-OAuth row got this seat only for the probe:
+      // release it here. Reconcile has no timer, so "next reconcile" would keep
+      // it alive until a settings change. OAuth rows are exempt: their seat owns
+      // a possible authorization attempt/owner and must not be disposed here.
+      const transientSeat =
+        rec.instance === undefined &&
+        (disabled || manualStopped.has(serverName)) &&
+        !(def.transport === 'streamable-http' && def.oauth !== undefined)
       let result: McpProbeResult
       try {
-        result = await seat.probe(config, { timeoutMs: TEST_PROBE_TIMEOUT_MS, signal: controller.signal })
+        const probePromise = seat.probe(config, {
+          timeoutMs: probe?.timeoutMs ?? TEST_PROBE_TIMEOUT_MS,
+          ...(probe?.maxPages === undefined ? {} : { maxPages: probe.maxPages }),
+          ...(probe?.maxToolNames === undefined ? {} : { maxToolNames: probe.maxToolNames }),
+          signal: controller.signal,
+        })
+        rec.probes.set(controller, probePromise)
+        result = await probePromise
       } catch (error) {
         return { ok: false, stage: 'connect', code: classifyTestFailure(error) }
       } finally {
         rec.probes.delete(controller)
+        signal?.removeEventListener('abort', onExternalAbort)
+        if (transientSeat) {
+          // Re-check at DROP time: a settings write can enable the row while the
+          // probe is pending; reconcile then mounts on this same seat and a blind
+          // drop would dispose the fresh instance while leaving rec.instance
+          // pointing at it (falsely connected, never remounted). Only release the
+          // seat when the row is still stopped and no instance took it over.
+          const currentDoc = options.getDoc()
+          const stillStopped =
+            isServerDisabled(currentDoc, serverName) || manualStopped.has(serverName)
+          if (stillStopped && rec.instance === undefined && rec.seatRef === seat) {
+            try {
+              await dropSeat(rec)
+            } catch (error) {
+              logger.warn('mcp-scope(' + serverName + '): temporary probe seat cleanup failed: ' + safeErrorText(error))
+            }
+          }
+        }
       }
       const clean = result.closeConfirmed && result.cleanupError === undefined
       if (!clean) {
         mergeCleanupFailure(rec, result)
         warnCleanup(rec)
       }
+      const durationMs = Number.isFinite(result.durationMs) ? Math.max(0, Math.round(result.durationMs)) : undefined
+      if (!clean) {
+        // A successful protocol exchange with unconfirmed cleanup is NOT a
+        // successful test result; the row stays failed{cleanup} and the wire
+        // must say so through the fixed code (upstream keeps closeConfirmed on
+        // its richer result, but our wire is code-only).
+        return {
+          ok: false,
+          ...(result.ok ? {} : { stage: result.stage }),
+          code: 'cleanup',
+          ...(durationMs === undefined ? {} : { durationMs }),
+        }
+      }
       if (result.ok) {
-        return { ok: true, toolCount: result.toolNames.length, truncated: result.truncated }
+        const serverInfo = probeInfoOf(result.serverInfo)
+        return {
+          ok: true,
+          toolCount: result.toolNames.length,
+          truncated: result.truncated,
+          ...(durationMs === undefined ? {} : { durationMs }),
+          ...(serverInfo === undefined ? {} : { serverInfo }),
+        }
       }
       return {
         ok: false,
         stage: result.stage,
         code: clean ? classifyProbeFailure(result.message) : 'cleanup',
+        ...(durationMs === undefined ? {} : { durationMs }),
+      }
+      } finally {
+        probeInFlight.delete(serverName)
       }
     },
 
@@ -1383,6 +1588,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
 
     runtimeStatus(serverName?: string): RuntimeStatusView {
       return runtimeStatus(serverName)
+    },
+
+    waitForChange(signal: AbortSignal, timeoutMs: number): Promise<void> {
+      return waitForChange(signal, timeoutMs)
     },
 
     toolList(serverName: string): ToolListView | undefined {

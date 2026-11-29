@@ -85,6 +85,8 @@ const knobFields = {
   closeTimeoutMs: z.number(),
   reconnect: z.union([z.const(undefined), ReconnectSchema]),
   toolLoading: z.union(['eager', 'on-demand']),
+  // Custom capture-cap override; preserved by decode and validated in validateDoc.
+  maxSyncTools: z.number(),
   // Deprecated read-compat alias: canonicalDoc translates it to
   // toolCallTimeoutMs; declared here so the schema decode does not lose it.
   timeoutMs: z.number(),

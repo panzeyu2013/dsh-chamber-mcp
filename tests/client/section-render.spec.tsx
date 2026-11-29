@@ -47,6 +47,63 @@ describe('servers list', () => {
   })
 
 
+  it('shows the read-only Host MCP tab when the official plane is available', async () => {
+    const runtime = {
+      ...runtimeWith('alpha'),
+      host: {
+        v: 1 as const,
+        at: 5,
+        available: true,
+        servers: [{ name: 'official', configured: true, phase: 'connected' as const, toolCount: 3 }],
+        truncated: false,
+        total: 1,
+      },
+    }
+    const mounted = mountSection(
+      { servers: [stdioServer('alpha')], overrides: {} },
+      {},
+      { runtime },
+    )
+    await flush()
+    const hostTab = buttonByText(mounted.host, t('tab.host'))
+    expect(hostTab).toBeDefined()
+    hostTab!.click()
+    await flush()
+    expect(mounted.text()).toContain(t('host.title'))
+    expect(mounted.text()).toContain('official')
+    expect(mounted.host.querySelector('[data-mcp-host-view]')).not.toBeNull()
+    expect(mounted.host.querySelector('[data-host-server] button')).toBeNull()
+  })
+
+  it('shows the Host tab with an empty document and falls back when it disappears', async () => {
+    const runtime = {
+      phase: 'ready' as const,
+      servers: {},
+      host: {
+        v: 1 as const,
+        at: 5,
+        available: true,
+        servers: [],
+        truncated: false,
+        total: 0,
+      },
+    }
+    const mounted = mountSection({ servers: [], overrides: {} }, {}, { runtime })
+    await flush()
+    const hostTab = buttonByText(mounted.host, t('tab.host'))
+    expect(hostTab).toBeDefined()
+    hostTab!.click()
+    await flush()
+    expect(mounted.host.querySelector('[data-mcp-host-view]')).not.toBeNull()
+    expect(mounted.text()).toContain(t('host.emptyTitle'))
+    // The official plane can disappear (host unmount): return to the servers view.
+    mounted.live.runtime = { phase: 'ready', servers: {} }
+    mounted.rerender()
+    await flush()
+    expect(buttonByText(mounted.host, t('tab.host'))).toBeUndefined()
+    expect(mounted.text()).toContain(t('empty.serversTitle'))
+  })
+
   it('opens the import modal directly from the empty state', async () => {
     const mounted = mountSection({ servers: [], overrides: {} })
     await flush()
@@ -331,6 +388,31 @@ describe('server detail', () => {
     await flush()
     expect(calls).toBe(2)
     expect(detail.textContent).toContain(t('server.testNote', { count: 2 }))
+  })
+
+  it('forwards the advanced probe options to the test action', async () => {
+    let seen: unknown
+    const mounted = mountSection(
+      { servers: [stdioServer('alpha')], overrides: {} },
+      {
+        testServer: async (_name, probe) => {
+          seen = probe
+          return { ok: true, toolCount: 1 }
+        },
+      },
+      { wsItems: WS, runtime: runtimeWith('alpha') },
+    )
+    await flush()
+    const detail = await openServer(mounted, 'alpha')
+    const inputs = Array.from(detail.querySelectorAll<HTMLInputElement>('input[type="number"]'))
+    expect(inputs).toHaveLength(3)
+    setValue(inputs[0]!, '500')
+    setValue(inputs[1]!, '3')
+    setValue(inputs[2]!, '9')
+    detail.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click()
+    buttonByText(detail, t('action.test'))!.click()
+    await flush()
+    expect(seen).toEqual({ timeoutMs: 500, maxPages: 3, maxToolNames: 9, fresh: true })
   })
 
   it('keeps runtime actions available and discloses tools with aria-expanded', async () => {
@@ -1055,6 +1137,7 @@ describe('server detail: actions and authorization (wire v2)', () => {
     const detail = await openServer(mounted, 'remote')
     const connect = buttonByText(detail, t('action.connect'))!
     expect(connect.disabled).toBe(true)
+    expect(buttonByText(detail, t('action.test'))!.disabled).toBe(true)
     expect(detail.textContent).toContain(t('auth.reason.missing'))
     expect(detail.textContent).toContain(t('auth.status.waiting'))
   })

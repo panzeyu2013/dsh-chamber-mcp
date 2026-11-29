@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type {
+  HostFleetView,
   RuntimeAuthorizationPhase,
   RuntimeAuthorizationReason,
   RuntimeAuthorizationView,
@@ -42,6 +43,16 @@ const view = (patch: Partial<ServerRuntimeView> = {}): ServerRuntimeView => ({
 const snapshot = (patch: Partial<RuntimeSnapshot> = {}): RuntimeSnapshot => ({
   phase: 'ready',
   servers: { alpha: view() },
+  ...patch,
+})
+
+const host = (patch: Partial<HostFleetView> = {}): HostFleetView => ({
+  v: 1,
+  at: 1,
+  available: true,
+  servers: [{ name: 'official', configured: true, phase: 'connected', toolCount: 3 }],
+  truncated: false,
+  total: 1,
   ...patch,
 })
 
@@ -324,5 +335,34 @@ describe('document projections', () => {
   it('formats a clock label and tolerates a missing timestamp', () => {
     expect(typeof clockOf(1_700_000_000_000)).toBe('string')
     expect(clockOf(undefined)).toBeUndefined()
+  })
+
+  it('compares the official-plane ledger field by field and ignores its timestamp', () => {
+    const base = snapshot({ host: host() })
+    // Same fleet, new poll timestamp: equal (no full-page repaint every 10 s).
+    expect(runtimeSnapshotsEqual(base, snapshot({ host: host({ at: 2 }) }))).toBe(true)
+    // Adding/removing/changing the ledger changes equality.
+    expect(runtimeSnapshotsEqual(snapshot(), snapshot({ host: host() }))).toBe(false)
+    expect(runtimeSnapshotsEqual(base, snapshot({ host: host({ available: false }) }))).toBe(false)
+    expect(
+      runtimeSnapshotsEqual(
+        base,
+        snapshot({ host: host({ servers: [{ name: 'official', configured: true, phase: 'failed', toolCount: 0 }] }) }),
+      ),
+    ).toBe(false)
+    expect(runtimeSnapshotsEqual(base, snapshot({ host: host({ reason: 'error', available: false }) }))).toBe(false)
+    expect(runtimeSnapshotsEqual(base, snapshot({ host: host({ truncated: true, total: 2 }) }))).toBe(false)
+    expect(
+      runtimeSnapshotsEqual(
+        snapshot({ host: host({ servers: [
+          { name: 'a', configured: true, phase: 'connected' },
+          { name: 'b', configured: true, phase: 'connected' },
+        ] }) }),
+        snapshot({ host: host({ servers: [
+          { name: 'b', configured: true, phase: 'connected' },
+          { name: 'a', configured: true, phase: 'connected' },
+        ] }) }),
+      ),
+    ).toBe(false)
   })
 })

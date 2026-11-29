@@ -146,6 +146,7 @@ function loadPersistedDraft(key: string): AddDraft | null {
       startupTimeoutMs: text(candidate.startupTimeoutMs),
       closeTimeoutMs: text(candidate.closeTimeoutMs),
       toolCallTimeoutMs: text(candidate.toolCallTimeoutMs),
+      maxSyncTools: text(candidate.maxSyncTools),
       toolLoading,
       oauthEnabled: candidate.oauthEnabled === true,
       oauthClientId: text(candidate.oauthClientId),

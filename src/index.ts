@@ -25,7 +25,8 @@
 import { Context } from '@deepseek-ai/cordis'
 import { createManager, type ManagerHandle } from './manager.js'
 import { registerMcpScopeRoutes } from './routes.js'
-import { Config, readDocument, type McpScopeConfig } from './schema.js'
+import { Config, fieldValue, readDocument, type McpScopeConfig } from './schema.js'
+import { transportExtrasOf } from './shared/model.js'
 import { safeErrorText } from './log.js'
 import { loadUpstreamMcpClient } from './upstream.js'
 
@@ -117,7 +118,27 @@ export async function apply(ctx: Context, config: McpScopeConfig): Promise<void>
     return () => void activeRoots.delete(ctx[Context.root])
   }, 'mcp-scope.instance')
 
-  const getDoc = () => readDocument(config)
+  const warnedTransport = new Set<string>()
+  const getDoc = () => {
+    // Inspect the RAW decoded rows: canonicalDoc strips transport-incompatible
+    // fields by design, but the host should at least leave a trace (upstream
+    // rejects these at config-write time). This warning is the only trace: the
+    // settings UI does NOT render a field-level notice for an unedited row.
+    for (const row of fieldValue(config.servers)) {
+      const extras = transportExtrasOf(row)
+      if (extras.length === 0) continue
+      const record = row as { serverName?: unknown; transport?: unknown }
+      const name = typeof record.serverName === 'string' ? record.serverName : '?'
+      const transport = typeof record.transport === 'string' ? record.transport : '?'
+      const key = name + ':' + extras.join(',')
+      if (warnedTransport.has(key)) continue
+      warnedTransport.add(key)
+      ctx.logger.warn(
+        'mcp-scope(' + name + '): ignoring fields not valid for transport "' + transport + '": ' + extras.join(', '),
+      )
+    }
+    return readDocument(config)
+  }
 
   // The bridge manager: per-definition seats (façades + one private official
   // host each) and the per-agent applier. It reads the LIVE Config references

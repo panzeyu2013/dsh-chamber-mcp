@@ -13,6 +13,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
+## [0.2.7] - 2026-11-29
+
+Adds the official-plane read-only ledger, long-poll status refresh and probe
+diagnostics, and closes the "cannot test a globally disabled server" gap. The
+workspace gate, per-agent registration, capture-only façade and token-free wire
+are unchanged; global/ACP management stays with the official plane. **Versioning
+note:** the maintainer directed the planned next-batch Host/long-poll items into
+`0.2.7`; it is a feature/minor-content release under that number (not a
+patch-only release).
+
+### Added
+
+- **Host MCP tab (official-plane ledger).** A full status response now carries
+  `host: HostFleetView` (cap 200 rows) projected from the official
+  `mcpManager.list()` — fixed phase/code fields only, never `lastError`,
+  cleanup text, attempt ids/URLs or transport/config fields. The settings
+  section renders a third read-only tab when the plane is available; rows carry
+  global/retained/name-conflict tags and no action controls. The tab recovers
+  without a reload: polling no longer gates on a non-empty document, so the
+  official plane can appear while the plugin document is empty.
+- **Long-poll refresh.** `GET /api/mcp-scope.status?wait=<1..25>` (full view
+  only) resolves on the next status/capture change or the timeout; background
+  polling uses it when the Host tab is not active **and the document has rows**.
+  Mount/action/Host-tab
+  refreshes stay immediate (a pending wait is aborted), `waited: true` marks a
+  wait-path answer, and an old/unavailable route falls back to the 10 s poll.
+  Waiters are capped at 64 (excess readers get an immediate answer).
+  `?server=NAME` + wait is a 400 and never a new route.
+- **Gateway long-poll verified.** The 0.2.7 wait path was measured through the
+  gateway proxy behavior: 0.4.5 arms a 45 s non-long-RPC header window, so a
+  25 s wait returns 200 with a 20 s margin; a 50 s answer times out at 45 s.
+  Probe `timeoutMs` is capped at 30 s for the same reason. Evidence:
+  `.scratch/research/gateway-longpoll-probe.md`.
+- **Official manager watch as wake-only.** The host half structurally uses
+  `ctx.get('mcpManager')?.watch(signal)` when present; each list change wakes
+  pending status readers, but no upstream field/text is copied into our wire.
+  Absent/broken watch falls back to the status wait timeout.
+- **Custom capture cap is configurable.** `maxSyncTools` (hand-edited; preserved by schema decode/draft;
+  default 2000, 1..10000) overrides the eager-capture cap per server; the editor
+  preserves the value but does not render an input yet. It remains a safety
+  bound, not upstream parity.
+- **Fresh probe option.** `test` accepts `probe.fresh: true` and the server
+  detail's Test options checkbox makes a connected row open a new client
+  instead of returning the live count; any explicit probe cap also forces a
+  fresh probe (otherwise caps would be silently ignored). Disabled/manual-stopped
+  probes were already fresh.
+- **Probe detail and options.** The `test` action accepts fixed optional
+  `probe: { timeoutMs?, maxPages?, maxToolNames? }` (bounded 30 s / 512 / 4096;
+  the server detail exposes a Test options disclosure)
+  and reports `durationMs` plus a sanitised `serverInfo {name, version}`;
+  raw advertised tool names and upstream messages still never cross the wire.
+- **Disabled-row test.** `test` now probes a globally disabled or manually
+  stopped server through a temporary seat (official manager parity: test before
+  enabling); connect/disconnect/restart keep refusing a disabled row. The
+  temporary seat is released after the probe; OAuth rows and an in-flight
+  authorization attempt are exempt so a probe cannot abort a browser flow.
+
+### Fixed
+
+- **Probe lifecycle.** The `test` action forwards the request abort signal to the
+  probe, and server removal/unmount aborts then drains in-flight probes before
+  disposing the seat/host (matching the upstream `allSettled` ordering). A
+  successful exchange with unconfirmed cleanup now reports the fixed `cleanup`
+  code instead of `ok:true`.
+- **Cross-transport fields are host-warned and repaired by a clean edit.** A
+  stdio row carrying `url`/`headers`/`oauth`, or an HTTP row carrying
+  `command`/`args`/`cwd`/`env`/`envKeys`, is logged once by the host and stripped
+  from the canonical row. Opening/saving that row re-submits a clean row and
+  repairs it; a caller that submits raw extras is refused with the field names.
+  Unrelated add/remove/global toggles stay usable — a whole-document gate would
+  deadlock when multiple bad rows exist.
+- **Host log redaction.** `safeErrorText` now redacts URL query/fragment values,
+  `Bearer`/`Basic` credentials and credential-shaped key/value assignments
+  before the one-line sanitizer. Wire output is unchanged (fixed codes only).
+- **Host-tab repaint.** `runtimeSnapshotsEqual` compares the host ledger
+  field-by-field (ignoring its `at`), so a changed official fleet repaints and
+  an unchanged poll does not; `refreshAll` publishes host, `refreshServer`
+  preserves it.
+
+### Changed
+
+- **Probe options are exposed.** The server detail has a `Test options`
+  disclosure for the three bounded caps (30 s / 512 / 4096; 30 s keeps the
+  probe inside the gateway's 45 s non-long-RPC window); blank fields use the
+  upstream 10 s / 16 / 512 defaults. Invalid values are ignored.
+- **Docs.** README/acceptance/design state the read-only official-plane bridge,
+  the disabled-row probe, probe options/detail and the long-poll fallback; the
+  existing limits (web-app global/ACP use the official plane; headless/CLI has
+  no official MCP manager; no official fleet actions) are unchanged.
+
 ## [0.2.6] - 2026-11-27
 
 The **first stable release of the 0.2.6 line** and the architecture-A landing.

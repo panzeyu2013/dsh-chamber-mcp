@@ -92,7 +92,7 @@ dsh plugin --profile web add file:./.smoke/dsh-chamber-mcp-<version>.tgz
 ```
 
 - **服务器身份** = `serverName`；`overrides` 的值必须恰好是 `true`；跨字段唯一性（重名服务器 / 重复 env 键 / 重复请求头名）由编辑器在写入前拦截，schema 只管形状与命名契约。
-- **连接/工具加载字段**：服务器行还支持 `startupTimeoutMs`、`closeTimeoutMs`、`toolCallTimeoutMs`（旧 `timeoutMs` 仅读兼容）与 `toolLoading: eager / on-demand`；http 行有 `oauth` 块（`clientId`/`scope` 可选，`credentialKey` 一般由插件派生、无需手写）。`reconnect` 是导入透传（schema 保存它、挂载的官方 host 在连接时解析，编辑器不暴露）；`maxInstructionBytes`、`catalogDescriptionMaxLength`、`failOnStartupError` 与 `expandTemplates` 只保留在 schema 里供手改文档，编辑器导入会提示并剥离——不是透传。
+- **连接/工具加载字段**：服务器行还支持 `startupTimeoutMs`、`closeTimeoutMs`、`toolCallTimeoutMs`（旧 `timeoutMs` 仅读兼容）与 `toolLoading: eager / on-demand`；http 行有 `oauth` 块（`clientId`/`scope` 可选，`credentialKey` 一般由插件派生、无需手写）。`reconnect` 是导入透传（schema 保存它、挂载的官方 host 在连接时解析，编辑器不暴露）；`maxInstructionBytes`、`catalogDescriptionMaxLength`、`failOnStartupError` 与 `expandTemplates` 不在 schema 声明，但 schemastery 保留未知键、normalizer 保留已知字段，供手改文档存活；编辑器导入会提示并剥离——不是透传。
 - **凭据值**只在凭据域（默认 `$DSH_HOME/.credentials.yaml`）；设置文档只存 `${credential:REF}` 模板字符串，连接时由官方实例解析，值从不持久化回文档。
 - 旧 `settings.yaml` 的 `mcp-scope:` 段由 loader 在首次启动时导入一次（导入后文件改名 `settings.yaml.imported`）——这是上游 loader 的旧配置迁移，与本插件的代际支持无关。
 - 手改若破坏 schema，该 entry 启动时**不激活**：日志点名错误，设置分区显示不可用（没有就地修复表单）。
@@ -105,7 +105,9 @@ dsh plugin --profile web add file:./.smoke/dsh-chamber-mcp-<version>.tgz
 | 唯一声明线（peer 范围） | `^0.2.3-alpha.2`；cordis `~4.2.0-alpha.1`（`dsh-mcp-client` 是必需 peer） |
 | 实机验证锚点 | 只有这条线：`DSH_ANCHOR_CLI` / CI 的 `DSH_SMOKE_ANCHORS` 必须指向 **0.2.3-alpha.2** 的 CLI（每条声明线一次 M0/M1） |
 
-**单线支持窗口。** 0.2.6 线只声明**一条**支持线 `^0.2.3-alpha.2`：编译锚点、dev 固定、CI 守卫与实机 smoke 都只对这条线。上一代的多线窗口已经结束——**0.2.5 冻结为旧线末版**（0.2.0/0.2.1/0.2.2 不再声明，也不再编译验证或实机验证）。本仓库不为旧代际保留兼容或 shim：0.2.3-alpha.2 移除了 `ctx.root` 属性，源码三处直接改成 `ctx[Context.root]`（没有 feature-detect 回退）；宿主版本不在 peer 范围内时，运行时的插件兼容预检会在加载前拒绝该行，需先升级 dsh。2026-11-27 的正式版门禁：`npm run check` 绿（37 个 spec 文件 / 812 个测试，覆盖率 statements/lines 93.27%、branches 87.27%、functions 89.22%，含打包校验）、`verify-generation 0.2.3-alpha.2` PASS（同代际无需 `--pin`）、alpha.2 M0 实机 smoke PASS（安装/启动、设置写入 → volatile 提交 → reconcile → 连接、重启后路由仍列出工具（按工作区注入本身由真实挂载 seam 测试与 applier 集成套件断言，不由该 headless smoke 断言））。
+**单线支持窗口。** 0.2.7 线只声明**一条**支持线 `^0.2.3-alpha.2`：编译锚点、dev 固定、CI 守卫与实机 smoke 都只对这条线。上一代的多线窗口已经结束——**0.2.5 冻结为旧线末版**（0.2.0/0.2.1/0.2.2 不再声明，也不再编译验证或实机验证）。本仓库不为旧代际保留兼容或 shim：0.2.3-alpha.2 移除了 `ctx.root` 属性，源码三处直接改成 `ctx[Context.root]`（没有 feature-detect 回退）；宿主版本不在 peer 范围内时，运行时的插件兼容预检会在加载前拒绝该行，需先升级 dsh。2026-11-29 的 0.2.7 门禁：`npm run check` 绿（41 个 spec 文件 / 883 个测试，覆盖率 statements/lines 93.43%、branches 87.01%、functions 89.57%，含打包校验）、`verify-generation 0.2.3-alpha.2` PASS（同代际无需 `--pin`）、alpha.2 M0 实机 smoke PASS（安装/启动、设置写入 → volatile 提交 → reconcile → 连接、重启后路由仍列出工具（按工作区注入本身由真实挂载 seam 测试与 applier 集成套件断言，不由该 headless smoke 断言））；Host MCP tab 真实浏览器验收 PASS（空 document + 迟到官方平面）。
+
+**0.2.7 增加官方平面只读台账（Host MCP tab）、状态长轮询、禁用服务器 test/probe、probe 耗时/服务器身份，以及 host 日志脱敏。** Host tab 只读展示官方 `dsh-mcp-manager` 的 fleet（`RuntimeStatusView.host`，最多 200 行），不带任何测试/重启/授权按钮；**其余与上游的差异均为功能定位差异**（workspace 门控、只读官方平面、token-free wire、无全局/ACP/register、公开 API、bounded safety caps、本地长轮询）；官方 `watch` 只作为长轮询唤醒源，Test options 提供 fresh probe 复选框，隐藏的 `maxSyncTools` 可调捕获上限；web-app 全局管理仍由官方 `dsh-mcp-manager` 负责；ACP 是官方 per-session 平面；headless/CLI **没有**官方 MCP manager，本插件的 headless host half 也不提供管理 UI。测试全局禁用的服务器现在可用（官方 probe 语义），探测后会释放临时 seat；OAuth 行/进行中的授权不会被探测中断。
 
 **0.2.6 是 0.2.6 线的首个正式版，也是架构 A 的落地版。** 连接层退役进官方 `McpClientHost` 实例（每台服务器一个隔离 seat fiber + 四个只捕获 façade + applier 独占 fan-out），新增按需工具加载与 OAuth 浏览器授权；客户端增加官方 `settings.section.icon` 图标位、OAuth 面板、目录提示与「加载工具」转录行。完整行为变化清单与已延迟项见 `docs/design.md` §5(g)，已知限制见 `docs/acceptance.md`。
 
@@ -139,7 +141,7 @@ dsh plugin --profile web remove dsh-chamber-mcp   # 之后重启实例
 | --- | --- |
 | [`docs/README.en.md`](docs/README.en.md) | 本 README 的英文版 |
 | [`docs/design.md`](docs/design.md) | 架构：宿主/浏览器两半、官方实例挂载 + 按工作区注入模型、设置文档、启动时序、OAuth O2、wire 词汇、行为变化账本、UI 布局参考 |
-| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E13 / C1–C6）、线路已知限制与 0.2.6 门禁证据 |
+| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E15 / C1–C6）、线路已知限制与 0.2.7 门禁证据 |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 发布与 CI 运行手册 |
 
 ## License

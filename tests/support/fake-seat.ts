@@ -151,6 +151,8 @@ export interface FakeSeatOptions {
   /** Outcome of an explicit probe; an error is thrown instead. */
   probeResult?: McpProbeResult
   probeError?: Error
+  /** Optional gate the probe awaits before settling (race tests). */
+  probeGate?: Promise<void>
   /**
    * Initial activation status: `mount()` settles ready with it immediately
    * (the manager's activation continuation runs without a test-driven resolve).
@@ -301,11 +303,19 @@ export class FakeSeat implements ServerSeat {
     return this.host.authorization(config, changed)
   }
 
-  probe(config: Config, probeOptions?: McpProbeOptions): Promise<McpProbeResult> {
+  async probe(config: Config, probeOptions?: McpProbeOptions): Promise<McpProbeResult> {
     this.probeCalls.push({ config, options: probeOptions })
+    const signal = probeOptions?.signal
+    if (signal?.aborted === true) throw new DOMException('aborted', 'AbortError')
+    if (this.options.probeGate !== undefined) {
+      const abort = new Promise<never>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+      })
+      await Promise.race([this.options.probeGate, abort])
+    }
     const error = this.options.probeError
-    if (error !== undefined) return Promise.reject(error)
-    return Promise.resolve(this.options.probeResult ?? { ok: true, toolNames: [], truncated: false, durationMs: 1, closeConfirmed: true })
+    if (error !== undefined) throw error
+    return this.options.probeResult ?? { ok: true, toolNames: [], truncated: false, durationMs: 1, closeConfirmed: true }
   }
 
   async disposeSeat(): Promise<void> {
