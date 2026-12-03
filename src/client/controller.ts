@@ -397,6 +397,8 @@ export type SaveOutcome =
   | {
       ok: false
       reason: 'invalid' | 'conflict' | 'save-failed' | 'secret-write-failed' | 'transport'
+      /** A timed-out host mutation: it may still land after this outcome. */
+      uncertain?: boolean
       /** Transport-incompatible field names for a `transport` refusal. */
       fields?: string[]
       refs?: string[]
@@ -439,7 +441,8 @@ export interface TextSeat {
 /** Localized text of a failed outcome through the caller's translate seat. */
 export function failureText(t: TextSeat, failure: SaveFailure): string {
   const params = failureParams(failure)
-  const base = params === undefined ? t(failureKey(failure)) : t(failureKey(failure), params)
+  const key = failure.reason === 'save-failed' && failure.uncertain === true ? 'error.saveUnknown' : failureKey(failure)
+  const base = params === undefined ? t(key) : t(key, params)
   const kept = failure.keptSecretRefs
   if (kept === undefined || kept.length === 0) return base
   return `${base} ${t('error.conflictKeptRefs', { refs: kept.join(', ') })}`
@@ -475,6 +478,21 @@ export interface ConfigFormPort {
   }
   subscribe(listener: () => void): () => void
   mutate(ops: readonly SettingsPathOpView[], expectedRevision?: number): Promise<unknown>
+}
+
+/** Construction options of the settings controller (tests inject a short budget). */
+export interface ControllerOptions {
+  /** Absolute budget of one host/credential write before it maps to save-failed. */
+  readonly writeBudgetMs?: number
+}
+
+/** A guarded write exceeded its budget; the underlying operation may still land. */
+export class WriteTimeoutError extends Error {
+  readonly code = 'settings/write-timeout'
+  constructor(label: string) {
+    super('settings write did not settle: ' + label)
+    this.name = 'WriteTimeoutError'
+  }
 }
 
 /** Structural subset of the 0.2.2-generation `remote.credentials` namespace. */
@@ -581,10 +599,89 @@ export class McpScopeController {
    */
   private writeTail: Promise<unknown> = Promise.resolve()
 
-  constructor(scope: ConfigFormPort, credentials: CredentialsGateway) {
+  constructor(
+    scope: ConfigFormPort,
+    credentials: CredentialsGateway,
+    options: ControllerOptions = {},
+  ) {
     this.scope = scope
     this.credentials = credentials
+    this.writeBudgetMs = options.writeBudgetMs ?? 30_000
     this.snapshot = this.derive()
+  }
+
+  /** Default write budget: settings mutations are local and normally sub-second. */
+  private readonly writeBudgetMs: number
+  private readonly guardTimers = new Set<ReturnType<typeof setTimeout>>()
+  /** Per-ref write generation: a later set supersedes an earlier late cleanup. */
+  private readonly secretGeneration = new Map<string, number>()
+
+  /**
+   * Bound one host/credential write. A hung write must not keep the settings
+   * UI's Saving… state (or the shared write tail) forever: it maps to the
+   * existing `save-failed` outcome, and the late result is swallowed. The
+   * revision fence still protects a write that lands after the timeout.
+   */
+  private guard<T>(work: Promise<T>, label: string): Promise<T> {
+    const budgetMs = this.writeBudgetMs
+    if (!(budgetMs > 0)) return work
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.guardTimers.delete(timer)
+        void work.catch(() => undefined)
+        reject(new WriteTimeoutError(label))
+      }, budgetMs)
+      this.guardTimers.add(timer)
+      work.then(
+        (value) => {
+          this.guardTimers.delete(timer)
+          clearTimeout(timer)
+          resolve(value)
+        },
+        (error: unknown) => {
+          this.guardTimers.delete(timer)
+          clearTimeout(timer)
+          reject(error)
+        },
+      )
+    })
+  }
+
+  /**
+   * A credential set that times out may still land after the save was aborted.
+   * The document mutation is never attempted in that branch, so the literal has
+   * no reference: clean it up best-effort when the late set settles. If the set
+   * never settles there is nothing to clean (the value never lands).
+   */
+  private async guardCredentialSet(work: Promise<void>, ref: string, generation: number): Promise<void> {
+    try {
+      await this.guard(work, 'set')
+    } catch (error) {
+      if (error instanceof WriteTimeoutError) {
+        void work.then(
+          () => this.cleanupLateSecret(ref, generation),
+          () => undefined,
+        )
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Best-effort cleanup of a credential set that timed out but landed later.
+   * Only safe when the ref is NOT referenced by the current document and no
+   * newer write for the ref exists: an edit target or a retry must keep its
+   * value. A concurrent document write that adds the ref between this check
+   * and the unset is an unavoidable best-effort race (the value stays).
+   */
+  private async cleanupLateSecret(ref: string, generation: number): Promise<void> {
+    if ((this.secretGeneration.get(ref) ?? 0) !== generation) return
+    if (credentialRefsOfDoc(this.snapshot.doc).includes(ref)) return
+    try {
+      await this.guard(this.credentials.unset(ref), 'unset')
+    } catch {
+      /* best-effort: an unset failure leaves the literal for Clear */
+    }
   }
 
   /** Observable face of the store (getSnapshot stable between publishes). */
@@ -634,6 +731,8 @@ export class McpScopeController {
     this.unsubscribeScope?.()
     this.unsubscribeScope = undefined
     this.listeners.clear()
+    for (const timer of this.guardTimers) clearTimeout(timer)
+    this.guardTimers.clear()
   }
 
   /** Re-read the scope snapshot and re-describe current refs. */
@@ -678,7 +777,7 @@ export class McpScopeController {
     const generation = ++this.credentialsGeneration
     const refsAtStart = refs
     try {
-      const views = await this.credentials.describe(refs)
+      const views = await this.guard(this.credentials.describe(refs), 'describe')
       if (this.disposed) return
       if (generation !== this.credentialsGeneration) return // superseded by a newer run
       const refsNow = credentialRefsOfDoc(this.snapshot.doc)
@@ -945,7 +1044,7 @@ export class McpScopeController {
   private async unsetCredentialNow(ref: string): Promise<SaveOutcome> {
     if (!CREDENTIAL_REF_PATTERN.test(ref)) return { ok: false, reason: 'invalid' }
     try {
-      await this.credentials.unset(ref)
+      await this.guard(this.credentials.unset(ref), 'unset')
     } catch {
       return { ok: false, reason: 'secret-write-failed', refs: [ref] }
     }
@@ -999,7 +1098,7 @@ export class McpScopeController {
     const dirtyRefs = [...new Set(dirty.map((secret) => secret.ref))]
     if (dirtyRefs.length > 0) {
       try {
-        const fresh = await this.credentials.describe(dirtyRefs)
+        const fresh = await this.guard(this.credentials.describe(dirtyRefs), 'describe')
         credentialViews = { ...base.credentials, ...fresh }
       } catch {
         /* degraded: every dirty ref stays unknown/protected */
@@ -1014,8 +1113,10 @@ export class McpScopeController {
     const failedRefs: string[] = []
     const newlyStored: string[] = []
     for (const secret of dirty) {
+      const generation = (this.secretGeneration.get(secret.ref) ?? 0) + 1
+      this.secretGeneration.set(secret.ref, generation)
       try {
-        await this.credentials.set(secret.ref, secret.value)
+        await this.guardCredentialSet(this.credentials.set(secret.ref, secret.value), secret.ref, generation)
         newlyStored.push(secret.ref)
       } catch {
         failedRefs.push(secret.ref)
@@ -1031,6 +1132,13 @@ export class McpScopeController {
     if (plan.ops.length > 0) {
       const written = await this.applyOps(plan.ops, base.revision, next)
       if (!written.ok) {
+        // An uncertain timeout never proved the mutation was refused: the doc
+        // may land later, so the newly stored secrets must NOT be deleted.
+        if (written.uncertain === true) {
+          return dirty.length > 0
+            ? { ...written, keptSecretRefs: dirty.map((secret) => secret.ref) }
+            : written
+        }
         // Doc write refused/conflicted: undo the secrets this attempt wrote
         // (new refs only), then report. Refs that already held a value keep
         // the newly typed literal — the old value cannot be restored — and
@@ -1068,7 +1176,7 @@ export class McpScopeController {
   private async unsetQuietly(refs: readonly string[]): Promise<void> {
     for (const ref of refs) {
       try {
-        await this.credentials.unset(ref)
+        await this.guard(this.credentials.unset(ref), 'unset')
       } catch {
         // Best effort: an unset refusal (e.g. inherited-env shadowing) must
         // not fail an already committed removal.
@@ -1096,13 +1204,16 @@ export class McpScopeController {
   ): Promise<SaveOutcome> {
     let thrown: unknown
     try {
-      await this.scope.mutate(ops, expectedRevision)
+      await this.guard(this.scope.mutate(ops, expectedRevision), 'mutate')
     } catch (error) {
       thrown = error
     }
     if (this.disposed) return { ok: false, reason: 'save-failed' }
     this.refresh()
     if (thrown !== undefined) {
+      if (thrown instanceof WriteTimeoutError) {
+        return { ok: false, reason: 'save-failed', uncertain: true }
+      }
       return { ok: false, reason: classifySaveError(thrown) }
     }
     return docsEqual(this.snapshot.doc, expectedDoc) ? { ok: true } : { ok: false, reason: 'conflict' }

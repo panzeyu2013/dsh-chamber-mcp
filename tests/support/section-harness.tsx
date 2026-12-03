@@ -18,6 +18,7 @@ import type {
   RuntimeAuthorizeResult,
   RuntimeProbeOptions,
   RuntimeSnapshot,
+  RuntimeStore,
   RuntimeTestResult,
   ToolListView,
 } from '../../src/client/runtime.ts'
@@ -121,6 +122,13 @@ export interface MountOptions {
   /** Collected when a render asks for a key its dictionary does not carry. */
   missingKeys?: string[]
   actions?: Actions
+  /**
+   * A REAL runtime store to drive this mount: the hook reads its snapshot, the
+   * action callbacks delegate to it and every publish re-renders. This is what
+   * exercises the store-owned ActionSession pending state end to end (plain
+   * harness actions keep the pre-store behaviour for the acceptance suites).
+   */
+  runtimeStore?: RuntimeStore
   /** Document status at mount (a live change goes through `setDocStatus`). */
   docStatus?: DocStatus
   wsState?: 'idle' | 'loading' | 'error'
@@ -175,10 +183,11 @@ export function cleanupSections(): void {
 }
 
 export function mountSection(options: MountOptions): Harness {
+  const store = options.runtimeStore
   const live = {
     doc: options.doc,
     revision: options.revision ?? 3,
-    runtime: options.runtime,
+    runtime: store === undefined ? options.runtime : store.getSnapshot(),
     wsItems: options.wsItems ?? [],
     docStatus: options.docStatus ?? ('ready' as DocStatus),
     writable: options.writable ?? true,
@@ -210,6 +219,10 @@ export function mountSection(options: MountOptions): Harness {
   // testing the harness instead of the component.
   const refreshRuntime = async (refreshOptions?: { silent?: boolean; server?: string }): Promise<void> => {
     calls.refresh.push({ silent: refreshOptions?.silent, server: refreshOptions?.server })
+    if (store !== undefined) {
+      await store.refresh(refreshOptions)
+      return
+    }
     if (actions.refreshRuntime !== undefined) await actions.refreshRuntime(refreshOptions)
   }
   const addServer = async (input: unknown): Promise<{ ok: boolean }> => {
@@ -286,35 +299,49 @@ export function mountSection(options: MountOptions): Harness {
   }
   const connectServer = async (name: string): Promise<unknown> => {
     calls.connect.push(name)
+    if (store !== undefined) return store.act(name, 'connect')
     return actions.connectServer !== undefined ? actions.connectServer(name) : {}
   }
   const disconnectServer = async (name: string): Promise<unknown> => {
     calls.disconnect.push(name)
+    if (store !== undefined) return store.act(name, 'disconnect')
     return actions.disconnectServer !== undefined ? actions.disconnectServer(name) : {}
   }
   const restartServer = async (name: string): Promise<unknown> => {
     calls.restart.push(name)
+    if (store !== undefined) return store.act(name, 'restart')
     return actions.restartServer !== undefined ? actions.restartServer(name) : {}
   }
   const testServer = async (name: string, probe?: RuntimeProbeOptions): Promise<RuntimeTestResult> => {
     calls.test.push(name)
     calls.testProbe.push(probe)
+    if (store !== undefined) return store.test(name, probe)
     return actions.testServer !== undefined ? actions.testServer(name, probe) : { ok: true, toolCount: 0 }
   }
   const authorizeServer = async (name: string): Promise<RuntimeAuthorizeResult> => {
     calls.authorize.push(name)
+    if (store !== undefined) return store.authorize(name)
     return actions.authorizeServer !== undefined ? actions.authorizeServer(name) : { name, phase: 'unknown' }
   }
   const cancelAuthorization = async (name: string, attemptId: string): Promise<void> => {
     calls.cancel.push({ server: name, attemptId })
+    if (store !== undefined) {
+      await store.cancelAuthorization(name, attemptId)
+      return
+    }
     if (actions.cancelAuthorization !== undefined) await actions.cancelAuthorization(name, attemptId)
   }
   const signOutServer = async (name: string): Promise<void> => {
     calls.signOut.push(name)
+    if (store !== undefined) {
+      await store.signOut(name)
+      return
+    }
     if (actions.signOutServer !== undefined) await actions.signOutServer(name)
   }
   const loadTools = async (name: string): Promise<ToolListView> => {
     calls.tools.push(name)
+    if (store !== undefined) return store.tools(name)
     return actions.loadTools !== undefined
       ? actions.loadTools(name)
       : { mode: 'definitions', tools: [], truncated: false, total: 0 }
@@ -332,7 +359,7 @@ export function mountSection(options: MountOptions): Harness {
   const workspacesHook = ((selector: (snapshot: unknown) => unknown) =>
     selector(workspaceStateOf(live))) as unknown as McpScopeSectionProps['useWorkspaces']
   const runtimeHook = ((selector: (snapshot: unknown) => unknown) =>
-    selector(live.runtime ?? EMPTY_RUNTIME)) as unknown as McpScopeSectionProps['useRuntime']
+    selector(store === undefined ? (live.runtime ?? EMPTY_RUNTIME) : store.getSnapshot())) as unknown as McpScopeSectionProps['useRuntime']
 
   const propsOf = (): McpScopeSectionProps => ({
     close: () => {},
@@ -364,6 +391,10 @@ export function mountSection(options: MountOptions): Harness {
   document.body.appendChild(host)
   const root: Root = createRoot(host)
   root.render(<McpScopeSection {...propsOf()} />)
+  const unsubscribe = store?.subscribe(() => {
+    live.runtime = store.getSnapshot()
+    root.render(<McpScopeSection {...propsOf()} />)
+  })
 
   let unmounted = false
   const harness: Harness = {
@@ -384,6 +415,7 @@ export function mountSection(options: MountOptions): Harness {
     unmount: () => {
       if (unmounted) return
       unmounted = true
+      unsubscribe?.()
       root.unmount()
       host.remove()
     },

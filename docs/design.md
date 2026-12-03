@@ -310,9 +310,9 @@ breaking a child's creation.
 | `src/shared/{model,defaults,wire,oauth}.ts` | pure shared model: canonical document + `validateDoc`, the ONE defaults table / field vocabulary / normalizer, the frozen host↔browser wire contract (zero imports), and the browser-safe OAuth vocabulary |
 | `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.2.3 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture and the section harnesses |
 | `tests/fixture/{mcp-fixture-server.mjs,oauth-auth-server.mjs}` | spawnable real MCP stdio fixture (add/greet/fail/image/crash/admin.reset/dyn_add/env_probe; instructions, one resource and one URI TEMPLATE; the unused oversized/no-resources experiment switches were removed) and the in-process fake OAuth authorization server |
-| `tests/tools.spec.ts`, `tests/host/*.spec.ts` | 19 host suites + `tests/tools.spec.ts`; browser half 17 client suites; 3 acceptance suites; `tests/delegation.spec.ts` — repo total **883 tests / 41 files** |
+| `tests/tools.spec.ts`, `tests/host/*.spec.ts` | 20 host suites + `tests/tools.spec.ts`; browser half 20 client suites; 3 acceptance suites; `tests/delegation.spec.ts` — repo total **943 tests / 45 files** |
 
-Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green at `0.2.7` on the final27 working tree (2026-11-29): **41 spec files / 883 tests**, coverage statements/lines **93.43 %**, branches **87.01 %**, functions **89.57 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/check-0.2.7-final27.log` (EXIT 0), `.scratch/exec/verify-gen-0.2.7-final8.log` (`verify-generation 0.2.3-alpha.2` PASS, no `--pin`) and `.scratch/exec/smoke-0.2.7-final8.log` (alpha.2 M0 live smoke PASS). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract.
+Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green at `0.3.0` on the working tree (2026-12-03, unreleased): **45 spec files / 943 tests**, coverage statements/lines **93.15 %**, branches **86.32 %**, functions **89.90 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/check-verify16.log` (EXIT 0), `.scratch/exec/verify-generation-0.3.0-final3.log` (`verify-generation 0.2.3-alpha.2` PASS, no `--pin`) and `.scratch/exec/smoke-0.3.0-final3.log` (alpha.2 M0 live smoke PASS). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract.
 
 **Deleted by this line:** `src/server.ts`, `src/transport.ts`, `src/server-context.ts`, `src/tools.ts` (the plugin's own connection layer) and `src/client/nav-icon.ts` (the retired DOM patch). The host half no longer owns a transport, a definition builder or a resource-provider registrar of its own.
 
@@ -550,8 +550,8 @@ behaviour-change ledger and the deferred register.
    `~4.2.0-alpha.1`) and the live smoke runs one anchor of that line. The
    multi-line window (0.2.0/0.2.1/0.2.2) is closed: **0.2.5 is frozen as the
    last release of the old line**, and this tree carries no compatibility shims
-   for older generations. Measured on 2026-11-29: `npm run check` green
-   (41 files / 883 tests, coverage thresholds, packed artifact + determinism),
+   for older generations. Measured on 2026-12-03: `npm run check` green
+   (45 files / 943 tests, coverage thresholds, packed artifact + determinism),
    `verify-generation 0.2.3-alpha.2` PASS with NO `--pin` (the dev pin IS the
    generation under test) and the alpha.2 M0 live smoke PASS. The mounted
    client layer is still the v2 SDK, owned by the official instance: this
@@ -686,20 +686,28 @@ behaviour-change ledger and the deferred register.
   parameter keeps the untouched full view (so one card refreshes itself without
   re-reading the table). A removed row whose teardown is unconfirmed stays as a
   `configured:false` orphan row.
+  The action-lifecycle additions are optional: `lastAction` on every row,
+  `actions` (cap 8) on `?server=` views, and `chain` on the full view.
 - **Error text never crosses the wire.** Routes carry ONLY a fixed
   host-generated `code` (plus a fixed message for business failures); the
   raw/sanitized transport text stays in the host log. The earlier
   `***`-redaction approach was removed: remote bodies (which the SDK embeds in
   errors) can echo a credential in an encoding the substring pass cannot catch,
   and "no secret in any response" is only enforceable by never sending the text.
-- **Seven actions** (POST `/api/mcp-scope.action`, all serialized on the
-  manager's mutation chain): `connect` (clears the manual-stop latch),
+- **Seven actions** (POST `/api/mcp-scope.action`). Six are serialized on the
+  target server's scheduler lane (settings changes are coalesced intents on that lane):
+  `connect` (clears the manual-stop latch),
   `disconnect` (latches by definition fingerprint and revokes first),
-  `restart`, `test` (read-only on a connected generation; otherwise a
-  throwaway seat-host probe; its fixed codes include `oauth-required`),
+  `restart`,
   `authorize`, `cancel-authorization` and `sign-out` (sign-out ordering is
   retire → disposeOwner → unmount → `deleteRecord` → mount; an unconfirmed
-  cleanup keeps the grant and reports `failed{cleanup}`). Business failures map
+  cleanup keeps the grant and reports `failed{cleanup}`). `test` runs off the
+  lanes as a read-only probe (a connected generation is reported without a
+  second connection; otherwise a throwaway seat-host probe); its fixed codes
+  include `oauth-required`. Every action has a per-kind reply budget measured
+  from handler entry (30 s default, `test` 40 s, `authorize` 35 s; hard ceiling
+  40 s, below the chamber gateway's 45 s non-long-RPC window): a reply timeout
+  answers `504 {code:'timeout'}` while the action itself may still run. Business failures map
   to 400/404/409/500 (`oauth-not-configured`/`oauth-unavailable`/`oauth-busy`
   and config/load: 409; `oauth-failed`/`oauth-cleanup`: 500).
 - **Manual stop.** `manualStopped` is keyed by the definition fingerprint: a
@@ -893,7 +901,7 @@ written — through the platform's own seams rather than a new channel:
 
 ### (g) Landed architecture A (0.2.6 line, extended at 0.2.7)
 
-**Status: LANDED at `0.2.6`; 0.2.7 adds the read-only official-plane ledger (Host MCP tab), long-poll status refresh and probe diagnostics.** This section is the authoritative
+**Status: LANDED at `0.2.6`; 0.2.7 adds the read-only official-plane ledger (Host MCP tab), long-poll status refresh and probe diagnostics; 0.3.0 adds runtime action liveness (§5(h)).** This section is the authoritative
 description of the shipped architecture; §4 and §5(c) describe its runtime
 consequences, and §5 lists the module inventory. User-facing limitations:
 `docs/acceptance.md` §"Known limitations".
@@ -914,8 +922,9 @@ and the transcript/notice lanes.
 **Module responsibilities (host half).**
 - `manager.ts` — orchestrator and lifecycle owner: document→records diff,
   seat/instance mount/unmount, capture coalescing/publication, status
-  projection, conflict/cleanup guards, the seven actions, the OAuth lifecycle
-  port and the serialized mutation chain.
+  projection, conflict/cleanup guards, the seven actions (six on the target
+  server's lane, `test` off-lane), the OAuth lifecycle port and the per-server
+  scheduler lanes (settings changes are coalesced reconcile intents on them).
 - `server-fiber.ts` — the seat: isolation + façades + private-host creation
   inside one child fiber; exposes mount/capture/reset/disposeSeat/
   authorization/probe/disposeSeat. Its `apply` never mounts (activation order).
@@ -948,8 +957,8 @@ and the transcript/notice lanes.
 
 **Seat lifecycle sequence (measured; `tests/host/upstream-mount-gate.spec.ts`
 drives production modules end to end).**
-1. `reconcile()` runs on the manager's serialized mutation chain and diffs the
-   live document against the tracked records.
+1. `reconcile()` runs as a coalesced per-server reconcile intent on that
+   server's lane and diffs the live document against the tracked records.
 2. A new/enabled server: `ensureSeat` → `createServerSeat` starts the seat
    child fiber (`ctx.plugin(seatPlugin)`) and awaits it; the seat `apply`
    isolates the five labels, installs the façades, constructs the private
@@ -998,7 +1007,7 @@ seam-exempt) and never fans out from the façade.
 3. The official flow owns PKCE/DCR, the `webserver/request` callback listener
    and the grant-commit effect on the seat fiber; the attempt view is projected
    token-free (id, phase, authorization URL only while `waiting-browser`).
-4. The manager waits OUTSIDE the mutation chain (bounded ~5 s) for
+4. The manager waits OUTSIDE the lanes (bounded ~5 s) for
    `waiting-browser`/a terminal phase and returns the view, so the browser
    opens the page from the action response without polling; the grant commit
    reaches the browser as `credentials/record-updated` and the store refreshes
@@ -1029,7 +1038,13 @@ seam-exempt) and never fans out from the façade.
 - Actions (7): `connect`, `disconnect`, `restart`, `test`, `authorize`,
   `cancel-authorization`, `sign-out`; action failure codes: `bad-request`,
   `not-found`, `not-connected`, `disabled`, `conflict`, `cleanup`,
-  `load`, `config`, the six `oauth-*` codes, `internal`.
+  `load`, `config`, the six `oauth-*` codes, `timeout` (the route reply
+  deadline, HTTP 504) and `internal`.
+- Additive evolution (0.2.x): optional fields only, `v` unchanged. Added
+  `actionId`/`outcome` on results, `lastAction`/`actions` on server rows,
+  `chain` on the full view, and the `timeout` action code. An old end ignores
+  unknown fields; the browser validates every optional field before it can
+  reach a render path.
 - Tool list: mode `definitions|catalog`; an entry has no `rawName` field at
   all — it carries `publicName` + the capped description, and the raw MCP name
   only ever goes to the server; `total` >= `tools.length` when truncated;
@@ -1158,6 +1173,146 @@ tab is read-only (web-app global/ACP management stays official; headless/CLI
 has no official MCP manager); long-poll
 falls back to the 10 s pull when the wait route is unavailable.
 
+### (h) Action lifecycle & liveness (A+B+C)
+
+**Invariants.** (I1) every runtime action has a client budget and a host reply
+budget, so no await can leave the UI pending forever; (I2) transport, queue wait,
+execution and response are budgeted separately and queue age is observable;
+(I3) actions on one server are serialized on that server's lane while a wedged
+server never blocks another server's actions indefinitely (global K=4 saturation
+can only delay others within the running jobs' seam caps); (I4) an HTTP result never proves
+execution — a received action is reconstructable in-process from `actionId`,
+`lastAction`/`actions` and `chain`, and `unknown` is a legal terminal outcome;
+(I5) an unconfirmed teardown quarantines that row (`failed{cleanup}`) and is
+never remounted in place (recovery is a plugin/Host restart); (I6) every view
+pending terminates in settle, fixed failure, timeout+unknown or unmount; (I7)
+`actionId` is bound to (server, action, definition fingerprint) and joins or
+replays within the bounded journal (at-most-once per process window);
+(I8) fixed `received/queued/started/settled/failed/abandoned` events and the
+`chain` projection make a field report one grep away from a verdict.
+
+**Action route.** `POST /api/mcp-scope.action` measures a per-kind reply budget
+from the route handler after the buffered body is decoded: 30 s for
+control/teardown actions, 40 s for `test` (the
+probe may use 30 s plus a close budget) and 35 s for `authorize` (its start
+budget plus the bounded wait). The hard ceiling is 40 s, below the chamber
+gateway's 45 s non-long-RPC window. On timeout the route answers
+`504 {ok:false,error:{code:'timeout',...}}` and the action may still run (an
+in-flight teardown is never cancelled); the losing promise is contained.
+`request.signal` reports caller-gone and never cancels a non-cancellable
+action. `actionId` is an optional client-minted opaque key
+(`[A-Za-z0-9-]{1,64}`); an out-of-grammar key is a 400 and never reaches the
+manager.
+
+**Scheduler.** Every mutating verb runs as a job on its server's serial lane;
+settings changes are coalesced per server (latest-wins intents; the job
+re-reads the live document) and at most four jobs run concurrently (a lane
+holds at most 16 queued jobs; a queued lane job older than 25 s is abandoned
+with a fixed error, and the caller is released when the lane/slot next frees —
+the route reply deadline caps the HTTP wait, so a slot held by a wedged job
+never becomes a permanent pending reply). A job carries an id and an abandoned flag; every seam
+await is bounded by its own seam cap and the work returns after each seam so
+the lane advances (waiting for a global slot is bounded by the running jobs'
+own seam caps). Seam budgets: mount `clamp(startupTimeoutMs, 5 s, 60 s)`;
+instance/seat/owner teardown `clamp(closeTimeoutMs + 2 s, 5 s, 60 s)`;
+`owner.cancel` 10 s (hard 30 s); `deleteRecord` 10 s (hard 30 s);
+`authorizeStart` 30 s (hard 60 s); probe drain 2 s (hard 5 s); plugin dispose
+60 s. A teardown that breaches its budget converges to `failed{cleanup}` and a
+process-level latch keyed by (serverName, definition fingerprint) prevents a
+later plugin generation from remounting it; a fast upstream
+`closeConfirmed:false` keeps the existing per-record latch. Identity/epoch guards
+(not just job continuations) drop late record writes; a late seat/mount is
+reaped and never attached. Test/probe takes a read lease on a live seat (the
+lifecycle job aborts it and drains for 2 s) and a disabled/never-mounted row's
+transient seat is created and recycled under the same per-server mutex — the
+`test before enabling` capability stays, and one serverName can never own two
+live seats.
+
+**Action journal.** `runAction` records `received` (route), `queued`, `started`,
+`settled`/`failed`, `joined`, `replayed`, `abandoned` and `slow`; terminal
+entries live in a bounded journal (cap 8 per server, TTL 10 min). The id is
+bound to (server, action, definition fingerprint); a repeat joins a queued/
+running action, a terminal repeat replays its result (`outcome:'replayed'`), a
+different action reusing the id is `409 conflict`, and an evicted/unknown id is
+treated as new (the journal is in-process; the line promises at-most-once per
+process window, never exactly-once). `runtimeStatus()` projects `chain` (full
+view only: queued/running/oldest queued age/blocked), `lastAction` on every
+row, and the bounded `actions` ring only on `?server=`. `RuntimeActionResult`
+echoes `actionId`/`outcome`; a caller-gone action keeps `abandonedAt` (a route
+reply timeout logs `abandoned` separately and the journal entry still reaches a
+terminal state).
+
+**Wire additive rules.** `v:1` stays; new fields are optional and old ends
+ignore them. Added: `RuntimeActionRequest.actionId`, `RuntimeActionResult`
+`actionId`/`outcome`, `ServerRuntimeView.lastAction`/`actions` (cap 8),
+`RuntimeStatusView.chain`, and the `timeout` action failure code (HTTP 504).
+`RuntimeActionView` carries only fixed enums/numbers/ids: id, action, state
+(`queued|running|settled|failed`), phase/code, timestamps, duration,
+`abandonedAt` — never upstream text. The browser store validates every
+additive field before it reaches a render path (a malformed `lastAction`/
+`actions` entry is dropped per entry, a malformed `chain` is dropped or its
+invalid job rows are skipped per entry).
+
+**Browser half.** One store-owned `ActionSession` per (server, lane) replaces
+the ad-hoc ref locks: lanes are control, test, oauth, tools and refresh; states
+are `sent|settled|failed|timed-out|reconciled`; a same-lane repeat inside
+`sent` joins the first request (one POST per click burst) and a session
+survives a detail remount. Budgets: action 55 s, test 45 s, authorize 45 s,
+status 15 s, `?wait` 35 s, tools 20 s, discovery 8 s (all injectable). A
+timeout is an unknown outcome, never a failure: the notice says the result may
+still be running, mutating actions ask for confirmation before a retry,
+read-only ones retry directly, and no automatic retry exists. HTTP 504 (our
+envelope or the gateway's `upstream_timeout`) is classified as unknown. A
+timeout triggers one status reconcile: an exact `actionId` in
+`lastAction`/`actions` moves the session to `reconciled` (host completed/
+failed); a running `chain` marks `hostState:'running'` without claiming a
+terminal state; an old host without the additive fields degrades to a relative
+heuristic (`likely completed` / `unchanged`) that never claims a terminal
+state. A manual retry reuses the timed-out `actionId` so the host joins/
+replays; after a settlement a new id is minted. `resetBases()` and store
+dispose abort in-flight requests and force-settle their sessions; a
+`visibilitychange` sweep applies expired deadlines on the monotonic clock
+(hidden-tab throttling cannot hide a timeout). A connecting row is polled every 1 s and a reconnecting row every 3 s,
+both WITHOUT the long-poll until they settle (a `?wait` started after the
+transition would otherwise sit for its full timeout and leave the status pill
+stale after a restart); steady states keep the 10 s frame plus `?wait`.
+
+**Observability.** Action logs are single-line `k=v` records with a fixed
+`event` enum, the fixed action name, the validated server name, the id,
+queue/run/total durations and the fixed code; they never
+carry upstream text, URLs, probe options or credentials. A slow job warns at
+5 s; an oldest queued age over 30 s emits one `blocked` line per blocked interval
+while the queue is non-empty; `manager.dispose()` logs start/settled/abandoned. Field
+discrimination: no `received` = the request never reached the host; `received`
+without `started` = queued behind a wedged job; `started` without `settled` =
+wedged in a seam; `settled`/`failed` while the browser is still pending = the
+response was lost on the transport (the status journal can still reconcile it).
+
+**Limits this line carries.** A request whose body never finishes is buffered
+by the transport before the plugin route (outside this plugin's control). The
+process-level cleanup latch is module state: it survives a plugin reload but not
+a Host restart; a changed definition releases a latch that came from a seam
+budget, while a latch from a real unconfirmed teardown stays terminal. A
+disposer hanging inside a third-party fiber is not bounded by the manager's
+dispose cap; HMR may still need a Host restart. `failed{cleanup}` remains
+terminal for the process; a late-confirmed teardown only logs. The
+settings-document write queue is a separate client path (not covered by action
+sessions) but each write is budgeted (30 s, no cancellation of the underlying
+RPC): a timed-out host mutation returns `save-failed` with `uncertain:true`,
+keeps the newly stored secrets and may still land (the next document event
+reconciles it; a retry can report a conflict); a timed-out credential set
+returns `secret-write-failed` and best-effort unsets the literal if the late
+set lands — unless the ref is referenced by the current document or a later
+write superseded it (then the literal stays for Clear). Uncertain saves render
+a distinct “did not settle” copy. A legal restart whose seam exceeds the 30 s
+reply budget answers
+504 while the seam may keep running to its 60 s cap; the journal reconciles
+when it settles. The `0.2.3-alpha.3` line remains an out-of-line decision:
+its live smoke PASSes and the action route replays correctly, but
+`verify-generation` fails on the alpha.3 type surface (`dsh-tools` removed
+`ToolRegistrationOptions`), so widening the declared line needs a source/test
+migration first (`.scratch/verify/alpha3/report.md`).
+
 ## 6. Browser half — section, forms and lane (overview)
 
 - Browser plugin exports `inject = ['slots','locale','remote','remote.credentials','configForms','workspaces','sessions']` + `apply(ctx)`; registers locale ns `mcp-scope.settings` ({en, zh}) then
@@ -1254,8 +1409,9 @@ falls back to the 10 s pull when the wait route is unavailable.
   serial queue (`src/client/hooks/use-write-queue.ts`) for ordering and the
   saving state; the controller additionally keeps a `writeTail` so writes from
   a previous mount and a newly mounted section cannot reuse one revision.
-  Runtime actions (connect/disconnect/test/tools/refresh) are separate
-  read/probe paths and are not queued.
+  Runtime actions connect/disconnect/restart/authorize/cancel-authorization/
+  sign-out are queued on the host's per-server lanes; `test`, `tools` and
+  `refresh` are separate read/probe paths and are not queued.
 - **Hand-written controls** remain the official card-form pattern; no generic
   schema-form. The views are split into `src/client/views/*` and
   `src/client/components/ui.tsx`; the pure draft model lives in

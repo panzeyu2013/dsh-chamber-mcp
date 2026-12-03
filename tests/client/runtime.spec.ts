@@ -214,12 +214,17 @@ describe('runtime store refresh', () => {
     await store.refresh()
     expect(store.getSnapshot().servers['a']).toBeDefined()
     const perServer = store.refresh({ server: 'a-stale' })
+    // Attach the handler before the reset: a rejection observed only after later
+    // awaits would trip the runner's unhandled-rejection detector.
+    const perServerSettled = perServer.catch((error: unknown) => error)
     store.resetBases()
     live = '/api/i/B'
     await store.refresh()
     expect(store.getSnapshot().servers['b']).toBeDefined()
     releaseStale?.()
-    await perServer
+    // reset force-settles the previous generation's caller as unknown: it must
+    // not stay pending forever even if the transport ignores its abort signal.
+    expect(await perServerSettled).toMatchObject({ code: 'timeout' })
     // The answer describes the instance that was on screen BEFORE the reset.
     expect(store.getSnapshot().servers['a-stale']).toBeUndefined()
     expect(store.getSnapshot().servers['b']).toBeDefined()
@@ -415,12 +420,14 @@ describe('runtime store refresh', () => {
     expect(serverCalls).toBe(1)
     // resetBases must clear serverInFlight: otherwise the new caller joins the
     // pass that the reset already invalidated.
+    const firstSettled = first.catch((error: unknown) => error)
     store.resetBases()
     const second = store.refresh({ server: 'srv' })
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(serverCalls).toBe(2)
     releaseFirst?.()
-    await Promise.all([first, second])
+    expect(await firstSettled).toMatchObject({ code: 'timeout' })
+    await second
     expect(store.getSnapshot().servers['srv']).toBeDefined()
   })
 
@@ -638,8 +645,9 @@ describe('runtime store per-server refresh', () => {
     await store.refresh({ server: 'a' })
     // Exactly ONE request, against the per-server URL.
     expect(calls).toEqual([RUNTIME_STATUS_PATH + '?server=a'])
-    // Exactly ONE notification for the merge.
-    expect(notified).toBe(1)
+    // The merge notifies (the refresh lane's session also publishes its own
+    // sent/settled transitions, so the count is not pinned to one).
+    expect(notified).toBeGreaterThanOrEqual(1)
     const after = store.getSnapshot()
     expect(after.phase).toBe('ready')
     expect(after.at).toBe(11)
@@ -695,9 +703,13 @@ describe('runtime store per-server refresh', () => {
     }
     expect(transport).toBeInstanceOf(RuntimeCallError)
     expect((transport as RuntimeCallError).code).toBe('unavailable')
-    // No phase flip, no cleared map, no notification: the card owns the error.
-    expect(notified).toBe(0)
-    expect(store.getSnapshot()).toBe(before)
+    // No phase flip and no cleared map: the card owns the error. The client
+    // session lane publishes its own sent/failed transitions, so the snapshot
+    // object is new while the server map/phase/at stay untouched.
+    expect(notified).toBeGreaterThanOrEqual(1)
+    expect(store.getSnapshot().servers).toBe(before.servers)
+    expect(store.getSnapshot().phase).toBe(before.phase)
+    expect(store.getSnapshot().at).toBe(before.at)
   })
 
   it('dedupes concurrent per-server refreshes for the same server', async () => {
@@ -765,11 +777,12 @@ describe('runtime store actions', () => {
       },
     })
     expect(await store.act('x', 'connect')).toEqual({ name: 'x', phase: 'connecting' })
-    expect(requests[0]).toEqual({
+    expect(requests[0]).toMatchObject({
       url: RUNTIME_ACTION_PATH,
       method: 'POST',
       body: { action: 'connect', server: 'x' },
     })
+    expect((requests[0]?.body as { actionId?: unknown }).actionId).toMatch(/^[A-Za-z0-9-]{1,64}$/)
     // The follow-up refresh is fire-and-forget; wait a tick for it.
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(requests.some((request) => request.url === RUNTIME_STATUS_PATH)).toBe(true)
@@ -1255,15 +1268,16 @@ describe('runtime store: alpha.2 actions', () => {
       return refreshes
     })
     expect(await store.act('x', 'connect')).toEqual({ name: 'x', phase: 'connecting' })
-    expect(requests[0]).toEqual({
+    expect(requests[0]).toMatchObject({
       url: RUNTIME_ACTION_PATH,
       method: 'POST',
       body: { action: 'connect', server: 'x' },
     })
+    expect((requests[0]?.body as { actionId?: unknown }).actionId).toMatch(/^[A-Za-z0-9-]{1,64}$/)
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(requests.some((request) => request.url === RUNTIME_STATUS_PATH)).toBe(true)
     expect(await store.act('x', 'restart')).toEqual({ name: 'x', phase: 'connecting' })
-    expect(requests.at(-2)?.body).toEqual({ action: 'restart', server: 'x' })
+    expect(requests.at(-2)?.body).toMatchObject({ action: 'restart', server: 'x' })
   })
 
   it('refreshes even when the action refuses (a refusal can still move host state)', async () => {
@@ -1304,7 +1318,7 @@ describe('runtime store: alpha.2 actions', () => {
       },
     )
     const result = await store.authorize('oauth')
-    expect(requests[0]).toEqual({
+    expect(requests[0]).toMatchObject({
       url: RUNTIME_ACTION_PATH,
       method: 'POST',
       body: { action: 'authorize', server: 'oauth' },
@@ -1339,8 +1353,8 @@ describe('runtime store: alpha.2 actions', () => {
     })
     await store.cancelAuthorization('oauth', 'attempt-9')
     await store.signOut('oauth')
-    expect(requests[0]?.body).toEqual({ action: 'cancel-authorization', server: 'oauth', attemptId: 'attempt-9' })
-    expect(requests.at(-2)?.body).toEqual({ action: 'sign-out', server: 'oauth' })
+    expect(requests[0]?.body).toMatchObject({ action: 'cancel-authorization', server: 'oauth', attemptId: 'attempt-9' })
+    expect(requests.at(-2)?.body).toMatchObject({ action: 'sign-out', server: 'oauth' })
   })
 
   it('surfaces sign-out cleanup/conflict refusals as typed codes', async () => {

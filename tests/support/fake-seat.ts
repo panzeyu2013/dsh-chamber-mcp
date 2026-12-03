@@ -91,6 +91,8 @@ export class FakeInstance implements McpServerInstance {
     config: Config,
     private readonly closeResult: McpCloseResult | undefined,
     private readonly onDispose: () => void = () => undefined,
+    /** Optional gate the fake dispose awaits before answering (fault injection). */
+    private readonly disposeGate: Promise<void> | undefined = undefined,
   ) {
     this.config = config
     this.ready = this.settled.promise
@@ -119,6 +121,9 @@ export class FakeInstance implements McpServerInstance {
     this.disposed = true
     this.disposeCalls += 1
     this.onDispose()
+    // Fault injection: a gated dispose stays pending (the instance teardown is
+    // NOT cancellable; the manager must bound it externally).
+    if (this.disposeGate !== undefined) await this.disposeGate
     return this.closeResult
   }
 }
@@ -153,6 +158,14 @@ export interface FakeSeatOptions {
   probeError?: Error
   /** Optional gate the probe awaits before settling (race tests). */
   probeGate?: Promise<void>
+  /** Gate every fake instance's dispose awaits before answering (teardown wedge). */
+  disposeGate?: Promise<void>
+  /** Gate the seat's own disposeSeat awaits before closing (seat teardown wedge). */
+  seatDisposeGate?: Promise<void>
+  /** The probe ignores its abort signal and only settles when `probeGate` does (H3). */
+  ignoreAbortProbe?: boolean
+  /** Gate activation: the fake settles ready (with `readyStatus`) when this resolves (H4). */
+  readyGate?: Promise<void>
   /**
    * Initial activation status: `mount()` settles ready with it immediately
    * (the manager's activation continuation runs without a test-driven resolve).
@@ -280,11 +293,16 @@ export class FakeSeat implements ServerSeat {
       config,
       this.options.disposeResult,
       () => this.options.events?.push('unmount'),
+      this.options.disposeGate,
     )
     this.instances.push(instance)
     // Immediate settlement for suites that drive the manager without a
     // test-owned ready deferred (every OAuth manager integration test).
     if (this.options.readyError !== undefined) instance.rejectReady(this.options.readyError)
+    else if (this.options.readyGate !== undefined) {
+      const next = this.options.readyStatus ?? { state: 'connected' as const, toolCount: 0, connectedAt: Date.now() }
+      void this.options.readyGate.then(() => instance.resolveReady(next), () => undefined)
+    }
     else if (this.options.readyStatus !== undefined) instance.resolveReady(this.options.readyStatus)
     return instance
   }
@@ -307,6 +325,13 @@ export class FakeSeat implements ServerSeat {
     this.probeCalls.push({ config, options: probeOptions })
     const signal = probeOptions?.signal
     if (signal?.aborted === true) throw new DOMException('aborted', 'AbortError')
+    // H3 fault injection: a misbehaving probe that ignores its abort signal.
+    if (this.options.ignoreAbortProbe === true) {
+      if (this.options.probeGate !== undefined) await this.options.probeGate
+      const error = this.options.probeError
+      if (error !== undefined) throw error
+      return this.options.probeResult ?? { ok: true, toolNames: [], truncated: false, durationMs: 1, closeConfirmed: true }
+    }
     if (this.options.probeGate !== undefined) {
       const abort = new Promise<never>((_resolve, reject) => {
         signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
@@ -320,6 +345,9 @@ export class FakeSeat implements ServerSeat {
 
   async disposeSeat(): Promise<void> {
     this.disposeSeatCalls += 1
+    // Fault injection: the seat fiber teardown may wedge (cordis disposers are
+    // awaited one by one upstream; the manager must bound it).
+    if (this.options.seatDisposeGate !== undefined) await this.options.seatDisposeGate
     this.closed = true
     ;(this.fiber as unknown as { uid: number | null }).uid = null
     if (this.instance !== undefined && !this.instance.disposed) await this.instance.dispose()

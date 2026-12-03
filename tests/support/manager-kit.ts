@@ -11,7 +11,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { createManager, type ManagerHandle } from '../../src/manager.js'
+import { createManager, type ManagerBudgets, type ManagerHandle } from '../../src/manager.js'
 import type { HostLogger } from '../../src/log.js'
 import type { AgentApplier, ServerStateInput } from '../../src/agents.js'
 import type { UpstreamMcpClient } from '../../src/upstream.js'
@@ -92,8 +92,13 @@ function fakeUpstream(): UpstreamMcpClient {
 }
 
 /** Bare credential provider stub (never resolved by the fake seat). */
-function fakeCredentials(): CredentialProvider {
+function fakeCredentials(deleteRecordGate?: Promise<void>): CredentialProvider {
   const notImplemented = async (): Promise<never> => {
+    throw new Error('the fake credentials provider is not a resolution surface')
+  }
+  const deleteRecord = async (): Promise<never> => {
+    // Fault injection: sign-out's deleteRecord can be held open by a test gate.
+    if (deleteRecordGate !== undefined) await deleteRecordGate
     throw new Error('the fake credentials provider is not a resolution surface')
   }
   return {
@@ -105,7 +110,7 @@ function fakeCredentials(): CredentialProvider {
     describeRecord: async () => ({ configured: false, writable: false }),
     listRecords: async () => [],
     modifyRecord: notImplemented,
-    deleteRecord: notImplemented,
+    deleteRecord,
   } as unknown as CredentialProvider
 }
 
@@ -126,6 +131,13 @@ interface BootManagerOptions {
   logger?: HostLogger
   /** Seat-factory override (defaults to a FakeSeat per deps). */
   seatFactory?: (deps: SeatDeps) => Promise<ServerSeat>
+  /** Host seam budgets / clock overrides (fault injection). */
+  budgets?: ManagerBudgets
+  now?: () => number
+  /** Hold credentials.deleteRecord open (sign-out seam wedge). */
+  deleteRecordGate?: Promise<void>
+  /** Additional credential-provider overrides (e.g. a recording deleteRecord). */
+  credentials?: Partial<CredentialProvider>
 }
 
 /** One booted manager plus its controllable inputs. */
@@ -172,7 +184,7 @@ export async function bootManager(options: BootManagerOptions = {}): Promise<Boo
     get: (id: string) => agents.find((agent) => agent.id === id),
   } as never)
   ctx.provide('workspaceRegistry', { list: () => [...workspaces] } as never)
-  ctx.provide('credentials', fakeCredentials() as never)
+  ctx.provide('credentials', { ...fakeCredentials(options.deleteRecordGate), ...options.credentials } as never)
   if (options.mcpManager !== undefined) ctx.provide('mcpManager', options.mcpManager as never)
 
   const manager = createManager({
@@ -180,6 +192,8 @@ export async function bootManager(options: BootManagerOptions = {}): Promise<Boo
     logger,
     getDoc: () => doc,
     upstream: async () => fakeUpstream(),
+    ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
+    ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.managedNames === undefined ? {} : { managedNames: options.managedNames }),
     applier,
     seatFactory: async (deps: SeatDeps) => {

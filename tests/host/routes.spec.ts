@@ -19,8 +19,11 @@ import {
   MCP_SCOPE_ACTION_PATH,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
+  type McpScopeRouteOptions,
   registerMcpScopeRoutes,
 } from '../../src/routes.js'
+import type { HostLogger } from '../../src/log.js'
+import { makeLogger } from '../support/fixture-kit.ts'
 import type {
   RuntimeActionResult,
   RuntimeAuthorizeResult,
@@ -48,7 +51,7 @@ const authorizeResult = (name: string): RuntimeAuthorizeResult => ({
 
 /** Full ManagerHandle stub; every method is overridable per test. */
 function fakeManager(patch: Partial<ManagerHandle> = {}): ManagerHandle {
-  return {
+  const base: ManagerHandle = {
     reconcile: () => {},
     dispose: async () => {},
     runtimeStatus: () => ({ v: 1 as const, at: 42, servers: [] }),
@@ -61,8 +64,32 @@ function fakeManager(patch: Partial<ManagerHandle> = {}): ManagerHandle {
     authorize: async (name: string) => authorizeResult(name),
     cancelAuthorization: async (name: string) => action(name, 'waiting-authorization'),
     signOut: async (name: string) => action(name, 'waiting-authorization'),
-    ...patch,
+    // Replaced below with a dispatcher over the MERGED handle so a patched
+    // method (e.g. a restart that never settles) is what the route awaits.
+    runAction: async () => { throw new Error('fakeManager: runAction not wired') },
   }
+  const merged: ManagerHandle = { ...base, ...patch }
+  if (patch.runAction === undefined) {
+    merged.runAction = async (request, options) => {
+      switch (request.action) {
+        case 'connect':
+          return merged.connect(request.server)
+        case 'disconnect':
+          return merged.disconnect(request.server)
+        case 'restart':
+          return merged.restart(request.server)
+        case 'test':
+          return merged.test(request.server, request.probe, options?.signal)
+        case 'authorize':
+          return merged.authorize(request.server)
+        case 'cancel-authorization':
+          return merged.cancelAuthorization(request.server, request.attemptId as string)
+        case 'sign-out':
+          return merged.signOut(request.server)
+      }
+    }
+  }
+  return merged
 }
 
 const serverView = (name: string, phase: RuntimePhase = 'connected'): ServerRuntimeView => ({
@@ -90,7 +117,12 @@ interface Mounted {
 
 async function mount(
   manager: ManagerHandle,
-  options: { connection?: boolean; mcpManager?: unknown } = {},
+  options: {
+    connection?: boolean
+    mcpManager?: unknown
+    logger?: HostLogger
+    routeOptions?: McpScopeRouteOptions
+  } = {},
 ): Promise<Mounted> {
   const routes = new Map<string, RegisteredRoute>()
   const disposers: Array<() => Promise<void>> = []
@@ -110,7 +142,7 @@ async function mount(
       },
     } as never)
   }
-  registerMcpScopeRoutes(ctx, manager)
+  registerMcpScopeRoutes(ctx, manager, options.logger, options.routeOptions)
   const ready = flush()
   return { routes, ctx, ready }
 }
@@ -639,4 +671,126 @@ describe('oauth business codes map to 409', () => {
       expect(((await response.json()) as { error: { code: string } }).error.code).toBe(code)
     },
   )
+})
+
+describe('action reply deadline, logs and idempotency key', () => {
+  it('answers a fixed 504 when the manager action outlives the reply budget', async () => {
+    const logger = makeLogger()
+    const stuck = new Promise<never>(() => {})
+    const mounted = await mount(fakeManager({ restart: () => stuck }), {
+      logger,
+      routeOptions: { replyBudgetsMs: { restart: 40 } },
+    })
+    await mounted.ready
+    const startedAt = Date.now()
+    const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
+      action: 'restart',
+      server: 'x',
+    })
+    expect(response.status).toBe(504)
+    expect(await response.json()).toEqual({
+      ok: false,
+      error: { code: 'timeout', message: 'action did not settle before the host deadline' },
+    })
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(30)
+    const messages = logger.lines.map((line) => line.message)
+    expect(messages.some((message) => message.includes('event=received') && message.includes('action=restart'))).toBe(true)
+    expect(messages.some((message) => message.includes('event=abandoned') && message.includes('action=restart'))).toBe(true)
+    await mounted.ctx.fiber.dispose()
+  })
+
+  it('logs received/settled with fixed fields and forwards the action id', async () => {
+    const logger = makeLogger()
+    const seen: Array<{ id?: string; server: string }> = []
+    const mounted = await mount(
+      fakeManager({
+        runAction: async (request, options) => {
+          seen.push({
+            ...(options?.actionId === undefined ? {} : { id: options.actionId }),
+            server: request.server,
+          })
+          return action(request.server)
+        },
+      }),
+      { logger },
+    )
+    await mounted.ready
+    const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
+      action: 'restart',
+      server: 'x',
+      actionId: 'abc-1',
+    })
+    expect(response.status).toBe(200)
+    expect(seen).toEqual([{ id: 'abc-1', server: 'x' }])
+    const messages = logger.lines.map((line) => line.message)
+    expect(
+      messages.some((m) => m.includes('event=received') && m.includes('server=x') && m.includes('id=abc-1')),
+    ).toBe(true)
+    expect(messages.some((m) => m.includes('event=settled') && m.includes('durationMs='))).toBe(true)
+    await mounted.ctx.fiber.dispose()
+  })
+
+  it('logs one fixed failed event with the business code', async () => {
+    const logger = makeLogger()
+    const mounted = await mount(
+      fakeManager({
+        restart: async () => {
+          throw new RuntimeActionError('cleanup', 'cleanup is incomplete')
+        },
+      }),
+      { logger },
+    )
+    await mounted.ready
+    const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
+      action: 'restart',
+      server: 'x',
+    })
+    expect(response.status).toBe(409)
+    const messages = logger.lines.map((line) => line.message)
+    expect(messages.some((m) => m.includes('event=failed') && m.includes('code=cleanup'))).toBe(true)
+    await mounted.ctx.fiber.dispose()
+  })
+
+  it('rejects an out-of-grammar actionId without calling the manager', async () => {
+    let called = 0
+    const mounted = await mount(
+      fakeManager({
+        runAction: async (request) => {
+          called += 1
+          return action(request.server)
+        },
+      }),
+    )
+    await mounted.ready
+    const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
+      action: 'restart',
+      server: 'x',
+      actionId: 'bad id!',
+    })
+    expect(response.status).toBe(400)
+    expect(called).toBe(0)
+    await mounted.ctx.fiber.dispose()
+  })
+
+  it('warns once for a slow action that still settles', async () => {
+    const logger = makeLogger()
+    const mounted = await mount(
+      fakeManager({
+        restart: async (name: string) => {
+          await new Promise((resolve) => setTimeout(resolve, 30))
+          return action(name)
+        },
+      }),
+      { logger, routeOptions: { slowMs: 10 } },
+    )
+    await mounted.ready
+    const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
+      action: 'restart',
+      server: 'x',
+    })
+    expect(response.status).toBe(200)
+    const messages = logger.lines.map((line) => line.message)
+    expect(messages.some((m) => m.includes('event=slow') && m.includes('action=restart'))).toBe(true)
+    await mounted.ctx.fiber.dispose()
+  })
 })

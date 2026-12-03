@@ -210,6 +210,10 @@ export function apply(ctx: Context): void {
   const runtime = createRuntimeStore({
     shellBasePath: () => readShellBasePath(ctx),
   })
+  // Fiber-owned teardown: an unloaded plugin must not keep a deadline timer, a
+  // visibility listener or an in-flight request alive (and the store settles
+  // its sessions as unknown instead of leaving a caller pending).
+  ctx.effect(() => () => runtime.dispose(), 'mcp-scope: runtime store')
 
   ctx.effect(
     () => {

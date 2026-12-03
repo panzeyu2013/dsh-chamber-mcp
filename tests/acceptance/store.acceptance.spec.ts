@@ -121,7 +121,15 @@ describe('acceptance correctness: version skew and silent per-server refresh', (
     await store.refresh()
     const before = store.getSnapshot()
     await expect(store.refresh({ server: 'alpha', silent: true })).rejects.toBeInstanceOf(RuntimeCallError)
-    expect(store.getSnapshot()).toEqual(before)
+    const after = store.getSnapshot()
+    // The server map, phase and global error are untouched; the per-server
+    // failure is recorded in the store-owned refresh action session (the UI
+    // needs a terminal state for the retry path), never in the global error.
+    expect(after.servers).toEqual(before.servers)
+    expect(after.phase).toBe(before.phase)
+    expect(after.at).toBe(before.at)
+    expect(after.error).toBe(before.error)
+    expect(after.actions?.alpha?.refresh?.state).toBe('failed')
   })
 })
 

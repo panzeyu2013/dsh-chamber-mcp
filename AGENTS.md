@@ -27,7 +27,7 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 
 - `src/` — **host half** (`docs/design.md` §5(g) is its landed
   architecture): `index.ts` entry; `manager.ts` (lifecycle/actions/status
-  projection + the serialized mutation chain), `server-fiber.ts` (one seat
+  projection + the per-server scheduler lanes with coalesced reconcile intents), `server-fiber.ts` (one seat
   child fiber per definition: isolated service labels + capture façades + ONE
   private `McpClientHost`), `facade.ts` (capture-only
   `tools`/`systemPrompt`/`mcpResources`/`credentials` façades, fail-closed

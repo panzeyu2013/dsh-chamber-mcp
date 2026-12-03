@@ -7,10 +7,11 @@
  * Phase coverage is COMPILE-ENFORCED: the phase -> locale-key and phase -> tone
  * maps are exhaustive switches with no default, so adding a wire phase (see
  * src/shared/wire.ts) breaks the build until a user-visible label and tone
- * exist. runtimeSnapshotsEqual is COMPILE-ENFORCED through two mapped-type
+ * exist. runtimeSnapshotsEqual is COMPILE-ENFORCED through three mapped-type
  * field tables: a new ServerRuntimeView field fails the build until a
- * comparator is added (ViewFieldChecks), and so does a new nested
- * RuntimeAuthorizationView field (AuthorizationFieldChecks).
+ * comparator is added (ViewFieldChecks), a new nested RuntimeAuthorizationView
+ * field needs its own (AuthorizationFieldChecks), and the client-local action
+ * session view has one too (SessionFieldChecks).
  */
 
 import {
@@ -23,6 +24,10 @@ import {
 import type {
   HostFleetView,
   HostServerView,
+  RuntimeActionLane,
+  RuntimeActionSessions,
+  RuntimeActionSessionView,
+  RuntimeActionView,
   RuntimeActionErrorCode,
   RuntimeAuthorizationPhase,
   RuntimeAuthorizationReason,
@@ -30,6 +35,7 @@ import type {
   RuntimeErrorCode,
   RuntimePhase,
   RuntimeSnapshot,
+  ServerActionSessions,
   ServerRuntimeView,
 } from './runtime.js'
 import type { SettingsKey } from './locales.js'
@@ -126,6 +132,7 @@ const ACTION_ERROR_KEYS: Record<RuntimeActionErrorCode, SettingsKey> = {
   'oauth-required': 'runtime.error.oauth-required',
   'oauth-failed': 'runtime.error.oauth-failed',
   'oauth-cleanup': 'runtime.error.oauth-cleanup',
+  timeout: 'runtime.error.timeout',
   internal: 'runtime.error.internal',
 }
 
@@ -259,6 +266,108 @@ type AuthorizationFieldChecks = {
   ) => boolean
 }
 
+/** Mapped comparator table for one additive action view (compile-enforced like the others). */
+type ActionFieldChecks = {
+  [K in keyof Required<RuntimeActionView>]: (a: RuntimeActionView, b: RuntimeActionView) => boolean
+}
+
+const ACTION_VIEW_FIELDS: ActionFieldChecks = {
+  id: (a, b) => a.id === b.id,
+  action: (a, b) => a.action === b.action,
+  state: (a, b) => a.state === b.state,
+  phase: (a, b) => a.phase === b.phase,
+  code: (a, b) => a.code === b.code,
+  startedAt: (a, b) => a.startedAt === b.startedAt,
+  settledAt: (a, b) => a.settledAt === b.settledAt,
+  durationMs: (a, b) => a.durationMs === b.durationMs,
+  abandonedAt: (a, b) => a.abandonedAt === b.abandonedAt,
+}
+
+/** Field-by-field equality of one (possibly absent) action view. */
+function actionViewsEqual(
+  a: RuntimeActionView | undefined,
+  b: RuntimeActionView | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b
+  return (Object.keys(ACTION_VIEW_FIELDS) as Array<keyof ActionFieldChecks>)
+    .every((field) => ACTION_VIEW_FIELDS[field](a, b))
+}
+
+/** Order-sensitive equality of a bounded action ring. */
+function actionListsEqual(
+  a: readonly RuntimeActionView[] | undefined,
+  b: readonly RuntimeActionView[] | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b
+  if (a.length !== b.length) return false
+  for (let index = 0; index < a.length; index += 1) {
+    const left = a[index]
+    const right = b[index]
+    if (left === undefined || right === undefined || !actionViewsEqual(left, right)) return false
+  }
+  return true
+}
+
+type SessionFieldChecks = {
+  [K in keyof Required<RuntimeActionSessionView>]: (
+    a: RuntimeActionSessionView,
+    b: RuntimeActionSessionView,
+  ) => boolean
+}
+
+/**
+ * Comparator table of one client-local action session. Compile-enforced: a new
+ * session field (for example a future reconciliation detail) must be compared
+ * here or the store would publish a view change the UI never repaints.
+ */
+const SESSION_FIELDS: SessionFieldChecks = {
+  id: (a, b) => a.id === b.id,
+  lane: (a, b) => a.lane === b.lane,
+  action: (a, b) => a.action === b.action,
+  server: (a, b) => a.server === b.server,
+  attempt: (a, b) => a.attempt === b.attempt,
+  state: (a, b) => a.state === b.state,
+  startedAt: (a, b) => a.startedAt === b.startedAt,
+  deadlineAt: (a, b) => a.deadlineAt === b.deadlineAt,
+  settledAt: (a, b) => a.settledAt === b.settledAt,
+  code: (a, b) => a.code === b.code,
+  reason: (a, b) => a.reason === b.reason,
+  likely: (a, b) => a.likely === b.likely,
+  actionId: (a, b) => a.actionId === b.actionId,
+  outcome: (a, b) => a.outcome === b.outcome,
+  phase: (a, b) => a.phase === b.phase,
+  hostState: (a, b) => a.hostState === b.hostState,
+  attemptId: (a, b) => a.attemptId === b.attemptId,
+}
+
+/** Field-by-field equality of one (possibly absent) client action session. */
+function sessionViewsEqual(
+  a: RuntimeActionSessionView | undefined,
+  b: RuntimeActionSessionView | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b
+  return (Object.keys(SESSION_FIELDS) as Array<keyof SessionFieldChecks>)
+    .every((field) => SESSION_FIELDS[field](a, b))
+}
+
+/** The five client single-flight lanes (a new lane must be added here too). */
+const SESSION_LANES: readonly RuntimeActionLane[] = ['control', 'test', 'oauth', 'tools', 'refresh']
+
+/** Order-insensitive equality of one server's lane table. */
+function serverSessionsEqual(a: ServerActionSessions | undefined, b: ServerActionSessions | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b
+  return SESSION_LANES.every((lane) => sessionViewsEqual(a[lane], b[lane]))
+}
+
+/** Equality of the whole client-local session table. */
+function actionSessionsEqual(a: RuntimeActionSessions | undefined, b: RuntimeActionSessions | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b
+  const leftKeys = Object.keys(a)
+  const rightKeys = Object.keys(b)
+  if (leftKeys.length !== rightKeys.length) return false
+  return leftKeys.every((server) => serverSessionsEqual(a[server], b[server]))
+}
+
 const AUTHORIZATION_VIEW_FIELDS: AuthorizationFieldChecks = {
   id: (a, b) => a.id === b.id,
   phase: (a, b) => a.phase === b.phase,
@@ -299,6 +408,8 @@ const SERVER_VIEW_FIELDS: ViewFieldChecks = {
   authReason: (a, b) => a.authReason === b.authReason,
   error: (a, b) => a.error?.code === b.error?.code,
   authorization: (a, b) => authorizationViewsEqual(a.authorization, b.authorization),
+  lastAction: (a, b) => actionViewsEqual(a.lastAction, b.lastAction),
+  actions: (a, b) => actionListsEqual(a.actions, b.actions),
 }
 
 /** Field-by-field equality of one server's runtime view (every wire field). */
@@ -370,6 +481,7 @@ export function runtimeSnapshotsEqual(
   if (left === right) return true
   if (left.phase !== right.phase || left.error !== right.error) return false
   if (!hostViewsEqual(left.host, right.host)) return false
+  if (!actionSessionsEqual(left.actions, right.actions)) return false
   const leftKeys = Object.keys(left.servers)
   const rightKeys = Object.keys(right.servers)
   if (leftKeys.length !== rightKeys.length) return false
@@ -380,6 +492,30 @@ export function runtimeSnapshotsEqual(
     if (!serverViewEqual(a, b)) return false
   }
   return true
+}
+
+/** Sessions of one server (OWN key only; undefined while the lane table is empty). */
+export function sessionsOf(
+  snapshot: RuntimeSnapshot | undefined,
+  serverName: string,
+): ServerActionSessions | undefined {
+  const table = snapshot?.actions
+  if (table === undefined) return undefined
+  return Object.hasOwn(table, serverName) ? table[serverName] : undefined
+}
+
+/** One lane's session of one server (the views derive every pending flag here). */
+export function sessionOf(
+  snapshot: RuntimeSnapshot | undefined,
+  serverName: string,
+  lane: RuntimeActionLane,
+): RuntimeActionSessionView | undefined {
+  return sessionsOf(snapshot, serverName)?.[lane]
+}
+
+/** Whether one session is still waiting for its request (drives the disabled UI). */
+export function isActionPending(session: RuntimeActionSessionView | undefined): boolean {
+  return session?.state === 'sent'
 }
 
 /** Local clock label for a sync timestamp (locale formatting, no fixed zone). */

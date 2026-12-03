@@ -146,6 +146,14 @@ export interface ServerRuntimeView {
   readonly authorization?: RuntimeAuthorizationView
   /** Fixed failure identity (failed only). */
   readonly error?: RuntimeErrorView
+  /** Most recent action recorded for this server (additive; present once an action was seen). */
+  readonly lastAction?: RuntimeActionView
+  /**
+   * Bounded newest-first action ring for this server (additive, `?server=` views
+   * only; capped at eight entries). Full views carry `lastAction` instead to
+   * keep the payload bounded.
+   */
+  readonly actions?: readonly RuntimeActionView[]
 }
 
 /** Fixed failure identity of one runtime phase. */
@@ -192,6 +200,8 @@ export interface RuntimeStatusView {
   readonly host?: HostFleetView
   /** Set when the response was produced by a wait request (long-poll). */
   readonly waited?: boolean
+  /** Additive scheduler health (full views only). */
+  readonly chain?: RuntimeChainView
 }
 
 /** One capped tool identity (eager definitions or nothing for a catalog-only view). */
@@ -265,6 +275,10 @@ export interface RuntimeTestResult {
 export interface RuntimeActionResult {
   readonly name: string
   readonly phase: RuntimePhase
+  /** Opaque action identity echoed when the host journaled the action (additive). */
+  readonly actionId?: string
+  /** Whether the result came from this execution or a replayed journal entry (additive). */
+  readonly outcome?: 'settled' | 'replayed'
 }
 
 /** Result of one authorize action: the attempt view the browser opens without polling. */
@@ -292,6 +306,56 @@ export interface RuntimeActionRequest {
   readonly attemptId?: string
   /** Optional probe budget/caps, accepted only for `test` (never upstream text). */
   readonly probe?: RuntimeProbeOptions
+  /**
+   * Optional client-minted opaque idempotency key (`[A-Za-z0-9-]{1,64}`). The
+   * host binds it to (server, action, definition fingerprint) and joins/replays
+   * the same action instead of executing it twice (at-most-once per process
+   * within the bounded journal). Additive: an old host ignores it.
+   */
+  readonly actionId?: string
+}
+
+/** Lifecycle state of one runtime action (additive, wire v1). */
+export type RuntimeActionState = 'queued' | 'running' | 'settled' | 'failed'
+
+/**
+ * One action's bounded progress view (additive). Records only fixed enums,
+ * numbers and ids: no upstream text, no credential material, no URLs.
+ */
+export interface RuntimeActionView {
+  /** Opaque action identity (host echo of the client key or a host-minted id). */
+  readonly id: string
+  readonly action: RuntimeActionKind
+  readonly state: RuntimeActionState
+  /** Post-action projected phase (settled/failed only). */
+  readonly phase?: RuntimePhase
+  /** Fixed business failure code (failed only). */
+  readonly code?: RuntimeActionErrorCode
+  readonly startedAt?: number
+  readonly settledAt?: number
+  readonly durationMs?: number
+  /** The HTTP waiter left while the action may still be running (not a cancel). */
+  readonly abandonedAt?: number
+}
+
+/** One running scheduler job in the additive chain-health projection. */
+export interface RuntimeChainJobView {
+  readonly kind: 'action' | 'reconcile'
+  readonly server?: string
+  readonly action?: RuntimeActionKind
+  readonly actionId?: string
+  readonly elapsedMs: number
+}
+
+/** Additive scheduler health projection (fixed numbers only). */
+export interface RuntimeChainView {
+  readonly queued: number
+  /** Age of the oldest queued job; absent while `queued === 0`. */
+  readonly oldestQueuedAgeMs?: number
+  /** Currently running jobs (capped at eight). */
+  readonly running: readonly RuntimeChainJobView[]
+  /** True when at least one running job exceeded the slow-job threshold. */
+  readonly blocked: boolean
 }
 
 /**
@@ -314,4 +378,5 @@ export type RuntimeActionErrorCode =
   | 'oauth-required'
   | 'oauth-failed'
   | 'oauth-cleanup'
+  | 'timeout'
   | 'internal'

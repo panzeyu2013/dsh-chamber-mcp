@@ -76,9 +76,9 @@ describe('acceptance correctness: host status route with the real manager', () =
       expect(fullResponse.headers.get('cache-control')).toBe('no-store')
       const full = ((await fullResponse.json()) as { value: RuntimeStatusView }).value
       // Closed top-level status shape (additive 0.2.7 host/waited are the only
-      // permitted additions; never upstream diagnostics).
+      // permitted additions; the 0.3 chain projection is a full-view additive).
       for (const key of Object.keys(full)) {
-        expect(['v', 'at', 'servers', 'host', 'waited']).toContain(key)
+        expect(['v', 'at', 'servers', 'host', 'waited', 'chain']).toContain(key)
       }
       expect(JSON.stringify(full)).not.toContain('lastError')
       expect(full.servers.map((server) => server.name).sort()).toEqual(['alpha', 'beta'])
@@ -97,6 +97,7 @@ describe('acceptance correctness: host status route with the real manager', () =
         'authReason',
         'authorization',
         'error',
+        'lastAction',
       ])
       for (const server of full.servers) {
         for (const key of Object.keys(server)) {

@@ -413,7 +413,8 @@ class FakeLifecycle implements OAuthLifecyclePort {
     return this.fingerprintValue ?? this.fingerprintFor
   }
 
-  exclusive<T>(work: () => Promise<T>): Promise<T> {
+  exclusive<T>(serverName: string, work: () => Promise<T>): Promise<T> {
+    void serverName
     this.order.push('exclusive')
     if (this.gate === undefined) return work()
     return this.gate.then(work)
@@ -562,7 +563,7 @@ describe('registry', () => {
     harness.lifecycle.gate = gate.promise
     const signingOut = harness.registry.signOut(SERVER_NAME)
     // The sign-out is waiting inside the exclusive section (never inside a
-    // second enqueue, which would deadlock the real mutation chain).
+    // second enqueue, which would deadlock the real per-server lane).
     expect(harness.registry.attemptView(SERVER_NAME)?.phase).toBe('starting')
     await expect(harness.registry.authorize(SERVER_NAME)).rejects.toMatchObject({ code: 'oauth-busy' })
     await expect(harness.registry.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'oauth-busy' })
@@ -1090,6 +1091,27 @@ interface RouteDispatcher {
 }
 
 /** Register the runtime routes over a fake manager and capture the dispatchers. */
+function routeManager(partial: Partial<ManagerHandle>): ManagerHandle {
+  const base = partial as ManagerHandle
+  const requireMethod = (name: string): never => { throw new RuntimeActionError('internal', name + ' is not wired') }
+  const runAction: ManagerHandle['runAction'] = async (request) => {
+    switch (request.action) {
+      case 'authorize':
+        return base.authorize === undefined ? requireMethod('authorize') : base.authorize(request.server)
+      case 'cancel-authorization': {
+        if (base.cancelAuthorization === undefined) return requireMethod('cancelAuthorization')
+        if (request.attemptId === undefined) throw new RuntimeActionError('bad-request', 'attemptId is required')
+        return base.cancelAuthorization(request.server, request.attemptId)
+      }
+      case 'sign-out':
+        return base.signOut === undefined ? requireMethod('signOut') : base.signOut(request.server)
+      default:
+        return requireMethod(request.action)
+    }
+  }
+  return { ...base, runAction }
+}
+
 async function routeHarness(manager: Partial<ManagerHandle>): Promise<{ dispatch(path: string, body: unknown): Promise<Response>; dispatchers: RouteDispatcher[] }> {
   const ctx = new Context()
   const dispatchers: RouteDispatcher[] = []
@@ -1101,7 +1123,7 @@ async function routeHarness(manager: Partial<ManagerHandle>): Promise<{ dispatch
       },
     },
   })
-  registerMcpScopeRoutes(ctx, manager as ManagerHandle)
+  registerMcpScopeRoutes(ctx, routeManager(manager))
   await waitFor(() => (dispatchers.length === 3 ? dispatchers : undefined), () => true, 'three route dispatchers')
   return {
     dispatchers,

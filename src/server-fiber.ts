@@ -242,6 +242,8 @@ const seatPlugin = {
 
     let instance: McpServerInstance | undefined
     let disposed = false
+    /** One idempotent seat teardown (a late reaper may call it again). */
+    let disposal: Promise<void> | undefined
 
     const seat: ServerSeat = {
       serverName: deps.serverName,
@@ -261,22 +263,28 @@ const seatPlugin = {
         return host.probe(config, options)
       },
       async disposeSeat() {
-        if (disposed) return
+        if (disposal !== undefined) return disposal
         disposed = true
-        const current = instance
-        instance = undefined
-        const leftover = await disposeServerInstance(current)
-        if (leftover !== undefined && (!leftover.closeConfirmed || leftover.cleanupError !== undefined)) {
-          deps.logger.warn(
-            'mcp-scope(' + deps.serverName + '): instance disposal during seat teardown was not confirmed',
-          )
-        }
-        try {
-          facades.dispose()
-        } catch {
-          // The capture store is state-only; its clear cannot fail meaningfully.
-        }
-        await ctx.fiber.dispose()
+        disposal = (async (): Promise<void> => {
+          const current = instance
+          instance = undefined
+          const leftover = await disposeServerInstance(current)
+          if (leftover !== undefined && (!leftover.closeConfirmed || leftover.cleanupError !== undefined)) {
+            deps.logger.warn(
+              'mcp-scope(' + deps.serverName + '): instance disposal during seat teardown was not confirmed',
+            )
+          }
+          try {
+            facades.dispose()
+          } catch {
+            // The capture store is state-only; its clear cannot fail meaningfully.
+          }
+          // NOTE (H10): the parent can NOT bound a child fiber's disposers — the
+          // manager wraps this promise in its seat budget, but a cordis fiber
+          // unload awaits each disposer itself. Recorded as a known limitation.
+          await ctx.fiber.dispose()
+        })()
+        return disposal
       },
       get alive() {
         return ctx.fiber.uid !== null && !disposed

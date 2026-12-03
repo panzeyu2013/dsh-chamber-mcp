@@ -21,10 +21,14 @@ import {
   type ServerSaveInput,
 } from './controller.js'
 import type {
+  RuntimeActionLane,
+  RuntimeActionSessionKind,
+  RuntimeActionSessionView,
   RuntimeAuthorizeResult,
   RuntimeProbeOptions,
   RuntimeSnapshot,
   RuntimeTestResult,
+  ServerActionSessions,
   ToolListView,
 } from './runtime.js'
 import { NS } from './locales.js'
@@ -40,9 +44,11 @@ import { EMPTY_DRAFT, draftFromServer } from './draft.js'
 import {
   isServerInUse,
   orphanedRefsOf,
+  runtimeErrorText,
   runtimeOf,
   runtimeSnapshotsEqual,
   serversUsingRef,
+  sessionsOf,
 } from './view-model.js'
 import { cx, styles } from './styles.js'
 import {
@@ -136,17 +142,87 @@ type ConfirmState =
   | { kind: 'remove'; id: number; serverName: string; workspaceCount: number; refs: string[] }
   | { kind: 'clear'; id: number; ref: string; servers: string[] }
 
+/** Mutating actions whose retry must be confirmed after an unknown outcome. */
+const MUTATING_SESSION_ACTIONS: ReadonlySet<RuntimeActionSessionKind> = new Set([
+  'connect',
+  'disconnect',
+  'restart',
+  'authorize',
+  'cancel-authorization',
+  'sign-out',
+])
+
+/** Frozen empty lane table (a server without sessions renders the idle UI). */
+const EMPTY_SESSIONS: ServerActionSessions = Object.freeze({}) as ServerActionSessions
+
+/** One retry that needs the second confirmation (unknown outcome). */
+interface UncertainRetry {
+  server: string
+  lane: RuntimeActionLane
+  action: RuntimeActionSessionKind
+  run: () => Promise<unknown>
+}
+
+/** Human text of one terminal session (fixed copy only, never upstream prose). */
+function sessionMessage(t: SectionT, session: RuntimeActionSessionView): string {
+  if (session.state === 'failed') return runtimeErrorText(t, { code: session.code ?? 'internal' })
+  if (session.state === 'reconciled') {
+    if (session.hostState === 'failed' || session.code !== undefined) {
+      return runtimeErrorText(t, { code: session.code ?? 'internal' })
+    }
+    return t('runtime.actionSettled')
+  }
+  let message = t('runtime.outcomeUnknown')
+  if (session.likely === 'completed') message += ' ' + t('runtime.completedLikely')
+  else if (session.likely === 'not-reached') message += ' ' + t('runtime.notReachedLikely')
+  else if (session.hostState === 'running' || session.hostState === 'queued') message += ' ' + t('runtime.stillRunning')
+  return message
+}
+
+/** Tone of one terminal session notice. */
+function sessionToneOf(session: RuntimeActionSessionView): 'success' | 'warn' | 'error' {
+  if (session.state === 'failed') return 'error'
+  if (session.state === 'reconciled') return session.code === undefined ? 'success' : 'error'
+  return 'warn'
+}
+
 const scopeKey = (workspaceId: string, serverName: string): string =>
   JSON.stringify([workspaceId, serverName])
 
 /**
- * Polling interval of the runtime panel: one 10 s frame while the host answers,
- * a backed-off 30 s frame after a failed pass (ADR-8: no fast poll; OAuth
- * completion arrives through the action return plus the credentials record
- * event, never through a tight timer).
+ * Polling interval of the runtime panel in a steady state: one 10 s frame
+ * while the host answers, a backed-off 30 s frame after a failed pass. During
+ * a transition the polling plan uses a short frame instead (see pollingPlan).
  */
 export function pollDelayOf(snapshot: RuntimeSnapshot): number {
   return snapshot.phase === 'error' || snapshot.phase === 'unavailable' ? 30_000 : 10_000
+}
+
+/** One polling decision: delay before the next pass and whether it may long-poll. */
+export interface PollingPlan {
+  readonly delayMs: number
+  readonly longPoll: boolean
+}
+
+/**
+ * Polling plan of one pass. A connecting row is a short transition (1 s); a
+ * reconnecting row can retry for minutes (3 s). Both skip the long-poll: a
+ * `?wait` started after the transition already happened would sit for its full
+ * timeout, leaving the status pill stale for tens of seconds after a restart.
+ * Steady states keep the 10 s frame plus the long-poll. The Host tab and an
+ * empty document stay on a plain fixed frame.
+ */
+export function pollingPlan(
+  snapshot: RuntimeSnapshot,
+  serverCount: number,
+  hostTab: boolean,
+): PollingPlan {
+  if (hostTab) return { delayMs: 10_000, longPoll: false }
+  if (serverCount === 0) return { delayMs: 30_000, longPoll: false }
+  const phases = Object.values(snapshot.servers).map((view) => view.phase)
+  if (phases.includes('connecting')) return { delayMs: 1_000, longPoll: false }
+  if (phases.includes('reconnecting')) return { delayMs: 3_000, longPoll: false }
+  return { delayMs: pollDelayOf(snapshot), longPoll: true }
 }
 
 /**
@@ -178,6 +254,8 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   const { t } = props
   const snapshot = props.useDoc((state) => state)
   const runtime = props.useRuntime((state) => state, runtimeSnapshotsEqual)
+  /** Server-phase fingerprint: a connecting→connected transition must reset the poll plan. */
+  const phasesKey = Object.values(runtime.servers).map((view) => view.phase).join('|')
   const wsState = props.useWorkspaces((state) => state)
   const workspaces = workspaceItemsOf(wsState)
   const workspaceStatus = workspaceListStatusOf(wsState)
@@ -199,8 +277,8 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   const [editorAutoImport, setEditorAutoImport] = useState(false)
   /** Popup-blocked fallback URL per server (the attempt itself is host-owned). */
   const [authorizationFallback, setAuthorizationFallback] = useState<Readonly<Record<string, string>>>({})
-  /** Per-server single-flight of the three OAuth actions (Cancel/Authorize/Sign out). */
-  const [authorizationPending, setAuthorizationPending] = useState<Readonly<Record<string, boolean>>>({})
+  /** A mutating retry awaiting its second confirmation (unknown outcome). */
+  const [uncertainRetry, setUncertainRetry] = useState<UncertainRetry | null>(null)
   const tokenRef = useRef(0)
   const alive = useRef(true)
   const previousView = useRef<SectionView | null>(null)
@@ -245,6 +323,21 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   const staleRuntime =
     (runtime.phase === 'error' || runtime.phase === 'unavailable') &&
     Object.keys(runtime.servers).length > 0
+
+  // Terminal sessions of the open server (the tools lane failure renders inside
+  // the tools block, where the table lives). The store owns them, so a notice
+  // survives a re-render and the retry goes through the same single-flight lane.
+  const openServerName = view.kind === 'server' ? view.name : undefined
+  const openSessions = openServerName === undefined ? undefined : sessionsFor(openServerName)
+  const actionNotices: RuntimeActionSessionView[] =
+    openSessions === undefined
+      ? []
+      : (['control', 'oauth', 'refresh'] as const)
+          .map((lane) => openSessions[lane])
+          .filter(
+            (session): session is RuntimeActionSessionView =>
+              session !== undefined && session.state !== 'sent' && session.state !== 'settled',
+          )
 
   /** Drop optimistic entries once committed data reflects them or they vanish. */
   useEffect(() => {
@@ -296,11 +389,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     let stopped = false
     let timer = 0
     const hostTab = view.kind === 'host'
-    const delay = hostTab
-      ? 10_000
-      : doc.servers.length === 0
-        ? 30_000
-        : pollDelayOf(runtime)
+    const plan = pollingPlan(runtime, doc.servers.length, hostTab)
     const tick = async (): Promise<void> => {
       if (stopped) return
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
@@ -311,20 +400,35 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
           // empty document stay on a plain GET.
           await props.refreshRuntime({
             silent: true,
-            ...(hostTab || doc.servers.length === 0 ? {} : { wait: 25 }),
+            ...(plan.longPoll ? { wait: 25 } : {}),
           })
         } catch {
           /* the store publishes its own phase; polling must not throw into the page */
         }
       }
-      if (!stopped) timer = window.setTimeout(() => void tick(), delay)
+      if (!stopped) timer = window.setTimeout(() => void tick(), plan.delayMs)
     }
-    timer = window.setTimeout(() => void tick(), delay)
+    timer = window.setTimeout(() => void tick(), plan.delayMs)
     return () => {
       stopped = true
       window.clearTimeout(timer)
     }
-  }, [props.refreshRuntime, doc.servers.length, runtime.phase, view.kind])
+  }, [props.refreshRuntime, doc.servers.length, runtime.phase, view.kind, phasesKey])
+
+  // A completed sign-out clears the popup-blocked fallback URL (the grant is
+  // gone host-side; keeping the old authorization page on screen misleads).
+  useEffect(() => {
+    if (view.kind !== 'server') return
+    const session = sessionsFor(view.name).oauth
+    if (session === undefined || session.action !== 'sign-out') return
+    if (session.state !== 'settled' && session.state !== 'reconciled') return
+    setAuthorizationFallback((prev) => {
+      if (prev[view.name] === undefined) return prev
+      const next = { ...prev }
+      delete next[view.name]
+      return next
+    })
+  }, [runtime, view])
 
   /** A disappearing official plane must not leave an orphan Host view. */
   useEffect(() => {
@@ -778,40 +882,39 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   }
 
   /**
-   * Synchronous in-flight lock: React state alone cannot stop a double click
-   * (the second click lands before the re-render), and a duplicated restart is
-   * a real host action, not a harmless repaint. The state flag still drives the
-   * disabled UI.
+   * Client-local sessions of one server. The store is the SINGLE source of
+   * every pending flag: the previous component-local ref locks were duplicates
+   * of this identity and could not survive an unmount (or be reconciled).
    */
-  const restartLocks = useRef(new Set<string>())
-  const authorizationLocks = useRef(new Set<string>())
-
-  /** Toggle one server's authorization-pending flag. */
-  function markAuthorizationPending(serverName: string, pending: boolean): void {
-    setAuthorizationPending((prev) => {
-      if (pending === (prev[serverName] === true)) return prev
-      const next = { ...prev }
-      if (pending) next[serverName] = true
-      else delete next[serverName]
-      return next
-    })
+  function sessionsFor(serverName: string): ServerActionSessions {
+    return sessionsOf(runtime, serverName) ?? EMPTY_SESSIONS
   }
 
-  /** Restart one server (single-flight per server; the host owns the guard). */
-  async function restartServer(serverName: string): Promise<void> {
-    if (restartLocks.current.has(serverName)) return
-    restartLocks.current.add(serverName)
-    setFailure(null)
-
-    try {
-      await props.restartServer(serverName)
-    } catch {
-      if (alive.current) {
-        setFailure({ message: t('runtime.error'), retry: () => void restartServer(serverName) })
-      }
-    } finally {
-      restartLocks.current.delete(serverName)
+  /**
+   * Dispatch one user action through its single-flight store lane. A second
+   * click in the same tick joins the sent session instead of delivering a
+   * second request; a retry after an UNKNOWN outcome of a mutating action is
+   * confirmed first (it can repeat an action that already ran host-side).
+   */
+  function planAction(attempt: UncertainRetry): void {
+    const session = sessionsFor(attempt.server)[attempt.lane]
+    if (session?.state === 'sent') return
+    if (session?.state === 'timed-out' && MUTATING_SESSION_ACTIONS.has(attempt.action)) {
+      setUncertainRetry(attempt)
+      return
     }
+    void attempt.run().catch(() => {})
+  }
+
+  /** Restart one server (single-flight per store lane; the host owns the guard). */
+  function restartServer(serverName: string): void {
+    setFailure(null)
+    planAction({
+      server: serverName,
+      lane: 'control',
+      action: 'restart',
+      run: () => props.restartServer(serverName),
+    })
   }
 
   /**
@@ -821,10 +924,27 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
    * is a normal outcome: the URL is kept as the copyable fallback instead.
    */
   function beginAuthorization(serverName: string): void {
-    if (authorizationLocks.current.has(serverName)) return
-    authorizationLocks.current.add(serverName)
+    const session = sessionsFor(serverName).oauth
+    if (session?.state === 'sent') return
+    if (session?.state === 'timed-out') {
+      setUncertainRetry({
+        server: serverName,
+        lane: 'oauth',
+        action: 'authorize',
+        run: () => {
+          // The confirm click is the user gesture that may open the popup.
+          startAuthorization(serverName)
+          return Promise.resolve()
+        },
+      })
+      return
+    }
+    startAuthorization(serverName)
+  }
+
+  /** Open the popup synchronously and dispatch the authorize action. */
+  function startAuthorization(serverName: string): void {
     const popup = openAuthorizationPopup()
-    markAuthorizationPending(serverName, true)
     void (async () => {
       try {
         const result = await props.authorizeServer(serverName)
@@ -838,64 +958,87 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
         } else if (popup !== null) {
           popup.close()
         }
-        if (url !== undefined && (popup === null || popup.closed)) {
-          setAuthorizationFallback((prev) => ({ ...prev, [serverName]: url }))
-        } else if (url !== undefined) {
+        if (url !== undefined) {
           // Keep the URL on screen even when the popup opened: the user may
           // still need it after closing the window.
           setAuthorizationFallback((prev) => ({ ...prev, [serverName]: url }))
         }
       } catch {
+        // The store settled the oauth session (failed/timed-out); its notice
+        // renders the fixed copy, so the section does not duplicate it.
         if (popup !== null) popup.close()
-        if (alive.current) {
-          setFailure({ message: t('runtime.error'), retry: () => beginAuthorization(serverName) })
-        }
-      } finally {
-        authorizationLocks.current.delete(serverName)
-        if (alive.current) markAuthorizationPending(serverName, false)
       }
     })()
   }
 
-  async function cancelAuthorization(serverName: string, attemptId: string): Promise<void> {
-    if (authorizationLocks.current.has(serverName)) return
-    authorizationLocks.current.add(serverName)
+  /** Cancel one attempt (a mutating oauth-lane action). */
+  function cancelAuthorization(serverName: string, attemptId: string): void {
     setFailure(null)
-    markAuthorizationPending(serverName, true)
-    try {
-      await props.cancelAuthorization(serverName, attemptId)
-    } catch {
-      if (alive.current) {
-        setFailure({ message: t('runtime.error'), retry: () => void cancelAuthorization(serverName, attemptId) })
-      }
-    } finally {
-      authorizationLocks.current.delete(serverName)
-      if (alive.current) markAuthorizationPending(serverName, false)
-    }
+    planAction({
+      server: serverName,
+      lane: 'oauth',
+      action: 'cancel-authorization',
+      run: () => props.cancelAuthorization(serverName, attemptId),
+    })
   }
 
-  async function signOutServer(serverName: string): Promise<void> {
-    if (authorizationLocks.current.has(serverName)) return
-    authorizationLocks.current.add(serverName)
+  /** Sign out (a mutating oauth-lane action). */
+  function signOutServer(serverName: string): void {
     setFailure(null)
-    markAuthorizationPending(serverName, true)
-    try {
-      await props.signOutServer(serverName)
-      if (alive.current) {
-        setAuthorizationFallback((prev) => {
-          if (prev[serverName] === undefined) return prev
-          const next = { ...prev }
-          delete next[serverName]
-          return next
-        })
+    planAction({
+      server: serverName,
+      lane: 'oauth',
+      action: 'sign-out',
+      run: () => props.signOutServer(serverName),
+    })
+  }
+
+  /** Run the second-confirmed retry of one unknown action. */
+  function confirmUncertainRetry(): void {
+    const attempt = uncertainRetry
+    setUncertainRetry(null)
+    if (attempt === null) return
+    // The dialog may stay open while a status reconcile resolves the session.
+    // Never resend a mutating action that is no longer an unknown outcome.
+    const session = sessionsFor(attempt.server)[attempt.lane]
+    if (session === undefined || session.state !== 'timed-out' || session.action !== attempt.action) return
+    void attempt.run().catch(() => {})
+  }
+
+  /** Retry one terminal session from its notice (mutating actions re-confirm). */
+  function retrySession(session: RuntimeActionSessionView): void {
+    const serverName = session.server
+    switch (session.action) {
+      case 'connect':
+        planAction({ server: serverName, lane: 'control', action: 'connect', run: () => props.connectServer(serverName) })
+        return
+      case 'disconnect':
+        planAction({ server: serverName, lane: 'control', action: 'disconnect', run: () => props.disconnectServer(serverName) })
+        return
+      case 'restart':
+        planAction({ server: serverName, lane: 'control', action: 'restart', run: () => props.restartServer(serverName) })
+        return
+      case 'test':
+        planAction({ server: serverName, lane: 'test', action: 'test', run: () => props.testServer(serverName) })
+        return
+      case 'authorize':
+        beginAuthorization(serverName)
+        return
+      case 'cancel-authorization': {
+        const attemptId = session.attemptId
+        if (attemptId === undefined) return
+        planAction({ server: serverName, lane: 'oauth', action: 'cancel-authorization', run: () => props.cancelAuthorization(serverName, attemptId) })
+        return
       }
-    } catch {
-      if (alive.current) {
-        setFailure({ message: t('runtime.error'), retry: () => void signOutServer(serverName) })
-      }
-    } finally {
-      authorizationLocks.current.delete(serverName)
-      if (alive.current) markAuthorizationPending(serverName, false)
+      case 'sign-out':
+        planAction({ server: serverName, lane: 'oauth', action: 'sign-out', run: () => props.signOutServer(serverName) })
+        return
+      case 'tools':
+        void props.loadTools(serverName).catch(() => {})
+        return
+      case 'refresh':
+        void props.refreshRuntime({ server: serverName, silent: true }).catch(() => {})
+        return
     }
   }
 
@@ -1257,6 +1400,25 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
         </InlineNotice>
       )}
       {failureNotice}
+      {actionNotices.map((session) => (
+        <InlineNotice
+          key={session.lane + ':' + session.id}
+          tone={sessionToneOf(session)}
+          action={
+            session.state === 'reconciled' && session.code === undefined ? undefined : (
+              <button
+                type="button"
+                className={cx(styles.button, styles.buttonOutline)}
+                onClick={() => retrySession(session)}
+              >
+                {t('action.retry')}
+              </button>
+            )
+          }
+        >
+          {sessionMessage(t, session)}
+        </InlineNotice>
+      ))}
       {toastNotice}
 
       <div
@@ -1306,16 +1468,37 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
             onSetEnabled={(next) => void handleSetEnabled(server.serverName, next)}
             onToggleScope={(workspaceId, next) => void handleToggleScope(workspaceId, server.serverName, next)}
             onBulkScope={(enabled, ids) => void handleServerBulk(server.serverName, enabled, ids)}
-            onConnect={() => props.connectServer(server.serverName)}
-            onDisconnect={() => props.disconnectServer(server.serverName)}
+            sessions={sessionsFor(server.serverName)}
+            onConnect={() =>
+              planAction({
+                server: server.serverName,
+                lane: 'control',
+                action: 'connect',
+                run: () => props.connectServer(server.serverName),
+              })
+            }
+            onDisconnect={() =>
+              planAction({
+                server: server.serverName,
+                lane: 'control',
+                action: 'disconnect',
+                run: () => props.disconnectServer(server.serverName),
+              })
+            }
             onTest={(probe) => props.testServer(server.serverName, probe)}
             onRestart={() => restartServer(server.serverName)}
             onAuthorize={() => beginAuthorization(server.serverName)}
-            onCancelAuthorization={(attemptId) => void cancelAuthorization(server.serverName, attemptId)}
-            onSignOut={() => void signOutServer(server.serverName)}
+            onCancelAuthorization={(attemptId) => cancelAuthorization(server.serverName, attemptId)}
+            onSignOut={() => signOutServer(server.serverName)}
             authorizationFallback={authorizationFallback[server.serverName]}
-            authorizationPending={authorizationPending[server.serverName] === true}
-            onRefresh={() => props.refreshRuntime({ server: server.serverName, silent: true })}
+            onRefresh={() =>
+              planAction({
+                server: server.serverName,
+                lane: 'refresh',
+                action: 'refresh',
+                run: () => props.refreshRuntime({ server: server.serverName, silent: true }),
+              })
+            }
             onLoadTools={() => props.loadTools(server.serverName)}
             onRemove={() => requestRemove(server.serverName)}
             onClearCredential={(ref) => requestClear(ref)}
@@ -1368,6 +1551,16 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       })()}
       </div>
       {confirmDialog}
+      <ConfirmDialog
+        open={uncertainRetry !== null}
+        title={t('action.retryUnknownTitle')}
+        body={t('action.retryUnknownBody')}
+        confirmLabel={t('action.retry')}
+        cancelLabel={t('action.cancel')}
+        closeLabel={t('action.cancel')}
+        onConfirm={confirmUncertainRetry}
+        onCancel={() => setUncertainRetry(null)}
+      />
     </div>
   )
 }

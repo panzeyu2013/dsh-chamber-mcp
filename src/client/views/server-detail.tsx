@@ -16,12 +16,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import { credentialRefsIn, type McpScopeDoc, type ServerDef } from '../../shared/model.js'
 import type {
+  RuntimeActionSessionView,
   RuntimeAuthorizationView,
   RuntimeErrorView,
   RuntimePhase,
   RuntimeProbeOptions,
   RuntimeSnapshot,
   RuntimeTestResult,
+  ServerActionSessions,
   ServerRuntimeView,
   ToolListView,
 } from '../runtime.js'
@@ -58,17 +60,17 @@ export interface ServerDetailProps {
   onSetEnabled(next: boolean): void
   onToggleScope(workspaceId: string, next: boolean): void
   onBulkScope(enabled: boolean, workspaceIds: readonly string[]): void
-  onConnect(): Promise<unknown>
-  onDisconnect(): Promise<unknown>
+  /** Client-local sessions of this server (one per single-flight lane). */
+  sessions: ServerActionSessions
+  onConnect(): void
+  onDisconnect(): void
   onTest(probe?: RuntimeProbeOptions): Promise<RuntimeTestResult>
-  onRestart(): Promise<unknown>
+  onRestart(): void
   /** Starts one attempt; the owning section owns the popup + failure surface. */
   onAuthorize(): void
   onCancelAuthorization(attemptId: string): void
   onSignOut(): void
-  /** True while this server has an OAuth action in flight. */
-  authorizationPending?: boolean
-  onRefresh(): Promise<void>
+  onRefresh(): void
   onLoadTools(): Promise<ToolListView>
   /** Popup-blocked fallback: the authorization page URL for this server. */
   authorizationFallback?: string
@@ -374,16 +376,29 @@ function ToolsSection(props: {
   t: SectionT
   server: ServerDef
   runtime?: ServerRuntimeView
+  /** Client-local tools lane session (pending/failure derive from the store). */
+  session?: RuntimeActionSessionView
   onProbe(): void
   onLoadTools(): Promise<ToolListView>
 }): ReactNode {
   const { t, server, runtime } = props
   const [open, setOpen] = useState(false)
-  const [loading, setLoading] = useState(false)
   const [listed, setListed] = useState<ToolListView | null>(null)
   const [syncedAt, setSyncedAt] = useState<number | undefined>(undefined)
   const [query, setQuery] = useState('')
-  const [failure, setFailure] = useState<string | null>(null)
+  const loading = props.session?.state === 'sent'
+  const failureKey =
+    props.session !== undefined && props.session.state === 'failed' && props.session.code !== undefined
+      ? runtimeErrorKey(props.session.code)
+      : undefined
+  const failureText =
+    props.session !== undefined && props.session.state === 'failed'
+      ? failureKey !== undefined
+        ? t(failureKey)
+        : t('runtime.error')
+      : props.session !== undefined && props.session.state === 'timed-out'
+        ? t('runtime.outcomeUnknown')
+        : undefined
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
@@ -392,20 +407,16 @@ function ToolsSection(props: {
     }
   }, [])
   const load = useCallback(async (): Promise<void> => {
-    if (loading) return
-    setLoading(true)
-    setFailure(null)
     try {
       const result = await props.onLoadTools()
       if (!mounted.current) return
       setListed(result)
       setSyncedAt(runtime?.syncedAt)
     } catch {
-      if (mounted.current) setFailure(t('runtime.error'))
-    } finally {
-      if (mounted.current) setLoading(false)
+      // The store settled the tools session (failed/timed-out) and the fixed
+      // notice below renders from it; a second local error would duplicate it.
     }
-  }, [loading, props, runtime?.syncedAt, t])
+  }, [props, runtime?.syncedAt])
   const onDemand = listed?.mode === 'catalog' || server.toolLoading === 'on-demand'
   const toolCount = Math.max(runtime?.toolCount ?? 0, listed?.total ?? 0)
   const needle = query.trim().toLowerCase()
@@ -457,18 +468,16 @@ function ToolsSection(props: {
         {open && (
           <div id={'mcp-scope-tools-' + server.serverName} className={styles.toolBody2}>
             {loading && <p className={styles.hint}>{t('tools.loading')}</p>}
-            {failure !== null && (
+            {failureText !== undefined && (
               <InlineNotice
-                tone="error"
-                onDismiss={() => setFailure(null)}
-                dismissLabel={t('action.dismiss')}
+                tone={props.session?.state === 'timed-out' ? 'warn' : 'error'}
                 action={
                   <button type="button" className={cx(styles.button, styles.buttonOutline)} onClick={() => void load()}>
                     {t('action.retry')}
                   </button>
                 }
               >
-                {failure}
+                {failureText}
               </InlineNotice>
             )}
             {!loading && listed === null && toolCount === 0 && (
@@ -656,34 +665,49 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
   }, [])
 
   const [wsQuery, setWsQuery] = useState('')
-  const [testPending, setTestPending] = useState(false)
-  const [connectPending, setConnectPending] = useState<'connect' | 'disconnect' | null>(null)
-  const [restartPending, setRestartPending] = useState(false)
-  const [refreshing, setRefreshing] = useState(false)
   const [runtimeFailure, setRuntimeFailure] = useState<{ message: string; retry: () => void } | null>(null)
-  const [refreshFailure, setRefreshFailure] = useState<string | null>(null)
   const [testNote, setTestNote] = useState<string | null>(null)
   const [probeTimeout, setProbeTimeout] = useState('')
   const [probePages, setProbePages] = useState('')
   const [probeTools, setProbeTools] = useState('')
   const [freshProbe, setFreshProbe] = useState(false)
   const autoTested = useRef(false)
-  /**
-   * Synchronous action locks. State alone cannot stop a double click: BOTH
-   * clicks run before the first re-render (React flushes at the end of the
-   * discrete event), so the second invocation would send a duplicate host
-   * action and its `finally` would even clear the first one's pending flag.
-   */
-  const actionLocks = useRef(new Set<string>())
-  const lock = (key: string): boolean => {
-    if (actionLocks.current.has(key)) return false
-    actionLocks.current.add(key)
-    return true
-  }
-  const unlock = (key: string): void => {
-    actionLocks.current.delete(key)
-  }
   const runtime = props.runtime
+  /**
+   * Every pending flag derives from the store's client ActionSession table: the
+   * store owns the single-flight lane, so a second click in the same tick joins
+   * the sent session instead of delivering a second host action. No component-
+   * local lock (or pending state) duplicates that identity any more.
+   */
+  const controlSession = props.sessions.control
+  const testSession = props.sessions.test
+  const refreshSession = props.sessions.refresh
+  const connectPending: 'connect' | 'disconnect' | null =
+    controlSession?.state === 'sent' &&
+    (controlSession.action === 'connect' || controlSession.action === 'disconnect')
+      ? controlSession.action
+      : null
+  const restartPending = controlSession?.state === 'sent' && controlSession.action === 'restart'
+  const testPending = testSession?.state === 'sent'
+  const refreshing = refreshSession?.state === 'sent'
+  const oauthPending = props.sessions.oauth?.state === 'sent'
+  // The Test lane's retry belongs to this view (it owns the probe options and
+  // renders the probe result); the section renders the control/oauth notices.
+  const testSessionKey =
+    testSession !== undefined && testSession.state === 'failed' && testSession.code !== undefined
+      ? runtimeErrorKey(testSession.code)
+      : undefined
+  const testSessionNotice =
+    testSession === undefined || (testSession.state !== 'failed' && testSession.state !== 'timed-out')
+      ? null
+      : {
+          timedOut: testSession.state === 'timed-out',
+          message: testSession.state === 'timed-out'
+            ? t('runtime.outcomeUnknown')
+            : testSessionKey !== undefined
+              ? t(testSessionKey)
+              : t('runtime.error'),
+        }
   // The optimistic availability value drives the rest of the page too: a
   // pending "disable everywhere" must disable the workspace switches at once.
   const disabled = !props.allowValue
@@ -729,10 +753,8 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
   }, [probeTimeout, probePages, probeTools, freshProbe])
 
   const runTest = useCallback(async (probe?: RuntimeProbeOptions): Promise<void> => {
-    if (!lock('test')) return
     setRuntimeFailure(null)
     setTestNote(null)
-    setTestPending(true)
     try {
       const result = await props.onTest(probe)
       if (!mounted.current) return
@@ -751,12 +773,8 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
         setTestNote(parts.join(' · '))
       }
     } catch {
-      if (mounted.current) {
-        setRuntimeFailure({ message: t('runtime.error'), retry: () => void runTest() })
-      }
-    } finally {
-      unlock('test')
-      if (mounted.current) setTestPending(false)
+      // A transport/budget failure settled the store session as failed/timed-out;
+      // the section renders its fixed notice (with a Retry) from that session.
     }
   }, [props, t])
 
@@ -774,51 +792,19 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
     void runTest()
   }, [disabled, props, runTest])
 
-  async function runConnect(action: 'connect' | 'disconnect'): Promise<void> {
-    if (!lock('connect')) return
+  function runConnect(action: 'connect' | 'disconnect'): void {
     setRuntimeFailure(null)
-    setConnectPending(action)
-    try {
-      if (action === 'connect') await props.onConnect()
-      else await props.onDisconnect()
-    } catch {
-      if (mounted.current) {
-        setRuntimeFailure({ message: t('runtime.error'), retry: () => void runConnect(action) })
-      }
-    } finally {
-      unlock('connect')
-      if (mounted.current) setConnectPending(null)
-    }
+    if (action === 'connect') props.onConnect()
+    else props.onDisconnect()
   }
 
-  async function runRestart(): Promise<void> {
-    if (!lock('restart')) return
+  function runRestart(): void {
     setRuntimeFailure(null)
-    setRestartPending(true)
-    try {
-      await props.onRestart()
-    } catch {
-      if (mounted.current) {
-        setRuntimeFailure({ message: t('runtime.error'), retry: () => void runRestart() })
-      }
-    } finally {
-      unlock('restart')
-      if (mounted.current) setRestartPending(false)
-    }
+    props.onRestart()
   }
 
-  async function runRefresh(): Promise<void> {
-    if (!lock('refresh')) return
-    setRefreshFailure(null)
-    setRefreshing(true)
-    try {
-      await props.onRefresh()
-    } catch {
-      if (mounted.current) setRefreshFailure(t('runtime.refreshFailed', { message: '' }))
-    } finally {
-      unlock('refresh')
-      if (mounted.current) setRefreshing(false)
-    }
+  function runRefresh(): void {
+    props.onRefresh()
   }
 
   const needle = wsQuery.trim().toLowerCase()
@@ -881,11 +867,11 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
           testPending={testPending}
           restartPending={restartPending}
           refreshing={refreshing}
-          onConnect={() => void runConnect('connect')}
-          onDisconnect={() => void runConnect('disconnect')}
+          onConnect={() => runConnect('connect')}
+          onDisconnect={() => runConnect('disconnect')}
           onTest={() => void runTest(probeOptions)}
-          onRestart={() => void runRestart()}
-          onRefresh={() => void runRefresh()}
+          onRestart={() => runRestart()}
+          onRefresh={() => runRefresh()}
         />
         <details className={styles.field} data-mcp-test-options>
           <summary className={styles.fieldLabel}>{t('server.testOptions')}</summary>
@@ -1006,23 +992,25 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
           {runtimeFailure.message}
         </InlineNotice>
       )}
-      {refreshFailure !== null && (
+      {testNote !== null && (
+        <InlineNotice tone="success" onDismiss={() => setTestNote(null)} dismissLabel={t('action.dismiss')}>
+          {testNote}
+        </InlineNotice>
+      )}
+      {testSessionNotice !== null && (
         <InlineNotice
-          tone="warn"
-          onDismiss={() => setRefreshFailure(null)}
-          dismissLabel={t('action.dismiss')}
+          tone={testSessionNotice.timedOut ? 'warn' : 'error'}
           action={
-            <button type="button" className={cx(styles.button, styles.buttonOutline)} onClick={() => void runRefresh()}>
+            <button
+              type="button"
+              className={cx(styles.button, styles.buttonOutline)}
+              onClick={() => void runTest(probeOptions)}
+            >
               {t('action.retry')}
             </button>
           }
         >
-          {refreshFailure}
-        </InlineNotice>
-      )}
-      {testNote !== null && (
-        <InlineNotice tone="success" onDismiss={() => setTestNote(null)} dismissLabel={t('action.dismiss')}>
-          {testNote}
+          {testSessionNotice.message}
         </InlineNotice>
       )}
       {runtime === undefined && serviceUnavailable && (
@@ -1036,7 +1024,7 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
             runtime={runtime}
             writable={props.writable}
             fallbackUrl={props.authorizationFallback}
-            pending={props.authorizationPending === true}
+            pending={oauthPending}
             onAuthorize={() => props.onAuthorize()}
             onCancel={(attemptId) => props.onCancelAuthorization(attemptId)}
             onSignOut={() => props.onSignOut()}
@@ -1131,6 +1119,7 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
           t={t}
           server={server}
           runtime={runtime}
+          session={props.sessions.tools}
           onProbe={() => void runTest()}
           onLoadTools={() => props.onLoadTools()}
         />

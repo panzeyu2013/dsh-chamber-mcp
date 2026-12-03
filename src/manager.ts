@@ -22,8 +22,8 @@
  *   unconfirmed instance cleanup blocks remounting (`failed{cleanup}`) until the
  *   plugin/Host restarts (D6).
  * - **Actions**: connect / disconnect / restart / test / authorize /
- *   cancel-authorization / sign-out (runtime actions are serialized on one
- *   mutation chain so a settings commit can never race a restart into
+ *   cancel-authorization / sign-out (runtime actions are serialized on the
+ *   target server's scheduler lane so a settings commit can never race a restart into
  *   overlapping instances; `test` probes through the seat host and never
  *   touches the live generation).
  * - **OAuth lifecycle**: the seat host is the one authorization owner of its
@@ -75,9 +75,15 @@ import {
   type StatusProjectionRecord,
 } from './status.js'
 import {
+  type RuntimeActionKind,
+  type RuntimeActionRequest,
   type RuntimeActionResult,
   type RuntimeActionErrorCode,
+  type RuntimeActionState,
+  type RuntimeActionView,
   type RuntimeAuthorizeResult,
+  type RuntimeChainJobView,
+  type RuntimeChainView,
   type RuntimeErrorCode,
   type RuntimePhase,
   type RuntimeProbeOptions,
@@ -115,6 +121,52 @@ import {
 /** Durable storage-domain identity of the workspace registry (dsh-workspace). */
 const WORKSPACE_DOMAIN_NAME = 'workspace'
 
+/**
+ * Per-seam budgets and scheduler knobs of the host half (milliseconds). Every
+ * default is derived from the live definition (upstream startup/close budgets)
+ * and clamped to the hard ceilings of {@link DEFAULT_BUDGETS}; tests inject tiny
+ * values to turn the fault-injection matrix into a fast permanent suite.
+ */
+export interface ManagerBudgets {
+  /** Seat creation (upstream import + seat fiber activation). */
+  readonly mountMs?: number
+  /** One mounted-instance teardown. */
+  readonly teardownMs?: number
+  /** One seat-fiber teardown. */
+  readonly seatDisposeMs?: number
+  /** One OAuth authorization-owner teardown. */
+  readonly oauthOwnerDisposeMs?: number
+  /** OAuth `owner.start` (authorize action, inside its lane job). */
+  readonly authorizeStartMs?: number
+  /** OAuth `owner.cancel` (cancel-authorization action, inside its lane job). */
+  readonly cancelMs?: number
+  /** `credentials.deleteRecord` (sign-out, inside its lane job). */
+  readonly deleteRecordMs?: number
+  /** Drain of in-flight probes before a teardown. */
+  readonly probeDrainMs?: number
+  /** Overall plugin dispose cap (`manager.dispose`). */
+  readonly pluginDisposeMs?: number
+  /** A RUNNING job older than this logs `event=slow`. */
+  readonly slowJobMs?: number
+  /** A QUEUED job older than this logs the `blocked` heartbeat. */
+  readonly blockedQueueMs?: number
+  /** In-process action journal TTL (terminal entries). */
+  readonly actionJournalTtlMs?: number
+  /** Per-server action journal ring cap. */
+  readonly actionJournalCap?: number
+  /** Global concurrent-job limit (per-server lanes still serialize one server). */
+  readonly maxConcurrentJobs?: number
+  /** Per-server queued-job capacity before a fixed `conflict` business failure. */
+  readonly laneCapacity?: number
+  /**
+   * Absolute queue-wait deadline; a job still queued then is abandoned. The
+   * caller's rejection lands when the lane/slot next frees (the route reply
+   * deadline caps the HTTP wait, so a slot held by a wedged job never becomes
+   * a permanent pending reply).
+   */
+  readonly queueDeadlineMs?: number
+}
+
 /** Construction options of the bridge manager. */
 export interface ManagerOptions {
   /** Plugin context: the manager's effects and every seat fiber live below it. */
@@ -137,6 +189,10 @@ export interface ManagerOptions {
   seatFactory?: (deps: SeatDeps) => Promise<ServerSeat>
   /** Applier override (tests); defaults to the production per-agent applier. */
   applier?: AgentApplier
+  /** Seam budget/scheduler overrides (tests inject tiny values). */
+  budgets?: ManagerBudgets
+  /** Wall-clock source (tests inject a deterministic clock). */
+  now?: () => number
 }
 
 /** The bridge manager handle owned by the plugin entry. */
@@ -148,7 +204,7 @@ export interface ManagerHandle {
    * every live agent's tool set through the applier.
    */
   reconcile(): void
-  /** Stop every instance/seat, quiesce the mutation chain, revoke registrations. */
+  /** Stop every instance/seat, quiesce the scheduler lanes, revoke registrations. */
   dispose(): Promise<void>
   /**
    * Runtime status. Called with no argument: every server the document names
@@ -182,15 +238,75 @@ export interface ManagerHandle {
   cancelAuthorization(serverName: string, attemptId: string): Promise<RuntimeActionResult>
   /** Delete the stored grant and restart the server without it (upstream ordering). */
   signOut(serverName: string): Promise<RuntimeActionResult>
+  /**
+   * One action through the single route entry (the route calls this instead of
+   * switching on the seven methods itself). Implementations add the action
+   * journal/idempotency and scheduler bookkeeping here; the seven methods stay
+   * usable for tests and internal callers. `options.signal` reports caller-gone
+   * and never cancels an action that cannot be cancelled safely.
+   */
+  runAction(
+    request: RuntimeActionRequest,
+    options?: ManagerActionOptions,
+  ): Promise<RuntimeActionResult | RuntimeTestResult>
+}
+
+/** Options of one {@link ManagerHandle.runAction} call (route-supplied). */
+export interface ManagerActionOptions {
+  /** Client-minted opaque idempotency key (validated by the route). */
+  readonly actionId?: string
+  /** Caller abort signal (the action may continue; see the route deadline). */
+  readonly signal?: AbortSignal
 }
 
 /** Whole-probe budget of the manual test action (upstream default). */
 const TEST_PROBE_TIMEOUT_MS = 10_000
 
+/** Hard ceilings of the per-seam budgets (milliseconds). */
+const SEAM_HARD_CAP_MS = 60_000
+const MOUNT_MIN_MS = 5_000
+const CANCEL_DEFAULT_MS = 10_000
+const CANCEL_HARD_CAP_MS = 30_000
+const DELETE_RECORD_DEFAULT_MS = 10_000
+const DELETE_RECORD_HARD_CAP_MS = 30_000
+const AUTHORIZE_START_DEFAULT_MS = 30_000
+const AUTHORIZE_START_HARD_CAP_MS = 60_000
+const PROBE_DRAIN_DEFAULT_MS = 2_000
+const PROBE_DRAIN_HARD_CAP_MS = 5_000
+
+/** Overall plugin-dispose cap (H5b). */
+const PLUGIN_DISPOSE_MS = 60_000
+
+/** Default scheduler knobs. */
+const SLOW_JOB_MS = 5_000
+const BLOCKED_QUEUE_MS = 30_000
+const JOURNAL_TTL_MS = 600_000
+const JOURNAL_CAP = 8
+const MAX_CONCURRENT_JOBS = 4
+const LANE_CAPACITY = 16
+const QUEUE_DEADLINE_MS = 25_000
+
+/** Scannable name of the action journal message prefix. */
+const ACTION_LOG_PREFIX = 'mcp-scope(action): '
+
+/** Scannable name of the chain-health message prefix. */
+const CHAIN_LOG_PREFIX = 'mcp-scope(chain): '
+
+/**
+ * Process-wide cleanup-unknown latch: serverName -> definition fingerprint
+ * (I5/D6). Once a teardown seam could not be confirmed, remounting the SAME
+ * definition risks a second live host/instance on resources that were never
+ * proven gone. The latch survives a plugin fiber reload on the same module
+ * instance (a settings page reload / HMR fiber restart); a full module
+ * re-import cannot be covered by module state — recorded as a known limitation,
+ * never claimed as fixed.
+ */
+const PROCESS_CLEANUP_LATCH = new Map<string, string>()
+
 /**
  * Bounded wait of the authorize action for the attempt to reach
  * `waiting-browser` (or a terminal phase), so the browser opens the page from
- * the action response itself. The wait runs OUTSIDE the mutation chain: a slow
+ * the action response itself. The wait runs OUTSIDE the scheduler lanes: a slow
  * authorization server must never block a settings write or a restart.
  */
 const AUTHORIZE_WAIT_MS = 5_000
@@ -246,6 +362,12 @@ interface ServerRecord {
   syncedAt?: number
   cleanupFailure?: McpCloseResult
   cleanupWarned?: boolean
+  /**
+   * Definition fingerprint the record's cleanup latch was materialised from the
+   * PROCESS latch for. A definition change releases such a latch (new
+   * resources); a latch from a real unconfirmed teardown is never cleared.
+   */
+  cleanupFromProcess?: string
   loadError?: RuntimeErrorCode
   seam?: { captured: number; reported: number }
   /** Instance is being torn down: late capture/status notifications must be ignored. */
@@ -274,8 +396,42 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   const records = new Map<string, ServerRecord>()
   /** Host-side single-flight: two panels must not probe/drop the same seat. */
   const probeInFlight = new Set<string>()
-  /** Serialized mutation chain: reconcile diffs, remounts, actions. */
-  let mutations: Promise<void> = Promise.resolve()
+  /**
+   * Scheduler state (B/C2): per-server serial lanes plus one bounded global
+   * concurrency slot. A wedged server occupies only its own lane; the 0.2.7
+   * global chain (one non-settling await blocked every server) is gone.
+   */
+  const lanes = new Map<string, Lane>()
+  const queuedJobs = new Set<ChainJob>()
+  const runningJobs = new Set<ChainJob>()
+  /** Pending seat teardowns per server (H2b: a probe must not open a second seat). */
+  const seatTeardowns = new Map<string, Promise<void>>()
+  /** Coalesced reconcile intents (latest-wins: the job re-reads the document). */
+  const reconcileQueued = new Set<string>()
+  /** In-process action journal: actionId -> bounded progress record. */
+  const journal = new Map<string, JournalEntry>()
+  /** Newest-first per-server action ring (cap 8) behind the status projection. */
+  const journalByServer = new Map<string, JournalEntry[]>()
+  /** Global slot waiters (FIFO, no starvation of a lane). */
+  const slotWaiters: Array<() => void> = []
+  let activeJobs = 0
+  let nextJobId = 0
+  let nextHostActionSeq = 0
+  /** Outstanding coalesced reconcile intents (applier re-judge after the last one). */
+  let pendingReconciles = 0
+  let ambientAction: ActionAmbient | undefined
+  let blockedTimer: ReturnType<typeof setInterval> | undefined
+  /** Wall-clock source (injectable in tests). */
+  const now = options.now ?? ((): number => Date.now())
+  const budgets = options.budgets ?? {}
+  const maxConcurrentJobs = Math.max(1, budgets.maxConcurrentJobs ?? MAX_CONCURRENT_JOBS)
+  const laneCapacity = Math.max(1, budgets.laneCapacity ?? LANE_CAPACITY)
+  const queueDeadlineMs = budgets.queueDeadlineMs ?? QUEUE_DEADLINE_MS
+  const slowJobMs = budgets.slowJobMs ?? SLOW_JOB_MS
+  const blockedQueueMs = budgets.blockedQueueMs ?? BLOCKED_QUEUE_MS
+  const journalTtlMs = budgets.actionJournalTtlMs ?? JOURNAL_TTL_MS
+  const journalCap = Math.max(1, budgets.actionJournalCap ?? JOURNAL_CAP)
+  const pluginDisposeMs = budgets.pluginDisposeMs ?? PLUGIN_DISPOSE_MS
   /**
    * Manual-stop latch: serverName → definition fingerprint it was stopped at.
    * A reconcile with the SAME fingerprint leaves the server off (a settings
@@ -406,23 +562,509 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     return credentials
   }
 
-  /** Serialize one mutation on the chain; its failure is logged, never swallowed silently. */
-  const enqueue = (work: () => Promise<void>): void => {
-    const run = mutations.then(work)
-    mutations = run.catch((error: unknown) => {
-      logger.error('mcp-scope: queued mutation failed: ' + safeErrorText(error))
+  // ---------------------------------------------------------------------------
+  // Scheduler + action journal + seam budgets (0.3.0 B/C1/C2)
+  // ---------------------------------------------------------------------------
+
+  /** One job's scheduling metadata (supplied by an action method or a reconcile intent). */
+  interface JobMeta {
+    readonly kind: 'action' | 'reconcile'
+    readonly action?: RuntimeActionKind
+    readonly actionId?: string
+  }
+
+  /** One queued/running scheduler job (the wire chain projection's source). */
+  interface ChainJob {
+    readonly id: number
+    readonly kind: 'action' | 'reconcile'
+    readonly serverName: string
+    readonly action?: RuntimeActionKind
+    readonly actionId?: string
+    readonly enqueuedAt: number
+    startedAt?: number
+    abandoned?: boolean
+  }
+
+  /** One per-server serial lane (FIFO; at most one running job). */
+  interface Lane {
+    tail: Promise<void>
+    queued: number
+  }
+
+  /** The action waiting ambient: lets a dispatch pass its id into the lane enqueue. */
+  interface ActionAmbient {
+    readonly action: RuntimeActionKind
+    readonly actionId: string
+    readonly journalId: string
+  }
+
+  /** One bounded action-journal record (in-process; cleared on Host restart). */
+  interface JournalEntry {
+    readonly id: string
+    readonly action: RuntimeActionKind
+    readonly serverName: string
+    readonly defFingerprint: string
+    state: RuntimeActionState
+    readonly enqueuedAt: number
+    startedAt?: number
+    settledAt?: number
+    phase?: RuntimePhase
+    code?: RuntimeActionErrorCode
+    abandonedAt?: number
+    result?: RuntimeActionResult | RuntimeTestResult
+    failure?: RuntimeActionError
+    promise: Promise<RuntimeActionResult | RuntimeTestResult>
+    signal?: AbortSignal
+    onAbort?: () => void
+  }
+
+  /** Symbol returned by {@link withBudget} when the seam misses its budget. */
+  const BUDGET_EXPIRED = Symbol('mcp-scope.budget-expired')
+
+  /**
+   * Await `work` or `budgetMs`, whichever settles first. The timer is unref'd
+   * so a test process is never kept alive by a seam budget. The loser stays
+   * running (Promises are not cancellable) — callers MUST route late results
+   * through {@link contain} and a token/late-reaper, never through record writes.
+   */
+  function withBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | typeof BUDGET_EXPIRED> {
+    if (!Number.isFinite(budgetMs) || budgetMs <= 0) return work
+    return new Promise<T | typeof BUDGET_EXPIRED>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(BUDGET_EXPIRED), budgetMs)
+      timer.unref?.()
+      work.then(
+        (value) => { clearTimeout(timer); resolve(value) },
+        (error: unknown) => { clearTimeout(timer); reject(error) },
+      )
     })
   }
 
+  /** Attach a no-op handler so an abandoned seam can never surface as unhandled. */
+  function contain(work: Promise<unknown>): void {
+    void work.then(() => undefined, () => undefined)
+  }
+
+  /** Clamp one derived budget into the seam contract's [min,max] window. */
+  function clampBudget(value: number, min: number, max: number): number {
+    if (!Number.isFinite(value)) return min
+    return Math.min(max, Math.max(min, Math.round(value)))
+  }
+
+  /** Upstream startup budget of the live definition (mount seam). */
+  function startupOf(serverName: string): number {
+    return liveDefinition(serverName)?.startupTimeoutMs ?? SERVER_DEFAULTS.startupTimeoutMs
+  }
+
+  /** Upstream transport-closure budget of the live definition (teardown seams). */
+  function closeOf(serverName: string): number {
+    return liveDefinition(serverName)?.closeTimeoutMs ?? SERVER_DEFAULTS.closeTimeoutMs
+  }
+
+  /** Budget of one seat creation (upstream import + seat fiber activation). */
+  function mountBudget(serverName: string): number {
+    return Math.max(1, budgets.mountMs ?? clampBudget(startupOf(serverName), MOUNT_MIN_MS, SEAM_HARD_CAP_MS))
+  }
+
+  /** Budget of one mounted-instance teardown (closeTimeoutMs + 2 s, clamped). */
+  function teardownBudget(serverName: string): number {
+    return Math.max(1, budgets.teardownMs ?? clampBudget(closeOf(serverName) + 2_000, MOUNT_MIN_MS, SEAM_HARD_CAP_MS))
+  }
+
+  /** Budget of one seat-fiber teardown (cordis disposers are awaited upstream). */
+  function seatDisposeBudget(serverName: string): number {
+    return Math.max(1, budgets.seatDisposeMs ?? clampBudget(closeOf(serverName) + 2_000, MOUNT_MIN_MS, SEAM_HARD_CAP_MS))
+  }
+
+  /** Budget of one OAuth owner teardown. */
+  function ownerDisposeBudget(serverName: string): number {
+    return Math.max(1, budgets.oauthOwnerDisposeMs ?? clampBudget(closeOf(serverName) + 2_000, MOUNT_MIN_MS, SEAM_HARD_CAP_MS))
+  }
+
+  /** Budget of `owner.start` inside the authorize lane job. */
+  function authorizeStartBudget(): number {
+    return Math.min(AUTHORIZE_START_HARD_CAP_MS, Math.max(1, budgets.authorizeStartMs ?? AUTHORIZE_START_DEFAULT_MS))
+  }
+
+  /** Budget of `owner.cancel` inside the cancel lane job. */
+  function cancelBudget(): number {
+    return Math.min(CANCEL_HARD_CAP_MS, Math.max(1, budgets.cancelMs ?? CANCEL_DEFAULT_MS))
+  }
+
+  /** Budget of `credentials.deleteRecord` inside the sign-out lane job. */
+  function deleteRecordBudget(): number {
+    return Math.min(DELETE_RECORD_HARD_CAP_MS, Math.max(1, budgets.deleteRecordMs ?? DELETE_RECORD_DEFAULT_MS))
+  }
+
+  /** Budget of the pre-teardown probe drain. */
+  function probeDrainBudget(): number {
+    return Math.min(PROBE_DRAIN_HARD_CAP_MS, Math.max(1, budgets.probeDrainMs ?? PROBE_DRAIN_DEFAULT_MS))
+  }
+
+  /** Budget of one manual probe wait (probe timeout + close + margin, capped). */
+  function probeWaitBudget(serverName: string, probeTimeoutMs: number): number {
+    return Math.max(1, Math.min(SEAM_HARD_CAP_MS, probeTimeoutMs + closeOf(serverName) + 5_000))
+  }
+
+  /** The lane of one server (created lazily; FIFO). */
+  function laneOf(serverName: string): Lane {
+    let lane = lanes.get(serverName)
+    if (lane === undefined) {
+      lane = { tail: Promise.resolve(), queued: 0 }
+      lanes.set(serverName, lane)
+    }
+    return lane
+  }
+
+  /** Take one global concurrency slot (waits FIFO while K jobs run). */
+  function acquireJobSlot(): Promise<void> {
+    if (activeJobs < maxConcurrentJobs) {
+      activeJobs += 1
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => { slotWaiters.push(resolve) })
+  }
+
+  /** Release the slot and hand it to the oldest waiter (never drops it). */
+  function releaseJobSlot(): void {
+    activeJobs = Math.max(0, activeJobs - 1)
+    const next = slotWaiters.shift()
+    if (next !== undefined) {
+      activeJobs += 1
+      next()
+    }
+  }
+
+  /** One structured action log line (fixed enums/numbers/validated names only). */
+  function logActionEvent(job: ChainJob, event: string, extra = ''): void {
+    if (job.kind !== 'action' && event !== 'slow') return
+    const action = job.action === undefined ? '' : ' action=' + job.action
+    const id = job.actionId === undefined ? '' : ' id=' + job.actionId
+    const message = ACTION_LOG_PREFIX + 'event=' + event + action + ' server=' + job.serverName + id +
+      (extra === '' ? '' : ' ' + extra)
+    if (event === 'failed' || event === 'abandoned' || event === 'slow') logger.warn(message)
+    else logger.info(message)
+  }
+
+  /** Promote the journal entry of a job that just left the queue. */
+  function markJournalRunning(job: ChainJob): void {
+    if (job.actionId === undefined) return
+    const entry = journal.get(job.actionId)
+    if (entry === undefined || entry.state !== 'queued') return
+    entry.state = 'running'
+    entry.startedAt = job.startedAt ?? now()
+    notifyStatusWaiters()
+  }
+
+  /** Age of the oldest QUEUED job (undefined while the queue is empty). */
+  function oldestQueuedAgeMs(): number | undefined {
+    if (queuedJobs.size === 0) return undefined
+    let oldest = Number.POSITIVE_INFINITY
+    for (const job of queuedJobs) oldest = Math.min(oldest, job.enqueuedAt)
+    return Math.max(0, now() - oldest)
+  }
+
+  /** Lazily run the blocked-queue heartbeat (~1 line / blockedQueueMs, never per job). */
+  function armBlockedHeartbeat(): void {
+    if (blockedTimer !== undefined) return
+    blockedTimer = setInterval(() => {
+      if (queuedJobs.size === 0) {
+        if (blockedTimer !== undefined) clearInterval(blockedTimer)
+        blockedTimer = undefined
+        return
+      }
+      const age = oldestQueuedAgeMs() ?? 0
+      if (age < blockedQueueMs) return
+      logger.warn(
+        CHAIN_LOG_PREFIX + 'event=blocked queued=' + String(queuedJobs.size) +
+        ' oldestQueuedAgeMs=' + String(Math.round(age)) + ' running=' + String(runningJobs.size),
+      )
+    }, Math.max(1_000, Math.min(30_000, blockedQueueMs)))
+    blockedTimer.unref?.()
+  }
+
   /**
-   * Same chain, but the caller can await this mutation's settlement and receive
-   * its value (the OAuth lifecycle port's exclusive `work` runs here).
+   * Run one job on the server's serial lane. Jobs on DIFFERENT servers run in
+   * parallel up to the global K; jobs on the same server keep FIFO order. Every
+   * job has a queue deadline and every seam it awaits has a budget, so the lane
+   * tail always advances.
    */
-  const enqueueAwait = <T>(work: () => Promise<T>): Promise<T> => {
-    const run = mutations.then(work)
-    mutations = run.then(() => undefined, () => undefined)
+  function enqueueLane<T>(serverName: string, meta: JobMeta, work: () => Promise<T>): Promise<T> {
+    if (disposed) return Promise.reject(new RuntimeActionError('internal', 'the manager is disposed'))
+    const lane = laneOf(serverName)
+    if (lane.queued >= laneCapacity) {
+      return Promise.reject(new RuntimeActionError('conflict', 'the server action queue is full'))
+    }
+    const job: ChainJob = {
+      id: (nextJobId += 1),
+      kind: meta.kind,
+      serverName,
+      ...(meta.action === undefined ? {} : { action: meta.action }),
+      ...(meta.actionId === undefined ? {} : { actionId: meta.actionId }),
+      enqueuedAt: now(),
+    }
+    lane.queued += 1
+    queuedJobs.add(job)
+    armBlockedHeartbeat()
+    logActionEvent(job, 'queued', 'queue=' + String(queuedJobs.size))
+    let queueTimer: ReturnType<typeof setTimeout> | undefined
+    if (queueDeadlineMs > 0) {
+      queueTimer = setTimeout(() => {
+        if (job.startedAt !== undefined) return
+        job.abandoned = true
+        logActionEvent(job, 'abandoned', 'reason=queue-timeout waitedMs=' + String(now() - job.enqueuedAt))
+      }, queueDeadlineMs)
+      queueTimer.unref?.()
+    }
+    const previous = lane.tail
+    /** Read the mutable abandonment flag without narrowing it to a literal. */
+    const isAbandoned = (): boolean => job.abandoned === true
+    /** Leave the visible queue exactly once (timer + counters + projection). */
+    const leaveQueue = (): void => {
+      if (queueTimer !== undefined) {
+        clearTimeout(queueTimer)
+        queueTimer = undefined
+      }
+      lane.queued -= 1
+      queuedJobs.delete(job)
+    }
+    const run = previous.then(async (): Promise<T> => {
+      if (isAbandoned()) {
+        leaveQueue()
+        // The queue deadline fired before this job even started: no resource was
+        // touched, so it can be abandoned safely.
+        throw new RuntimeActionError('timeout', 'the action left the queue before the host budget')
+      }
+      if (meta.kind === 'action') {
+        // C2/quarantine: a server that became unconfirmed while this job waited
+        // rejects its still-queued actions with the fixed cleanup code instead
+        // of executing a lifecycle step against quarantined resources. This
+        // check stays BEFORE the slot is acquired so no throw can leak a slot.
+        const queuedFor = records.get(serverName)
+        if (queuedFor !== undefined && queuedFor.cleanupFailure !== undefined) {
+          leaveQueue()
+          throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
+        }
+      }
+      // Keep the job visible and queue-deadline-bound while it waits for a
+      // global slot: a slot starved by wedged lanes is still a queue wait.
+      try {
+        await acquireJobSlot()
+      } catch (error) {
+        leaveQueue()
+        throw error
+      }
+      leaveQueue()
+      if (isAbandoned()) {
+        releaseJobSlot()
+        throw new RuntimeActionError('timeout', 'the action left the queue before the host budget')
+      }
+      job.startedAt = now()
+      runningJobs.add(job)
+      markJournalRunning(job)
+      const slowTimer = setTimeout(() => {
+        logActionEvent(job, 'slow', 'runMs=' + String(now() - (job.startedAt ?? now())))
+      }, Math.max(1, slowJobMs))
+      slowTimer.unref?.()
+      logActionEvent(job, 'started', 'waitMs=' + String(job.startedAt - job.enqueuedAt))
+      try {
+        const value = await work()
+        logActionEvent(
+          job,
+          'settled',
+          'runMs=' + String(now() - (job.startedAt ?? now())) + ' totalMs=' + String(now() - job.enqueuedAt),
+        )
+        return value
+      } catch (error) {
+        const code = error instanceof RuntimeActionError ? error.code : 'internal'
+        logActionEvent(
+          job,
+          'failed',
+          'code=' + code + ' runMs=' + String(now() - (job.startedAt ?? now())),
+        )
+        throw error
+      } finally {
+        clearTimeout(slowTimer)
+        runningJobs.delete(job)
+        releaseJobSlot()
+      }
+    })
+    lane.tail = run.then(() => undefined, () => undefined)
     return run
   }
+
+  /** Wait until every job currently queued on one server's lane settles. */
+  function flushLane(serverName: string): Promise<void> {
+    return laneOf(serverName).tail
+  }
+
+  /** Job metadata of one action (the runAction ambient supplies the journal id). */
+  function actionJobMeta(fallback: RuntimeActionKind): JobMeta {
+    const ambient = ambientAction
+    return {
+      kind: 'action',
+      action: ambient?.action ?? fallback,
+      ...(ambient?.journalId === undefined ? {} : { actionId: ambient.journalId }),
+    }
+  }
+
+  /** Enqueue one coalesced reconcile intent (latest-wins: the job re-reads the doc). */
+  function enqueueReconcileIntent(serverName: string): void {
+    if (disposed || reconcileQueued.has(serverName)) return
+    reconcileQueued.add(serverName)
+    void enqueueLane(serverName, { kind: 'reconcile' }, async () => {
+      reconcileQueued.delete(serverName)
+      pendingReconciles += 1
+      try {
+        if (!disposed) await reconcileServer(serverName)
+      } finally {
+        pendingReconciles -= 1
+        // Old semantics: one applier membership re-judge after the pass settles.
+        if (pendingReconciles === 0) safeApplierReconcile()
+      }
+    }).catch((error: unknown) => {
+      reconcileQueued.delete(serverName)
+      reportContained(error)
+    })
+  }
+
+  // --- Action journal --------------------------------------------------------
+
+  /** Newest-first journal ring of one server. */
+  function journalRing(serverName: string): JournalEntry[] {
+    return journalByServer.get(serverName) ?? []
+  }
+
+  /** Drop terminal entries past the TTL (bounded memory; never a live action). */
+  function pruneJournal(): void {
+    if (journal.size === 0) return
+    const threshold = now() - journalTtlMs
+    for (const [id, entry] of journal) {
+      if (entry.settledAt === undefined || entry.settledAt > threshold) continue
+      journal.delete(id)
+      const ring = journalByServer.get(entry.serverName)
+      if (ring === undefined) continue
+      const next = ring.filter((candidate) => candidate.id !== id)
+      if (next.length === 0) journalByServer.delete(entry.serverName)
+      else journalByServer.set(entry.serverName, next)
+    }
+  }
+
+  /** Project one journal entry onto the additive wire view (fixed fields only). */
+  function actionViewOf(entry: JournalEntry): RuntimeActionView {
+    const basis = entry.startedAt ?? entry.enqueuedAt
+    return {
+      id: entry.id,
+      action: entry.action,
+      state: entry.state,
+      ...(entry.phase === undefined ? {} : { phase: entry.phase }),
+      ...(entry.code === undefined ? {} : { code: entry.code }),
+      ...(entry.startedAt === undefined ? {} : { startedAt: entry.startedAt }),
+      ...(entry.settledAt === undefined ? {} : { settledAt: entry.settledAt }),
+      ...(entry.settledAt === undefined ? {} : { durationMs: Math.max(0, entry.settledAt - basis) }),
+      ...(entry.abandonedAt === undefined ? {} : { abandonedAt: entry.abandonedAt }),
+    }
+  }
+
+  /** Record a new action in the per-server ring, enforcing the cap on terminal entries. */
+  function insertJournalEntry(entry: JournalEntry): void {
+    journal.set(entry.id, entry)
+    const ring = journalRing(entry.serverName)
+    ring.unshift(entry)
+    journalByServer.set(entry.serverName, ring)
+    let index = ring.length - 1
+    while (ring.length > journalCap && index >= journalCap) {
+      const candidate = ring[index]
+      if (candidate !== undefined && candidate.state !== 'queued' && candidate.state !== 'running') {
+        ring.splice(index, 1)
+        journal.delete(candidate.id)
+      }
+      index -= 1
+    }
+  }
+
+  /** Move one journal entry to its terminal state and wake status waiters. */
+  function settleJournal(
+    entry: JournalEntry,
+    result?: RuntimeActionResult | RuntimeTestResult,
+    failure?: RuntimeActionError,
+  ): void {
+    entry.settledAt = now()
+    if (entry.signal !== undefined && entry.onAbort !== undefined) {
+      entry.signal.removeEventListener('abort', entry.onAbort)
+    }
+    if (failure === undefined) {
+      entry.state = 'settled'
+      entry.result = result
+      entry.phase = result !== undefined && 'phase' in result ? result.phase : projectedPhase(entry.serverName)
+    } else {
+      entry.state = 'failed'
+      entry.code = failure.code
+      entry.failure = failure
+      entry.phase = projectedPhase(entry.serverName)
+    }
+    notifyStatusWaiters()
+  }
+
+  /**
+   * Record caller-gone on a journal entry. This is NOT a cancel: the action may
+   * still run and settle; only the HTTP waiter left (route deadline / transport
+   * close). The record is what lets `?server=` reconcile the unknown outcome.
+   */
+  function watchAbandon(entry: JournalEntry, signal: AbortSignal | undefined): void {
+    if (signal === undefined) return
+    const mark = (): void => {
+      if (entry.state !== 'queued' && entry.state !== 'running') return
+      if (entry.abandonedAt !== undefined) return
+      entry.abandonedAt = now()
+      logger.warn(
+        ACTION_LOG_PREFIX + 'event=abandoned action=' + entry.action + ' server=' + entry.serverName +
+        ' id=' + entry.id + ' reason=caller-gone',
+      )
+      notifyStatusWaiters()
+    }
+    entry.signal = signal
+    entry.onAbort = mark
+    if (signal.aborted) mark()
+    else signal.addEventListener('abort', mark, { once: true })
+  }
+
+  /** Most recent action recorded for one server (queued/running included). */
+  function lastActionViewOf(serverName: string): RuntimeActionView | undefined {
+    pruneJournal()
+    const entry = journalRing(serverName)[0]
+    return entry === undefined ? undefined : actionViewOf(entry)
+  }
+
+  /** Bounded newest-first action ring of one server (`?server=` views only). */
+  function actionViewsOf(serverName: string): readonly RuntimeActionView[] | undefined {
+    pruneJournal()
+    const ring = journalRing(serverName)
+    if (ring.length === 0) return undefined
+    return ring.slice(0, journalCap).map(actionViewOf)
+  }
+
+  /** Additive scheduler health projection (full views only). */
+  function chainView(): RuntimeChainView {
+    const running: RuntimeChainJobView[] = []
+    for (const job of runningJobs) {
+      if (running.length >= 8) break
+      running.push({
+        kind: job.kind,
+        ...(job.serverName === '' ? {} : { server: job.serverName }),
+        ...(job.action === undefined ? {} : { action: job.action }),
+        ...(job.actionId === undefined ? {} : { actionId: job.actionId }),
+        elapsedMs: Math.max(0, now() - (job.startedAt ?? job.enqueuedAt)),
+      })
+    }
+    const oldest = oldestQueuedAgeMs()
+    return {
+      queued: queuedJobs.size,
+      ...(oldest === undefined ? {} : { oldestQueuedAgeMs: Math.round(oldest) }),
+      running,
+      blocked: running.some((job) => job.elapsedMs > slowJobMs),
+    }
+  }
+
 
   /** Deferred, contained capture publication (D2: never re-enters upstream sync). */
   const schedulePublish = (rec: ServerRecord): void => {
@@ -482,6 +1124,43 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     return false
   }
 
+  /** Whether the process latch still blocks the CURRENT definition of one server. */
+  function processCleanupBlocked(serverName: string): boolean {
+    const latched = PROCESS_CLEANUP_LATCH.get(serverName)
+    if (latched === undefined) return false
+    const def = liveDefinition(serverName)
+    if (def === undefined) return false
+    // A latch recorded while the row was absent (empty fingerprint) has no
+    // definition to compare: a later re-add must not mount over resources the
+    // abandoned teardown may still own. Only a Host restart clears it.
+    if (latched === '') return true
+    if (latched === fingerprintDefinition(def)) return true
+    // A changed definition names new resources: the stale latch no longer applies.
+    PROCESS_CLEANUP_LATCH.delete(serverName)
+    return false
+  }
+
+  /** Latch one server whose teardown could not be confirmed (module-level). */
+  function markProcessCleanupUnknown(serverName: string): void {
+    const def = liveDefinition(serverName)
+    PROCESS_CLEANUP_LATCH.set(serverName, def === undefined ? '' : fingerprintDefinition(def))
+  }
+
+  /**
+   * Materialise the process latch onto a record. Returns true when the CURRENT
+   * definition is blocked. A definition change releases a latch that only ever
+   * came from the process map (see {@link ServerRecord.cleanupFromProcess}); a
+   * latch established by a real unconfirmed teardown stays terminal (D6).
+   */
+  function materializeProcessLatch(rec: ServerRecord): boolean {
+    if (!processCleanupBlocked(rec.serverName)) return false
+    const def = liveDefinition(rec.serverName)
+    mergeCleanupFailure(rec, { closeConfirmed: false })
+    rec.cleanupFromProcess = def === undefined ? '' : fingerprintDefinition(def)
+    warnCleanup(rec)
+    return true
+  }
+
   /** Warn once about a record whose teardown is unconfirmed (D6 guard row). */
   function warnCleanup(rec: ServerRecord): void {
     if (rec.cleanupWarned === true) return
@@ -509,52 +1188,118 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     return value
   }
 
-  /** Create (once) and return the live seat of one record. */
+  /**
+   * Create (once) and return the live seat of one record. Bounded by the mount
+   * budget: the upstream import and the seat-fiber activation are both raceed;
+   * an abandoned seat is reaped the moment it settles (never mounted, never
+   * recorded) and a pending seat teardown is awaited first (H2b: no second live
+   * seat/host for one serverName).
+   */
   async function ensureSeat(rec: ServerRecord): Promise<ServerSeat> {
+    const name = rec.serverName
+    const budgetMs = mountBudget(name)
+    const pendingTeardown = seatTeardowns.get(name)
+    if (pendingTeardown !== undefined) {
+      const settled = await withBudget(pendingTeardown, budgetMs)
+      if (settled === BUDGET_EXPIRED) {
+        throw new RuntimeActionError('cleanup', 'the previous seat teardown did not settle before the host budget')
+      }
+    }
+    if (rec.cleanupFailure !== undefined) {
+      warnCleanup(rec)
+      throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
+    }
+    if (processCleanupBlocked(name)) {
+      if (materializeProcessLatch(rec)) throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
+    }
     if (rec.seatRef !== undefined && rec.seatRef.alive) return rec.seatRef
     if (rec.seat !== undefined) {
-      try {
-        const seat = await rec.seat
-        if (seat.alive) {
-          rec.seatRef = seat
-          return seat
-        }
-      } catch {
-        // The failed promise is dropped so the next action retries.
+      const pending = rec.seat
+      const outcome = await withBudget(pending.then((seat) => seat, () => undefined), budgetMs)
+      if (outcome === BUDGET_EXPIRED) {
+        throw new RuntimeActionError('timeout', 'the server seat did not settle before the host budget')
       }
-      rec.seat = undefined
-      rec.seatRef = undefined
+      const seat = outcome
+      if (seat !== undefined && seat.alive) {
+        rec.seatRef = seat
+        return seat
+      }
+      // The failed promise is dropped so the next action retries, but only if
+      // no later caller installed a fresh creation meanwhile.
+      if (rec.seat === pending) {
+        rec.seat = undefined
+        if (rec.seatRef === undefined) rec.seatRef = undefined
+      }
     }
     if (disposed) throw new Error('mcp-scope: the manager is disposed')
-    const upstream = await (options.upstream ?? loadUpstreamMcpClient)()
-    if (disposed) throw new Error('mcp-scope: the manager is disposed')
-    const seatEpoch = nextSeatEpoch(rec.serverName)
-    const deps: SeatDeps = {
-      ctx,
-      upstream,
-      credentials: realCredentials(),
-      logger,
-      serverName: rec.serverName,
-      epoch: seatEpoch,
-      onCaptureChanged: (_peek, version) => {
-        // The cheap version travels with the notification; publishCaptures
-        // compares it before copying the snapshot (H5).
-        if (version !== undefined) rec.captureVersion = version
-        schedulePublish(rec)
-      },
-      hooks: {
-        agentOf: (scope) => agentOf(scope),
-        admit: (agent, definition) => applier.admit(agent, definition),
-        isApplied: (agent, serverName) => applier.isApplied(agent, serverName),
-        ...(liveDefinition(rec.serverName)?.maxSyncTools === undefined
-          ? {}
-          : { maxSyncTools: liveDefinition(rec.serverName)!.maxSyncTools }),
-      },
+    // Single-flight the WHOLE creation: two callers (a probe lease and a lane
+    // mount) must never create two seat fibers for one serverName. The promise
+    // is installed synchronously before the first await; a caller that arrives
+    // later joins it through the `rec.seat` branch above.
+    let creation: Promise<ServerSeat> | undefined = rec.seat as Promise<ServerSeat> | undefined
+    if (creation === undefined) {
+      creation = (async (): Promise<ServerSeat> => {
+        const upstreamPending = (options.upstream ?? loadUpstreamMcpClient)()
+        const loaded = await withBudget(upstreamPending, budgetMs)
+        if (loaded === BUDGET_EXPIRED) {
+          contain(upstreamPending)
+          throw new RuntimeActionError('load', 'the official MCP client host did not load before the host budget')
+        }
+        if (disposed) throw new Error('mcp-scope: the manager is disposed')
+        const upstream = loaded
+        const seatEpoch = nextSeatEpoch(name)
+        const deps: SeatDeps = {
+          ctx,
+          upstream,
+          credentials: realCredentials(),
+          logger,
+          serverName: name,
+          epoch: seatEpoch,
+          onCaptureChanged: (_peek, version) => {
+            // The cheap version travels with the notification; publishCaptures
+            // compares it before copying the snapshot (H5).
+            if (version !== undefined) rec.captureVersion = version
+            schedulePublish(rec)
+          },
+          hooks: {
+            agentOf: (scope) => agentOf(scope),
+            admit: (agent, definition) => applier.admit(agent, definition),
+            isApplied: (agent, serverName) => applier.isApplied(agent, serverName),
+            ...(liveDefinition(name)?.maxSyncTools === undefined
+              ? {}
+              : { maxSyncTools: liveDefinition(name)!.maxSyncTools }),
+          },
+        }
+        const factory = options.seatFactory ?? createServerSeat
+        return await factory(deps)
+      })()
+      rec.seat = creation
     }
-    const factory = options.seatFactory ?? createServerSeat
-    rec.seat = factory(deps)
+    const pendingSeat: Promise<ServerSeat> = creation
+    const outcome = await withBudget<ServerSeat | undefined>(pendingSeat.then((seat) => seat, () => undefined), budgetMs)
+    if (outcome === BUDGET_EXPIRED) {
+      // Late reaper: the abandoned seat must never enter the record or live on,
+      // unless another caller adopted the same creation in the meantime.
+      contain(pendingSeat.then((seat) => {
+        if (rec.seatRef === seat) {
+          if (rec.seat === creation) rec.seat = undefined
+          return
+        }
+        if (rec.seat === creation) rec.seat = undefined
+        if (rec.instance !== undefined || !seat.alive) return
+        logger.warn('mcp-scope(' + name + '): a late seat settled after its mount budget and is being reaped')
+        void seat.disposeSeat().catch(() => undefined)
+      }, () => {
+        if (rec.seat === creation) rec.seat = undefined
+      }))
+      throw new RuntimeActionError('timeout', 'the server seat did not settle before the host budget')
+    }
+    const seat = outcome
+    if (seat === undefined) {
+      if (rec.seat === creation) rec.seat = undefined
+      throw new Error('mcp-scope: the server seat did not become usable')
+    }
     try {
-      const seat = await rec.seat
       if (!seat.alive) {
         rec.seat = undefined
         throw new Error('mcp-scope: the server seat was disposed before it became usable')
@@ -567,8 +1312,32 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     }
   }
 
-  /** Dispose the current seat (all capture/instance/host effects die with its fiber). */
+  /**
+   * Dispose the current seat (all capture/instance/host effects die with its
+   * fiber). Every seam is bounded (probe drain, OAuth owner, pending seat, seat
+   * fiber); an unconfirmed seam converts to the per-server cleanup latch
+   * (failed{cleanup}) and the late settlement is only logged (I5: no automatic
+   * recovery). Concurrent calls coalesce on ONE teardown promise (H2b).
+   */
   async function dropSeat(rec: ServerRecord): Promise<void> {
+    const name = rec.serverName
+    const running = seatTeardowns.get(name)
+    if (running !== undefined) {
+      await running
+      return
+    }
+    const teardown = dropSeatInternal(rec)
+    seatTeardowns.set(name, teardown)
+    try {
+      await teardown
+    } finally {
+      if (seatTeardowns.get(name) === teardown) seatTeardowns.delete(name)
+    }
+  }
+
+  /** The actual seat teardown (caller owns the per-server coalescing promise). */
+  async function dropSeatInternal(rec: ServerRecord): Promise<void> {
+    const name = rec.serverName
     // Detach the seat BEFORE awaiting anything. A settings write can enable the
     // row while disposeOwner is pending; if rec.seatRef stayed set, beginMount
     // would reuse this seat and the later dispose would kill the fresh mount
@@ -582,34 +1351,76 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const pendingProbes = [...rec.probes.values()]
     for (const controller of [...rec.probes.keys()]) controller.abort()
     rec.probes.clear()
-    await Promise.allSettled(pendingProbes)
+    const drained = await withBudget(Promise.allSettled(pendingProbes).then(() => undefined), probeDrainBudget())
+    if (drained === BUDGET_EXPIRED) {
+      // Bounded drain: a probe that ignores its abort must not wedge the teardown.
+      contain(Promise.allSettled(pendingProbes))
+      logger.warn('mcp-scope(' + name + '): the probe drain exceeded its budget during seat teardown; continuing')
+    }
     // The OAuth owner's attempt effects (callback listener, flow registration)
     // live on the seat fiber: retire and dispose it while the fiber is still
     // live, otherwise its effect disposers abort the attempt but lose the
     // bounded cleanup result the lifecycle owes the manager.
     try {
-      const cleanup = await oauth.disposeOwner(rec.serverName)
-      if (cleanup !== undefined && (!cleanup.closeConfirmed || cleanup.cleanupError !== undefined)) {
-        logger.warn('mcp-scope(' + rec.serverName + '): the OAuth owner cleanup was not confirmed during seat teardown')
+      const ownerPending = oauth.disposeOwner(name)
+      const ownerOutcome = await withBudget(ownerPending, ownerDisposeBudget(name))
+      if (ownerOutcome === BUDGET_EXPIRED) {
+        contain(ownerPending)
+        mergeCleanupFailure(rec, { closeConfirmed: false })
+        markProcessCleanupUnknown(name)
+        warnCleanup(rec)
+        logger.warn('mcp-scope(' + name + '): the OAuth owner cleanup exceeded its budget during seat teardown')
+      } else if (ownerOutcome !== undefined && (!ownerOutcome.closeConfirmed || ownerOutcome.cleanupError !== undefined)) {
+        mergeCleanupFailure(rec, ownerOutcome)
+        warnCleanup(rec)
       }
     } catch (error) {
-      logger.warn('mcp-scope(' + rec.serverName + '): the OAuth owner could not be disposed: ' + safeErrorText(error))
+      logger.warn('mcp-scope(' + name + '): the OAuth owner could not be disposed: ' + safeErrorText(error))
     }
     let target = seat
     if (target === undefined && pendingSeat !== undefined) {
-      target = await pendingSeat.catch((): undefined => undefined)
+      const outcome = await withBudget(pendingSeat.catch((): undefined => undefined), mountBudget(name))
+      if (outcome === BUDGET_EXPIRED) {
+        mergeCleanupFailure(rec, { closeConfirmed: false })
+        markProcessCleanupUnknown(name)
+        warnCleanup(rec)
+        logger.warn('mcp-scope(' + name + '): a pending seat did not settle before its teardown budget')
+        return
+      }
+      target = outcome
     }
     if (target === undefined) return
-    try {
-      await target.disposeSeat()
-    } catch (error) {
-      logger.warn('mcp-scope(' + rec.serverName + '): seat disposal failed: ' + safeErrorText(error))
+    const seatPending = target.disposeSeat()
+    const seatOutcome = await withBudget(seatPending, seatDisposeBudget(name))
+    if (seatOutcome === BUDGET_EXPIRED) {
+      contain(seatPending)
+      mergeCleanupFailure(rec, { closeConfirmed: false })
+      markProcessCleanupUnknown(name)
+      warnCleanup(rec)
+      logger.warn('mcp-scope(' + name + '): the seat fiber teardown exceeded its budget; the server is quarantined')
+    } else {
+      // A throwing seat teardown was already contained by the promise above.
+      contain(seatPending)
     }
   }
 
   /** Read the live document row of one server (last duplicate wins). */
   function liveDefinition(serverName: string): ServerDef | undefined {
     return lastDefinitionOf(options.getDoc().servers, serverName)
+  }
+
+  /**
+   * Shared D6 cleanup guard of every action: the record latch OR the process
+   * latch (materialised onto the record) blocks with the fixed 409 cleanup code.
+   * Never mounts, never retries: only a plugin/Host restart or a changed
+   * definition releases it (I5).
+   */
+  function cleanupGuard(serverName: string): void {
+    if (records.get(serverName)?.cleanupFailure === undefined && !processCleanupBlocked(serverName)) return
+    const target = records.get(serverName) ?? ensureRecord(serverName)
+    if (target.cleanupFailure === undefined) materializeProcessLatch(target)
+    warnCleanup(target)
+    throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
   }
 
   /**
@@ -624,11 +1435,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (oauthDef === undefined) {
       throw new RuntimeActionError('oauth-not-configured', OAUTH_ACTION_MESSAGES['oauth-not-configured'])
     }
-    const rec = records.get(serverName)
-    if (rec?.cleanupFailure !== undefined) {
-      warnCleanup(rec)
-      throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
-    }
+    cleanupGuard(serverName)
     return oauthDef
   }
 
@@ -683,10 +1490,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   async function ensureOAuthBinding(serverName: string, def: StreamableHttpServerDef): Promise<void> {
     if (oauthBinding(serverName) !== undefined) return
     const rec = ensureRecord(serverName)
-    if (rec.cleanupFailure !== undefined) {
-      warnCleanup(rec)
-      throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
-    }
+    cleanupGuard(serverName)
     try {
       await provisionSeat(rec, def)
     } catch (error) {
@@ -724,7 +1528,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   /**
    * Bounded wait for the attempt to leave `starting` (the UI opens the page from
    * the action response; ADR-8 forbids a fast browser poll). Runs outside the
-   * mutation chain and never waits past {@link AUTHORIZE_WAIT_MS}.
+   * lanes and never waits past {@link AUTHORIZE_WAIT_MS}.
    */
   async function awaitAuthorizationView(serverName: string, initial: OAuthAttemptView): Promise<OAuthAttemptView> {
     let view = initial
@@ -811,6 +1615,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   /** Record an activation rejection: fixed code, capture reset, cleanup result drained. */
   function onActivationFailure(rec: ServerRecord, instance: McpServerInstance, error: unknown): void {
     if (disposed || rec.retired || rec.instance !== instance) return
+    // The late cleanup result below runs after this instance is detached; a
+    // remount in the meantime owns a fresh epoch/instance, so its record must
+    // never absorb the old activation's cleanup result.
+    const failureEpoch = rec.epoch
     rec.attached = false
     rec.instance = undefined
     rec.handle = undefined
@@ -834,10 +1642,12 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     logger.error('mcp-scope(' + rec.serverName + '): server activation failed (' + rec.loadError + '): ' + safeErrorText(error))
     void instance.dispose().then(
       (result) => {
-        enqueue(async () => {
-          if (disposed || rec.retired) return
-          mergeCleanupFailure(rec, result)
-        })
+        // H4: the ready continuation must NOT wait behind a busy lane/chain —
+        // the merge is synchronous record bookkeeping, but a remounted record
+        // (new epoch or a live instance) must never absorb the stale result.
+        if (disposed || rec.retired || rec.epoch !== failureEpoch || rec.instance !== undefined) return
+        mergeCleanupFailure(rec, result)
+        notifyStatusWaiters()
       },
       (disposeError: unknown) => {
         logger.warn('mcp-scope(' + rec.serverName + '): instance disposal after activation failure failed: ' + safeErrorText(disposeError))
@@ -849,20 +1659,19 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   function observeReady(rec: ServerRecord, instance: McpServerInstance): void {
     void instance.ready.then(
       (handle) => {
-        enqueue(async () => {
-          attachStatus(rec, instance, handle)
-        })
+        // H4: attach DIRECTLY (guarded by disposed/retired/instance identity).
+        // Enqueuing this continuation made a ready instance stay `connecting`
+        // for as long as another server's teardown held the global chain.
+        attachStatus(rec, instance, handle)
       },
       (error: unknown) => {
-        enqueue(async () => {
-          onActivationFailure(rec, instance, error)
-        })
+        onActivationFailure(rec, instance, error)
       },
     )
   }
 
   /**
-   * Mount one fresh instance of `def` (caller holds the mutation chain).
+   * Mount one fresh instance of `def` (caller holds the server's lane).
    * Definition changes replace the seat; a same-name official-plane server is a
    * fixed conflict (pre-check + mount-race classification).
    */
@@ -870,6 +1679,13 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (disposed) return
     if (rec.cleanupFailure !== undefined) {
       warnCleanup(rec)
+      return
+    }
+    if (processCleanupBlocked(rec.serverName)) {
+      // A previous plugin generation could not confirm this server's teardown:
+      // never mount the same definition again (I5); a changed definition clears
+      // the stale latch inside processCleanupBlocked.
+      materializeProcessLatch(rec)
       return
     }
     const fp = fingerprintDefinition(def)
@@ -936,13 +1752,36 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     for (const controller of [...rec.probes.keys()]) controller.abort()
     rec.probes.clear()
     // Drain before disposing the seat/host the probe uses (upstream allSettled).
-    await Promise.allSettled(pendingProbes)
+    // Bounded (H3): a probe that ignores its abort must not wedge the teardown;
+    // the late result is discarded (the caller's test already returned timeout).
+    const drained = await withBudget(Promise.allSettled(pendingProbes).then(() => undefined), probeDrainBudget())
+    if (drained === BUDGET_EXPIRED) {
+      contain(Promise.allSettled(pendingProbes))
+      logger.warn('mcp-scope(' + rec.serverName + '): the probe drain exceeded its budget; continuing the teardown')
+    }
     rec.detachStatus?.()
     rec.detachStatus = undefined
     const instance = rec.instance
     rec.instance = undefined
     rec.handle = undefined
-    mergeCleanupFailure(rec, await disposeServerInstance(instance))
+    // Bounded instance teardown (upstream closeTimeoutMs is only the connection
+    // cleanup; its outer fiber disposal is unbounded). An expired budget is an
+    // unconfirmed cleanup -> per-server quarantine (I5), never a silent continue.
+    const disposal = disposeServerInstance(instance)
+    const disposalOutcome = await withBudget(disposal, teardownBudget(rec.serverName))
+    if (disposalOutcome === BUDGET_EXPIRED) {
+      contain(disposal.then((result) => {
+        if (result !== undefined && result.closeConfirmed && result.cleanupError === undefined) {
+          // Late confirmation is only logged: no auto-recovery out of quarantine.
+          logger.warn('mcp-scope(' + rec.serverName + '): the instance teardown confirmed after its budget; the cleanup latch is retained')
+        }
+      }))
+      mergeCleanupFailure(rec, { closeConfirmed: false })
+      markProcessCleanupUnknown(rec.serverName)
+      warnCleanup(rec)
+    } else {
+      mergeCleanupFailure(rec, disposalOutcome)
+    }
     try {
       rec.seatRef?.resetCapture()
     } catch (error) {
@@ -1018,6 +1857,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         probes: new Map<AbortController, Promise<unknown>>(),
       }
       records.set(serverName, rec)
+      // Re-materialise a process latch left by an earlier plugin generation so
+      // the row reports failed{cleanup} and every action answers 409 cleanup
+      // until the Host (or a changed definition) releases it.
+      materializeProcessLatch(rec)
     }
     return rec
   }
@@ -1028,11 +1871,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
     const doc = options.getDoc()
     if (isServerDisabled(doc, serverName)) throw new RuntimeActionError('disabled', 'server is disabled')
-    const rec = records.get(serverName)
-    if (rec?.cleanupFailure !== undefined) {
-      warnCleanup(rec)
-      throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
-    }
+    cleanupGuard(serverName)
     return def
   }
 
@@ -1044,11 +1883,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   function assertProbeable(serverName: string): ServerDef {
     const def = liveDefinition(serverName)
     if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
-    const rec = records.get(serverName)
-    if (rec?.cleanupFailure !== undefined) {
-      warnCleanup(rec)
-      throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
-    }
+    cleanupGuard(serverName)
     return def
   }
 
@@ -1092,9 +1927,19 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     }
   }
 
-  /** Project one live document row (or tracked orphan) onto the frozen wire view. */
-  function projectRow(serverName: string, oauthConfigured: boolean, disabled: boolean, configured: boolean): ServerRuntimeView {
-    return projectStatus({
+  /**
+   * Project one live document row (or tracked orphan) onto the frozen wire view,
+   * including the additive action journal: `lastAction` on every row and the
+   * bounded `actions` ring only on a `?server=` (single) view.
+   */
+  function projectRow(
+    serverName: string,
+    oauthConfigured: boolean,
+    disabled: boolean,
+    configured: boolean,
+    includeActions = false,
+  ): ServerRuntimeView {
+    const row = projectStatus({
       serverName,
       record: statusRecordOf(records.get(serverName)),
       oauthConfigured,
@@ -1103,6 +1948,13 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       manualStopped: manualStopped.has(serverName),
       authorization: oauthConfigured ? oauth.attemptView(serverName) : undefined,
     })
+    const lastAction = lastActionViewOf(serverName)
+    const actions = includeActions ? actionViewsOf(serverName) : undefined
+    return {
+      ...row,
+      ...(lastAction === undefined ? {} : { lastAction }),
+      ...(actions === undefined ? {} : { actions }),
+    }
   }
 
   /** Whole-document status projection (pure read of live doc + tracked records). */
@@ -1110,113 +1962,149 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const doc = options.getDoc()
     const servers: ServerRuntimeView[] = []
     const inDoc = new Set<string>()
+    const single = serverName !== undefined
     for (const def of doc.servers) {
       inDoc.add(def.serverName)
       const oauthConfigured = def.transport === 'streamable-http' && def.oauth !== undefined
-      servers.push(projectRow(def.serverName, oauthConfigured, isServerDisabled(doc, def.serverName), true))
+      servers.push(projectRow(def.serverName, oauthConfigured, isServerDisabled(doc, def.serverName), true, single))
     }
     for (const rec of records.values()) {
       if (inDoc.has(rec.serverName)) continue
       // Retained orphan row: no longer named by the document, kept only while
       // its teardown is unconfirmed (E7/D6).
-      servers.push(projectRow(rec.serverName, false, false, false))
+      servers.push(projectRow(rec.serverName, false, false, false, single))
     }
+    const filtered = single ? servers.filter((entry) => entry.name === serverName) : servers
     return {
       v: 1,
-      at: Date.now(),
-      servers: serverName === undefined ? servers : servers.filter((entry) => entry.name === serverName),
+      at: now(),
+      servers: filtered,
+      // Additive chain health is a full-view field only (payload stays bounded).
+      ...(single ? {} : { chain: chainView() }),
     }
   }
 
-  /** One reconcile pass (caller holds the mutation chain). */
-  async function reconcileOnce(): Promise<void> {
+  /** Dispose one OAuth owner under the owner-teardown budget (late settlement logged). */
+  async function disposeOwnerBounded(serverName: string): Promise<McpCloseResult | undefined> {
+    const pending = oauth.disposeOwner(serverName)
+    const outcome = await withBudget(pending, ownerDisposeBudget(serverName))
+    if (outcome === BUDGET_EXPIRED) {
+      contain(pending)
+      markProcessCleanupUnknown(serverName)
+      logger.warn('mcp-scope(' + serverName + '): the OAuth owner cleanup exceeded its budget during reconcile')
+      return { closeConfirmed: false }
+    }
+    return outcome
+  }
+
+  /**
+   * One reconcile pass for ONE server (runs on that server's serial lane, so a
+   * wedged server can never delay another server's settings commit or action).
+   * The document is re-read at execution time: a coalesced intent always acts on
+   * the LATEST committed document (latest-wins).
+   */
+  async function reconcileServer(serverName: string): Promise<void> {
     if (disposed) return
     const doc = options.getDoc()
-    const byName = definitionsByName(doc.servers)
-    // 1. Removals. A cleanup-failed record is retained as an orphan guard row
-    // (D6): it must never be remounted until the plugin/Host restarts.
-    for (const [name, rec] of [...records]) {
-      if (byName.has(name)) continue
-      manualStopped.delete(name)
+    const def = lastDefinitionOf(doc.servers, serverName)
+    const rec = records.get(serverName)
+    // 1. Removal: no live row. A cleanup-failed record is retained as an orphan
+    // guard row (D6): it must never be remounted until the plugin/Host restarts.
+    if (def === undefined) {
+      manualStopped.delete(serverName)
+      if (rec === undefined) return
       if (rec.instance === undefined && rec.cleanupFailure !== undefined) {
         // The row is gone but its teardown never confirmed: retire the OAuth
         // owner now (its effects must not outlive the row) and keep the guard.
-        await oauth.disposeOwner(name)
+        const cleanup = await disposeOwnerBounded(serverName)
+        if (cleanup !== undefined && (!cleanup.closeConfirmed || cleanup.cleanupError !== undefined)) {
+          mergeCleanupFailure(rec, cleanup)
+        }
         warnCleanup(rec)
-        continue
+        return
       }
       const clean = await unmount(rec, true)
       if (clean) {
         await dropSeat(rec)
-        records.delete(name)
+        if (records.get(serverName) === rec) records.delete(serverName)
       } else {
         warnCleanup(rec)
       }
+      return
     }
-    // 2. Per configured server: enable/disable, latch, definition change, mount.
-    for (const def of doc.servers) {
-      const name = def.serverName
-      if (isServerDisabled(doc, name)) {
-        manualStopped.delete(name)
-        // Lazy OAuth provisioning (H1): a globally disabled row gets NO seat or
-        // private host here — the authorize action provisions it on demand
-        // (ensureOAuthBinding) and sign-out works off the document alone. A seat
-        // an earlier action DID create is kept until the row stops being
-        // OAuth-capable, so an in-flight attempt stays observable.
-        const rec = records.get(name)
-        if (rec === undefined) continue
-        if (rec.instance !== undefined || rec.status !== undefined) await unmount(rec, true)
-        const oauthDef = oauthDefinitionOf(def)
-        if (oauthDef === undefined) {
-          // H2: the definition switched to stdio (or dropped its OAuth block):
-          // retire the stale OAuth owner and dispose the seat/host it used. The
-          // record itself is kept (removal + cleanup guards still apply).
-          if (rec.seatRef !== undefined || rec.seat !== undefined || rec.seatFingerprint !== undefined) {
-            await dropSeat(rec)
-          }
-          continue
-        }
-        if (rec.seatRef !== undefined && (!rec.seatRef.alive || rec.seatFingerprint !== fingerprintDefinition(oauthDef))) {
-          // A disabled row's existing seat no longer matches its OAuth
-          // definition: retire it now; the next authorize re-provisions lazily.
+    // 2. Disabled row: no instance; lazy OAuth provisioning keeps an existing
+    // seat until the row stops being OAuth-capable (in-flight attempt stays
+    // observable), then the seat/owner retire.
+    if (isServerDisabled(doc, serverName)) {
+      manualStopped.delete(serverName)
+      if (rec === undefined) return
+      if (rec.instance !== undefined || rec.status !== undefined) await unmount(rec, true)
+      const disabledOAuth = oauthDefinitionOf(def)
+      if (disabledOAuth === undefined) {
+        // H2: the definition switched to stdio (or dropped its OAuth block):
+        // retire the stale OAuth owner and dispose the seat/host it used. The
+        // record itself is kept (removal + cleanup guards still apply).
+        if (rec.seatRef !== undefined || rec.seat !== undefined || rec.seatFingerprint !== undefined) {
           await dropSeat(rec)
         }
-        continue
+        return
       }
-      const fp = fingerprintDefinition(def)
-      if (latchBlocks(name, fp)) continue
-      const rec = records.get(name)
-      if (rec !== undefined && rec.cleanupFailure !== undefined) {
-        warnCleanup(rec)
-        continue
+      if (rec.seatRef !== undefined && (!rec.seatRef.alive || rec.seatFingerprint !== fingerprintDefinition(disabledOAuth))) {
+        // A disabled row's existing seat no longer matches its OAuth definition:
+        // retire it now; the next authorize re-provisions lazily.
+        await dropSeat(rec)
       }
-      if (rec === undefined) {
-        const fresh = ensureRecord(name)
-        try {
-          await beginMount(fresh, def)
-        } catch (error) {
-          reportContained(error)
-        }
-        continue
-      }
-      if (rec.instance !== undefined) {
-        if (rec.defFingerprint !== fp) {
-          try {
-            await remount(rec)
-          } catch (error) {
-            reportContained(error)
-          }
-        }
-        continue
-      }
-      // No instance: a failed activation waits for an explicit connect, while a
-      // never-mounted / re-enabled record mounts on this pass.
-      if (rec.loadError !== undefined) continue
+      return
+    }
+    // 3. Enabled row: latch, cleanup guard, definition change, mount.
+    const fp = fingerprintDefinition(def)
+    if (latchBlocks(serverName, fp)) return
+    if (
+      rec !== undefined &&
+      rec.cleanupFromProcess !== undefined &&
+      rec.cleanupFromProcess !== fp
+    ) {
+      // The latch came only from the process map for the PREVIOUS definition;
+      // the changed definition names new resources, so the guard is released
+      // (a latch established by a real teardown has no provenance and stays).
+      rec.cleanupFailure = undefined
+      rec.cleanupFromProcess = undefined
+      rec.cleanupWarned = undefined
+    }
+    if (rec !== undefined && rec.cleanupFailure !== undefined) {
+      warnCleanup(rec)
+      return
+    }
+    if (rec !== undefined && processCleanupBlocked(serverName)) {
+      materializeProcessLatch(rec)
+      return
+    }
+    if (rec === undefined) {
+      const fresh = ensureRecord(serverName)
       try {
-        await beginMount(rec, def)
+        await beginMount(fresh, def)
       } catch (error) {
         reportContained(error)
       }
+      return
+    }
+    if (rec.instance !== undefined) {
+      if (rec.defFingerprint !== fp) {
+        try {
+          await remount(rec)
+        } catch (error) {
+          reportContained(error)
+        }
+      }
+      return
+    }
+    // No instance: a failed activation waits for an explicit connect, while a
+    // never-mounted / re-enabled record mounts on this pass.
+    if (rec.loadError !== undefined) return
+    try {
+      await beginMount(rec, def)
+    } catch (error) {
+      reportContained(error)
     }
   }
 
@@ -1229,6 +2117,84 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     logger.error('mcp-scope: a queued server operation failed: ' + safeErrorText(error))
   }
 
+  /** Re-judge applier membership (synchronous, total: a throw never escapes). */
+  function safeApplierReconcile(): void {
+    try {
+      applier.reconcile()
+    } catch (error) {
+      logger.error('mcp-scope: applier reconcile failed: ' + safeErrorText(error))
+    }
+  }
+
+  /** Dispatch one action request onto the seven manager methods (the ONLY route entry). */
+  function dispatchAction(
+    request: RuntimeActionRequest,
+    options?: ManagerActionOptions,
+  ): Promise<RuntimeActionResult | RuntimeTestResult> {
+    switch (request.action) {
+      case 'connect':
+        return manager.connect(request.server)
+      case 'disconnect':
+        return manager.disconnect(request.server)
+      case 'restart':
+        return manager.restart(request.server)
+      case 'test':
+        return manager.test(request.server, request.probe, options?.signal)
+      case 'authorize':
+        return manager.authorize(request.server)
+      case 'cancel-authorization': {
+        if (request.attemptId === undefined) {
+          throw new RuntimeActionError('bad-request', 'cancel-authorization requires an attemptId')
+        }
+        return manager.cancelAuthorization(request.server, request.attemptId)
+      }
+      case 'sign-out':
+        return manager.signOut(request.server)
+      default:
+        throw new RuntimeActionError('bad-request', 'unknown action')
+    }
+  }
+
+  /** Start the pseudo job of a probe (it runs outside the lane but is observed). */
+  function beginProbeJob(serverName: string, actionId: string): ChainJob {
+    const job: ChainJob = {
+      id: (nextJobId += 1),
+      kind: 'action',
+      serverName,
+      action: 'test',
+      actionId,
+      enqueuedAt: now(),
+      startedAt: now(),
+    }
+    runningJobs.add(job)
+    markJournalRunning(job)
+    logActionEvent(job, 'started', 'waitMs=0')
+    return job
+  }
+
+  /** Settle the probe pseudo job (success or fixed failure). */
+  function endProbeJob(job: ChainJob, failure?: RuntimeActionError): void {
+    runningJobs.delete(job)
+    const runMs = String(now() - (job.startedAt ?? now()))
+    if (failure === undefined) {
+      logActionEvent(job, 'settled', 'runMs=' + runMs + ' totalMs=' + String(now() - job.enqueuedAt))
+      return
+    }
+    logActionEvent(job, 'failed', 'code=' + failure.code + ' runMs=' + runMs)
+  }
+
+  /** Stamp the additive action identity onto a plain action result. */
+  function stampActionResult(
+    result: RuntimeActionResult | RuntimeTestResult,
+    actionId: string,
+  ): RuntimeActionResult | RuntimeTestResult {
+    // A probe result is a different wire type (no additive action fields); the
+    // journal still records it and the chain projection still names it.
+    if ('ok' in result) return result
+    return { ...result, actionId, outcome: 'settled' }
+  }
+
+
   // Workspace registry changes (create/delete/rename/membership): re-judge live
   // agent membership so a deleted workspace revokes its sessions' tools promptly
   // instead of waiting for the next settings event. No server mutation.
@@ -1236,26 +2202,32 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const off = ctx.on('domain/changed', (change) => {
       if (disposed) return
       if (change.domain !== WORKSPACE_DOMAIN_NAME || change.table !== 'workspaces') return
-      enqueue(async () => {
-        if (disposed) return
-        try {
-          applier.reconcile()
-        } catch (error) {
-          logger.error('mcp-scope: applier reconcile failed: ' + safeErrorText(error))
-        }
-      })
+      // H4-adjacent: this is pure membership bookkeeping (synchronous, total)
+      // and must never queue behind a busy server lane.
+      try {
+        applier.reconcile()
+      } catch (error) {
+        logger.error('mcp-scope: applier reconcile failed: ' + safeErrorText(error))
+      }
     })
     return () => off()
   }, 'mcp-scope.workspace-domain()')
 
   /**
    * The OAuth lifecycle port — the ONLY seam between the registry and this
-   * manager. It exposes the mutation chain (exclusive), the serialized
+   * manager. It exposes the lane-exclusive section, the serialized
    * definition fingerprint, and instance unmount/mount; the registry never
    * touches records, seats or hosts itself.
    */
   const oauthLifecycle: OAuthLifecyclePort = {
-    exclusive: enqueueAwait,
+    exclusive<T>(serverName: string, work: () => Promise<T>): Promise<T> {
+      const ambient = ambientAction
+      return enqueueLane(serverName, {
+        kind: 'action',
+        action: ambient?.action ?? 'sign-out',
+        ...(ambient?.journalId === undefined ? {} : { actionId: ambient.journalId }),
+      }, work)
+    },
     fingerprint(serverName: string): string | undefined {
       const def = liveDefinition(serverName)
       return def === undefined ? undefined : fingerprintDefinition(def)
@@ -1274,13 +2246,15 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       return clean
     },
     mount(serverName: string): void {
-      enqueue(async () => {
+      // C2: the remount queued by sign-out runs on the SAME server lane (it is
+      // ordered after the exclusive sign-out work), never on a global chain.
+      void enqueueLane(serverName, { kind: 'reconcile' }, async () => {
         try {
           await mountLive(serverName)
         } catch (error) {
           reportContained(error)
         }
-      })
+      }).catch((error: unknown) => { reportContained(error) })
     },
   }
 
@@ -1300,31 +2274,31 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     getDoc: () => options.getDoc(),
     bindings: { get: (serverName) => oauthBinding(serverName) },
     lifecycle: oauthLifecycle,
+    budget: (serverName, seam) => (seam === 'deleteRecord'
+      ? deleteRecordBudget()
+      : ownerDisposeBudget(serverName)),
     onAttemptChanged: () => notifyStatusWaiters(),
   })
 
   const manager: ManagerHandle = {
     reconcile(): void {
-      enqueue(async () => {
-        if (disposed) return
-        try {
-          await reconcileOnce()
-        } catch (error) {
-          logger.error('mcp-scope: reconcile failed: ' + safeErrorText(error))
-        }
-        try {
-          applier.reconcile()
-        } catch (error) {
-          logger.error('mcp-scope: applier reconcile failed: ' + safeErrorText(error))
-        }
-      })
+      if (disposed) return
+      // Doc diff is synchronous; the per-server work is enqueued NOW so a
+      // command issued right after this call is ordered AFTER the pass on the
+      // same lane (the settings-then-action ordering invariant).
+      const doc = options.getDoc()
+      const names = new Set<string>()
+      for (const def of doc.servers) names.add(def.serverName)
+      for (const rec of records.keys()) names.add(rec)
+      for (const name of names) enqueueReconcileIntent(name)
+      if (names.size === 0) safeApplierReconcile()
     },
 
     async connect(serverName: string): Promise<RuntimeActionResult> {
       assertActionable(serverName)
       manualStopped.delete(serverName)
       try {
-        await enqueueAwait(async () => {
+        await enqueueLane(serverName, actionJobMeta('connect'), async () => {
           if (disposed) return
           const rec = ensureRecord(serverName)
           const status = rec.status
@@ -1353,7 +2327,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       const def = assertActionable(serverName)
       manualStopped.set(serverName, fingerprintDefinition(def))
       try {
-        await enqueueAwait(async () => {
+        await enqueueLane(serverName, actionJobMeta('disconnect'), async () => {
           if (disposed) return
           const rec = records.get(serverName)
           if (rec === undefined) return
@@ -1370,7 +2344,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       assertActionable(serverName)
       manualStopped.delete(serverName)
       try {
-        await enqueueAwait(async () => {
+        await enqueueLane(serverName, actionJobMeta('restart'), async () => {
           if (disposed) return
           const doc = options.getDoc()
           const live = doc.servers.find((entry) => entry.serverName === serverName)
@@ -1378,6 +2352,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
           const rec = ensureRecord(serverName)
           if (rec.cleanupFailure !== undefined) {
             warnCleanup(rec)
+            return
+          }
+          if (processCleanupBlocked(serverName)) {
+            materializeProcessLatch(rec)
             return
           }
           await remount(rec)
@@ -1426,10 +2404,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       try {
         seat = await ensureSeat(rec)
         // The record may have been removed while the seat was starting (test is
-        // not serialized on the mutation chain): never leak a seat for a name the
+        // not serialized on the lane): never leak a seat for a name the
         // manager no longer tracks.
         if (records.get(serverName) !== rec) {
-          void seat.disposeSeat()
+          void seat.disposeSeat().catch(() => undefined)
           return { ok: false, stage: 'connect', code: 'internal' }
         }
         config = resolveClientConfig(rec, def, seat)
@@ -1458,7 +2436,17 @@ export function createManager(options: ManagerOptions): ManagerHandle {
           signal: controller.signal,
         })
         rec.probes.set(controller, probePromise)
-        result = await probePromise
+        // B1 seam budget around the probe: the upstream probe timeout is not a
+        // hard bound (a wedged transport or a host that ignores abort stays
+        // pending), so the caller's wait is bounded here too.
+        const probeOutcome = await withBudget(probePromise, probeWaitBudget(serverName, probe?.timeoutMs ?? TEST_PROBE_TIMEOUT_MS))
+        if (probeOutcome === BUDGET_EXPIRED) {
+          controller.abort()
+          contain(probePromise)
+          logger.warn('mcp-scope(' + serverName + '): the manual probe exceeded its wait budget; answering timeout')
+          return { ok: false, stage: 'connect', code: 'timeout' }
+        }
+        result = probeOutcome
       } catch (error) {
         return { ok: false, stage: 'connect', code: classifyTestFailure(error) }
       } finally {
@@ -1525,19 +2513,30 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       requireOAuthDefinition(serverName)
       let attempt: OAuthAttemptView
       try {
-        attempt = await enqueueAwait(async () => {
+        attempt = await enqueueLane(serverName, actionJobMeta('authorize'), async () => {
           if (disposed) throw new RuntimeActionError('internal', 'the manager is disposed')
-          // Re-read on the chain: a settings commit may have landed while this
-          // action queued, and only the live row may authorize.
-          const def = requireOAuthDefinition(serverName)
-          // A deployment without the browser-authorization services can never
-          // start a flow: fail with the fixed code BEFORE lazily provisioning a
-          // seat for a disabled row (the eager path used to hide this cost).
-          if (!oauth.available()) {
-            throw new RuntimeActionError('oauth-unavailable', OAUTH_ACTION_MESSAGES['oauth-unavailable'])
+          // B1 seam budget INSIDE the lane job: a wedged seat provisioning or
+          // owner.start throws within budget so the lane tail always advances.
+          const work = (async (): Promise<OAuthAttemptView> => {
+            // Re-read on the lane: a settings commit may have landed while this
+            // action queued, and only the live row may authorize.
+            const def = requireOAuthDefinition(serverName)
+            // A deployment without the browser-authorization services can never
+            // start a flow: fail with the fixed code BEFORE lazily provisioning a
+            // seat for a disabled row (the eager path used to hide this cost).
+            if (!oauth.available()) {
+              throw new RuntimeActionError('oauth-unavailable', OAUTH_ACTION_MESSAGES['oauth-unavailable'])
+            }
+            await ensureOAuthBinding(serverName, def)
+            return await oauth.authorize(serverName)
+          })()
+          const budget = Math.min(SEAM_HARD_CAP_MS, authorizeStartBudget() + mountBudget(serverName))
+          const outcome = await withBudget(work, budget)
+          if (outcome === BUDGET_EXPIRED) {
+            contain(work)
+            throw new RuntimeActionError('timeout', 'authorization did not start before the host budget')
           }
-          await ensureOAuthBinding(serverName, def)
-          return await oauth.authorize(serverName)
+          return outcome
         })
       } catch (error) {
         throw asActionError(error)
@@ -1552,9 +2551,14 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     async cancelAuthorization(serverName: string, attemptId: string): Promise<RuntimeActionResult> {
       requireOAuthDefinition(serverName)
       try {
-        await enqueueAwait(async () => {
+        await enqueueLane(serverName, actionJobMeta('cancel-authorization'), async () => {
           if (disposed) return
-          await oauth.cancel(serverName, attemptId)
+          const pending = oauth.cancel(serverName, attemptId)
+          const outcome = await withBudget(pending, cancelBudget())
+          if (outcome === BUDGET_EXPIRED) {
+            contain(pending)
+            throw new RuntimeActionError('timeout', 'authorization cancellation did not settle before the host budget')
+          }
         })
       } catch (error) {
         throw asActionError(error)
@@ -1565,11 +2569,14 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     async signOut(serverName: string): Promise<RuntimeActionResult> {
       requireOAuthDefinition(serverName)
       try {
-        // The registry owns the exclusive section AND the remount scheduling; a
-        // second enqueue here would deadlock on the mutation chain.
+        // The registry owns the exclusive section (a job on THIS server's lane)
+        // AND the remount scheduling; a second enqueue here would deadlock.
         await oauth.signOut(serverName)
         // Flush the queued remount so the result reports the fresh phase.
-        await enqueueAwait(async () => undefined)
+        const flushed = await withBudget(flushLane(serverName), Math.min(SEAM_HARD_CAP_MS, mountBudget(serverName) + teardownBudget(serverName)))
+        if (flushed === BUDGET_EXPIRED) {
+          logger.warn('mcp-scope(' + serverName + '): the sign-out remount did not settle before its budget; the phase may lag')
+        }
       } catch (error) {
         const failure = asActionError(error)
         if (failure.code === 'oauth-cleanup') {
@@ -1584,6 +2591,85 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         throw failure
       }
       return { name: serverName, phase: projectedPhase(serverName) }
+    },
+
+    async runAction(
+      request: RuntimeActionRequest,
+      options?: ManagerActionOptions,
+    ): Promise<RuntimeActionResult | RuntimeTestResult> {
+      pruneJournal()
+      const def = liveDefinition(request.server)
+      const defFingerprint = def === undefined ? '' : fingerprintDefinition(def)
+      const actionId = request.actionId ?? options?.actionId ?? ('host-' + String((nextHostActionSeq += 1)))
+      const existing = journal.get(actionId)
+      if (existing !== undefined) {
+        // I7: the id is bound to (server, action, definition fingerprint). A
+        // different binding is a fixed conflict; the same LIVE action is joined
+        // (one execution, both waiters see its result); a terminal entry is
+        // replayed without executing anything again.
+        if (
+          existing.serverName !== request.server ||
+          existing.action !== request.action ||
+          existing.defFingerprint !== defFingerprint
+        ) {
+          throw new RuntimeActionError('conflict', 'actionId is already bound to a different action')
+        }
+        if (existing.state === 'queued' || existing.state === 'running') {
+          logger.info(ACTION_LOG_PREFIX + 'event=joined action=' + request.action + ' server=' + request.server + ' id=' + actionId)
+          return await existing.promise
+        }
+        logger.info(ACTION_LOG_PREFIX + 'event=replayed action=' + request.action + ' server=' + request.server + ' id=' + actionId)
+        if (existing.failure !== undefined) throw existing.failure
+        const stored = existing.result
+        if (stored === undefined) {
+          return { name: request.server, phase: projectedPhase(request.server), actionId, outcome: 'replayed' }
+        }
+        if ('ok' in stored) return stored
+        return { ...stored, actionId, outcome: 'replayed' }
+      }
+      const entry: JournalEntry = {
+        id: actionId,
+        action: request.action,
+        serverName: request.server,
+        defFingerprint,
+        state: 'queued',
+        enqueuedAt: now(),
+        // Replaced synchronously below; the placeholder never escapes.
+        promise: Promise.resolve({ name: request.server, phase: 'unknown' as RuntimePhase }),
+      }
+      insertJournalEntry(entry)
+      watchAbandon(entry, options?.signal)
+      const probeJob = request.action === 'test' ? beginProbeJob(request.server, actionId) : undefined
+      let dispatched: Promise<RuntimeActionResult | RuntimeTestResult>
+      try {
+        // The ambient id travels with the synchronous dispatch into the lane
+        // enqueue (the action methods stay callable directly for tests).
+        ambientAction = { action: request.action, actionId, journalId: actionId }
+        dispatched = dispatchAction(request, options)
+      } catch (error) {
+        ambientAction = undefined
+        if (probeJob !== undefined) endProbeJob(probeJob, asActionError(error))
+        const failure = asActionError(error)
+        settleJournal(entry, undefined, failure)
+        throw failure
+      }
+      ambientAction = undefined
+      const promise = (async (): Promise<RuntimeActionResult | RuntimeTestResult> => {
+        try {
+          const result = await dispatched
+          if (probeJob !== undefined) endProbeJob(probeJob)
+          const stamped = stampActionResult(result, actionId)
+          settleJournal(entry, stamped)
+          return stamped
+        } catch (error) {
+          const failure = asActionError(error)
+          if (probeJob !== undefined) endProbeJob(probeJob, failure)
+          settleJournal(entry, undefined, failure)
+          throw failure
+        }
+      })()
+      entry.promise = promise
+      return await promise
     },
 
     runtimeStatus(serverName?: string): RuntimeStatusView {
@@ -1620,23 +2706,56 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     async dispose(): Promise<void> {
       if (disposed) return
       disposed = true
-      await mutations.catch(() => {})
-      // OAuth owners first: their attempt effects live on the seat fibers, so
-      // retire/dispose them while those fibers are still live (a fiber unload
-      // would abort the attempt but lose the bounded cleanup result).
-      try {
-        await oauth.disposeAll()
-      } catch (error) {
-        logger.warn('mcp-scope: OAuth authorization owners failed to dispose: ' + safeErrorText(error))
+      if (blockedTimer !== undefined) {
+        clearInterval(blockedTimer)
+        blockedTimer = undefined
       }
-      const pending: Promise<void>[] = []
-      for (const rec of [...records.values()]) {
-        pending.push((async () => {
-          await unmount(rec, true)
-          await dropSeat(rec)
-        })().catch(() => {}))
+      const startedAt = now()
+      logger.info(
+        'mcp-scope(dispose): event=start queued=' + String(queuedJobs.size) + ' running=' + String(runningJobs.size),
+      )
+      // B3/H5b: the whole plugin teardown is capped. Cordis awaits this method
+      // during fiber unload, so an unbounded await here hangs profile reload/HMR.
+      const teardown = (async (): Promise<void> => {
+        // Let every lane settle first. Queued jobs observe `disposed` and return
+        // without touching records; a RUNNING job continues to its own seam
+        // budgets (that is exactly what this plugin-level cap covers).
+        await Promise.allSettled([...lanes.values()].map((lane) => lane.tail))
+        // OAuth owners first: their attempt effects live on the seat fibers, so
+        // retire/dispose them while those fibers are still live (a fiber unload
+        // would abort the attempt but lose the bounded cleanup result).
+        try {
+          await oauth.disposeAll()
+        } catch (error) {
+          logger.warn('mcp-scope: OAuth authorization owners failed to dispose: ' + safeErrorText(error))
+        }
+        const pending: Promise<void>[] = []
+        for (const rec of [...records.values()]) {
+          pending.push((async () => {
+            await unmount(rec, true)
+            await dropSeat(rec)
+          })().catch(() => {}))
+        }
+        await Promise.allSettled(pending)
+      })()
+      const outcome = await withBudget(teardown, pluginDisposeMs)
+      if (outcome === BUDGET_EXPIRED) {
+        contain(teardown)
+        // The abandoned teardown may still own a live instance/seat — or have
+        // reached dropSeat, which clears instance/seatRef BEFORE awaiting the
+        // seat fiber. Latch EVERY tracked record (not only the ones that still
+        // look live), or a new plugin generation could mount the same
+        // serverName over a teardown that is still running. Host restart (or a
+        // definition change) clears a latched fingerprint.
+        for (const rec of records.values()) {
+          markProcessCleanupUnknown(rec.serverName)
+        }
+        logger.warn(
+          'mcp-scope(dispose): event=abandoned durationMs=' + String(now() - startedAt) + ' budgetMs=' + String(pluginDisposeMs),
+        )
+      } else {
+        logger.info('mcp-scope(dispose): event=settled durationMs=' + String(now() - startedAt))
       }
-      await Promise.allSettled(pending)
       try {
         applier.dispose()
       } catch (error) {
@@ -1646,7 +2765,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       manualStopped.clear()
       epochs.clear()
       seatEpochs.clear()
-      await mutations.catch(() => {})
     },
   }
 

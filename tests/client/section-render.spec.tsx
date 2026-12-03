@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {} from '../../src/client/index.ts'
 import type { SaveOutcome } from '../../src/client/controller.ts'
+import { RUNTIME_ACTION_PATH, RUNTIME_STATUS_PATH, createRuntimeStore } from '../../src/client/runtime.ts'
 import { cleanupSections } from '../support/section-harness.tsx'
 import {
   buttonByText,
@@ -28,6 +29,9 @@ import {
   stdioServer,
   t,
 } from '../support/section-kit.ts'
+
+const wire = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
 afterEach(() => {
   cleanupSections()
@@ -1094,18 +1098,29 @@ describe('server detail: actions and authorization (wire v2)', () => {
   })
 
   it('offers Restart beside Connect/Test and single-flights it', async () => {
-    const calls: string[] = []
-    let release!: () => void
+    // The store owns the single-flight lane now: two clicks in the same tick
+    // join the SENT session instead of delivering a second host action.
+    const posts: string[] = []
+    let releaseAction!: (response: Response) => void
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        const url = String(input)
+        if (url === RUNTIME_STATUS_PATH) {
+          return wire({ ok: true, value: { v: 1, at: 1, servers: [viewOf('alpha')] } })
+        }
+        if (url === RUNTIME_ACTION_PATH) {
+          posts.push(url)
+          return new Promise<Response>((resolve) => {
+            releaseAction = resolve
+          })
+        }
+        return wire({ error: 'not_found' }, 404)
+      },
+    })
     const mounted = mountSection(
       { servers: [stdioServer('alpha')], overrides: {} },
-      {
-        restartServer: (name) =>
-          new Promise((resolve) => {
-            calls.push(name)
-            release = () => resolve({})
-          }),
-      },
-      { wsItems: WS, runtime: runtimeWith('alpha') },
+      {},
+      { wsItems: WS, runtimeStore: store },
     )
     await flush()
     const detail = await openServer(mounted, 'alpha')
@@ -1117,11 +1132,13 @@ describe('server detail: actions and authorization (wire v2)', () => {
     restart.click()
     await flush()
     // ONE action per click burst: the host owns cleanup/serialization.
-    expect(calls).toEqual(['alpha'])
+    expect(posts).toHaveLength(1)
     expect(mounted.text()).toContain(t('action.restarting'))
-    release()
+    releaseAction(wire({ ok: true, value: { name: 'alpha', phase: 'connecting' } }))
+    await flush()
     await flush()
     expect(buttonByText(mounted.host, t('action.restart'))!.disabled).toBe(false)
+    store.dispose()
   })
 
   it('disables Connect while the server waits for authorization', async () => {

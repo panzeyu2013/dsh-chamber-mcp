@@ -7,7 +7,9 @@ and the UI review that followed (E7); re-based again on 0.2.6 by the single-line
 generation move to dsh **0.2.3-alpha.2** and the architecture-A landing
 (connection layer retired into the official `McpClientHost` instance), and on
 0.2.7 by the read-only official-plane ledger/long-poll/probe diagnostics
-(E14–E15; §Known limitations). Each row: requirement → how we prove it (smoke / unit / E2E) →
+(E14–E15; §Known limitations), and on 0.3.0 by runtime action liveness (client
+budgets/ActionSession, host lanes/seams/journal, additive wire; §Known
+limitations). Each row: requirement → how we prove it (smoke / unit / E2E) →
 evidence location.
 
 ## Must (MVP)
@@ -321,6 +323,71 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   formatting are the mounted client's; the plugin only titles the transcript row
   ("Load tools") and parses the catalog for the registered-tools notice.
 
+- **Action liveness (0.3.0, unreleased).** Every runtime action has a client budget
+  and a host reply budget; a reply timeout answers `504 {code:'timeout'}` while
+  the action may still run (an uncancellable teardown is never aborted), and the
+  browser renders it as an unknown outcome with a manual retry (never automatic;
+  mutating actions confirm). Host actions run as budgeted jobs on per-server
+  lanes; a teardown that breaches its budget quarantines that row
+  (`failed{cleanup}`), which still needs a plugin/Host restart. `test`/probe take
+  a per-server lease, so one server never owns two live seats. Additive wire
+  (`actionId`, `lastAction`/`actions`, `chain`) lets a lost response be
+  reconciled; the journal is in-process (at-most-once within its cap/TTL, never
+  exactly-once). Known limits: a request whose body never finishes is buffered
+  before the plugin route; a hanging third-party fiber disposer is not bounded
+  by the manager cap (HMR may need a Host restart); the settings-document write
+  queue is a separate client path but is write-budgeted (30 s): a timed-out
+  host mutation is `save-failed`/`uncertain` (keeps secrets, may still land),
+  a timed-out credential set is `secret-write-failed` with best-effort late
+  cleanup only when the ref is unreferenced and not superseded (otherwise the
+  literal stays for Clear); uncertain saves render a distinct copy; a legal
+  slow seam can 504 before its 60 s cap and reconcile via the journal;
+  the `0.2.3-alpha.3` line is still a
+  release-gate decision (see the out-of-line evidence below). A browser still running the previous 0.2.7 bundle has
+  no client budgets or action sessions: its pending clears only through the host
+  reply deadline (a fixed 504 renders the shipped generic failure), so reload
+  the page after upgrading.
+
+## Gate evidence (0.3.0)
+
+- `npm run check` (typecheck → test:coverage → build → verify:package) on the
+  0.3.0 tree: **45 files / 943 tests passed**; coverage 93.15 statements /
+  86.32 branches / 89.90 functions / 93.15 lines (thresholds 93/85/86/93);
+  `verify:package` PASS; build determinism 64 files. Evidence:
+  `.scratch/exec/check-verify16.log`.
+- `node scripts/verify-generation.mjs 0.2.3-alpha.2`: PASS (28 pinned
+  `@deepseek-ai/dsh-*` deps; src + tests compile against the declared line).
+  Evidence: `.scratch/exec/verify-generation-0.3.0-final3.log`.
+- `release-notes.mjs 0.3.0` composes the dated section; workflow action-pin
+  verification PASS.
+- `npm run test:smoke` with `DSH_ANCHOR_CLI` on a freshly installed
+  `dsh@0.2.3-alpha.2` CLI: EXIT 0. M0 lists the configured fixture server's two
+  tools before and after a Host-side restart and drives the workspace gate flips;
+  M1 records `R3-live-capture: not-captured` (the documented headless
+  limitation, no UI surface claim). Evidence:
+  `.scratch/exec/smoke-0.3.0-final3.log`.
+- **Real-browser pass: RECORDED on 2026-12-03 (final bytes).** Chrome for
+  Testing 159 / Playwright 1.65 against a scratch `dsh@0.2.3-alpha.2` instance
+  running the packed 0.3.0 build (`tgz 44af3924…`, `lib/client.js 110c6c5b…`):
+  **18/18 checks** — the Settings → MCP section renders the fixture row, Test
+  reports 8 tools, a normal Restart clears the disabled button in 57 ms and the
+  status badge reaches Connected in 1,038 ms (F1 was 33.8 s before the
+  fast-transition poll fix), a mocked host reply-deadline 504 clears pending in
+  761 ms with the unknown/retry copy, a second confirmation on Retry and a
+  same-`actionId` replay that recovers; the settings-write budget was driven by
+  hanging `POST /api/settings/mutate` and renders the new
+  `error.saveUnknown` copy in **en** (30.0 s) and **zh** (30.0 s), with the late
+  504 swallowed and Retry landing. Evidence: `.scratch/browser-pass/`
+  (`result.json`, `run.log`, trace, shots incl. `08/09`) and
+  `.scratch/verify/browser/report.md`. Tagging, pushing and publishing remain
+  maintainer actions. `0.2.3-alpha.3` remains an
+  out-of-line anchor decision: **live smoke PASS** (M0/M1 identical to the
+  alpha.2 baseline) and an action-route probe PASS (`restart` 200/13ms, replay
+  3ms) on the current 0.3.0 build, while `verify-generation 0.2.3-alpha.3`
+  **FAILs** (ERESOLVE on the dev pin; after framework pins, `dsh-tools@alpha.3`
+  removed `ToolRegistrationOptions`, breaking `src/facade.ts` plus four test
+  shims). Do not widen the declared line without a source/test migration; keep
+  alpha.2 as the declared line. Evidence: `.scratch/verify/alpha3/report.md`.
 ## Gate evidence (0.2.7)
 
 - **Real-browser pass: RECORDED on 2026-11-29.** A stock Chromium 131

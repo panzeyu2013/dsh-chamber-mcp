@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type {
   HostFleetView,
+  RuntimeActionSessionView,
   RuntimeAuthorizationPhase,
   RuntimeAuthorizationReason,
   RuntimeAuthorizationView,
@@ -23,9 +24,12 @@ import {
   orphanedRefsOf,
   runtimeErrorKey,
   runtimeErrorText,
+  isActionPending,
   runtimeOf,
   runtimeSnapshotsEqual,
   serversUsingRef,
+  sessionOf,
+  sessionsOf,
   statusKeyOf,
   statusToneOf,
 } from '../../src/client/view-model.js'
@@ -108,6 +112,12 @@ describe('runtimeSnapshotsEqual', () => {
         authorization: { id: (current.authorization?.id ?? 'id') + '-next', phase: 'waiting-browser' },
       }),
       error: () => ({ error: { code: 'timeout' } }),
+      lastAction: () => ({
+        lastAction: { id: 'act-1', action: 'restart', state: 'settled', phase: 'connected' },
+      }),
+      actions: () => ({
+        actions: [{ id: 'act-1', action: 'restart', state: 'running', startedAt: 1 }],
+      }),
     }
     for (const key of Object.keys(mutations) as (keyof ServerRuntimeView)[]) {
       const mutate = mutations[key] as (current: ServerRuntimeView) => Partial<ServerRuntimeView>
@@ -364,5 +374,69 @@ describe('document projections', () => {
         ] }) }),
       ),
     ).toBe(false)
+  })
+})
+
+const session = (patch: Partial<RuntimeActionSessionView> = {}): RuntimeActionSessionView => ({
+  id: 'act-1',
+  lane: 'control',
+  action: 'restart',
+  server: 'alpha',
+  attempt: 1,
+  state: 'sent',
+  startedAt: 1,
+  deadlineAt: 2,
+  ...patch,
+})
+
+const withSession = (patch: Partial<RuntimeActionSessionView> = {}): RuntimeSnapshot =>
+  snapshot({ actions: { alpha: { control: session(patch) } } })
+
+describe('client action sessions', () => {
+  it('compares every client session field through a compile-enforced map', () => {
+    const mutations: { [K in keyof Required<RuntimeActionSessionView>]: (current: RuntimeActionSessionView) => Partial<RuntimeActionSessionView> } = {
+      id: () => ({ id: 'act-2' }),
+      lane: () => ({ lane: 'test' }),
+      action: () => ({ action: 'connect' }),
+      server: () => ({ server: 'beta' }),
+      attempt: () => ({ attempt: 2 }),
+      state: () => ({ state: 'timed-out' }),
+      startedAt: () => ({ startedAt: 9 }),
+      deadlineAt: () => ({ deadlineAt: 99 }),
+      settledAt: () => ({ settledAt: 3 }),
+      code: () => ({ code: 'timeout' }),
+      reason: () => ({ reason: 'budget' }),
+      likely: () => ({ likely: 'completed' }),
+      actionId: () => ({ actionId: 'act-echo' }),
+      outcome: () => ({ outcome: 'replayed' }),
+      phase: () => ({ phase: 'connected' }),
+      hostState: () => ({ hostState: 'running' }),
+      attemptId: () => ({ attemptId: 'attempt-9' }),
+    }
+    for (const key of Object.keys(mutations) as (keyof RuntimeActionSessionView)[]) {
+      const mutate = mutations[key] as (current: RuntimeActionSessionView) => Partial<RuntimeActionSessionView>
+      expect(runtimeSnapshotsEqual(withSession(), withSession(mutate(session()))), key).toBe(false)
+    }
+    // The identity fast-path: equal tables compare equal regardless of identity.
+    expect(runtimeSnapshotsEqual(withSession(), withSession())).toBe(true)
+    expect(runtimeSnapshotsEqual(snapshot(), withSession())).toBe(false)
+    // A key swap with the same row count still repaints.
+    const swapped = snapshot({
+      actions: { alpha: { control: session() }, beta: { control: session({ server: 'beta' }) } },
+    })
+    expect(runtimeSnapshotsEqual(swapped, withSession())).toBe(false)
+  })
+
+  it('exposes only OWN server keys and derives the pending flag from the state', () => {
+    const state = withSession()
+    expect(sessionsOf(state, 'alpha')?.control?.state).toBe('sent')
+    expect(sessionsOf(state, 'beta')).toBeUndefined()
+    expect(sessionsOf(state, 'toString')).toBeUndefined()
+    expect(sessionsOf(snapshot(), 'alpha')).toBeUndefined()
+    expect(sessionOf(state, 'alpha', 'control')?.action).toBe('restart')
+    expect(sessionOf(state, 'alpha', 'test')).toBeUndefined()
+    expect(isActionPending(sessionOf(state, 'alpha', 'control'))).toBe(true)
+    expect(isActionPending(session({ state: 'timed-out' }))).toBe(false)
+    expect(isActionPending(undefined)).toBe(false)
   })
 })

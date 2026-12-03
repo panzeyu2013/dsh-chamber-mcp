@@ -326,7 +326,8 @@ async function boot(extra: { oauth?: StreamableHttpServerDef['oauth'] } = {}): P
     () => undefined,
   )
   const lifecycle: OAuthLifecyclePort = {
-    async exclusive<T>(work: () => Promise<T>): Promise<T> {
+    async exclusive<T>(serverName: string, work: () => Promise<T>): Promise<T> {
+      void serverName
       return await work()
     },
     fingerprint(serverName: string): string | undefined {

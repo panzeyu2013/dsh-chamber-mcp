@@ -13,6 +13,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
+## [0.3.0] - 2026-12-03
+
+Runtime action liveness: every action is bounded end to end, one server's
+wedged teardown can no longer block another server's actions, and a lost action
+response is recoverable through the additive action journal. The wire stays
+`v:1` and additive; the declared support line (`0.2.3-alpha.2`) is unchanged.
+
+### Fixed — runtime action liveness
+
+- **Runtime actions can no longer leave the UI pending forever.** The action
+  route answers a per-kind reply deadline (30 s default, `test` 40 s,
+  `authorize` 35 s; hard ceiling 40 s — below the chamber gateway's 45 s
+  non-long-RPC window) with a fixed `504 {code:'timeout'}` while an
+  uncancellable action continues. The browser half wraps every request (action
+  POST, response-body read, base discovery, status/tools/refresh) in an
+  injectable budget, keeps one store-owned `ActionSession` per (server, lane),
+  terminalizes every pending state (settled/failed/timed-out/reconciled),
+  releases the section/detail locks, aborts in-flight calls on `resetBases()`
+  and store dispose, and shows a timeout as "outcome unknown" with a manual
+  retry (never an automatic one; mutating actions confirm).
+- **One wedged server can no longer block every action.** Host actions run as
+  budgeted jobs on per-server serial lanes (document commits are coalesced per
+  server; global concurrency capped); every teardown seam (instance/seat/owner
+  dispose, `deleteRecord`, `owner.cancel`, seat creation/import, probe drain,
+  manager dispose) has its own budget; a breached teardown converges to the
+  existing per-row `failed{cleanup}` quarantine; identity/epoch guards drop late
+  writes and a late seat/instance is reaped; `test`/probe use a per-server
+  lease instead of creating a second live seat.
+- **Liveness is observable and recoverable.** Additive wire fields (`actionId`,
+  `lastAction`/`actions`, `chain`) record bounded action progress; a repeated
+  action id joins/replays within the journal's cap/TTL window (after eviction
+  or a Host restart the same id is a new action), so a retry of a still-journaled
+  action is not executed twice;
+  fixed `received/started/settled/failed/abandoned`
+  log events let a field report distinguish "request never arrived / queued
+  behind a wedged job / executed but the response was lost".
+- **Docs** corrected the "all seven actions serialized" statements, added the
+  Action lifecycle & liveness section (invariants, budget table, abandonment,
+  wire additive rules) and refreshed the acceptance gate evidence.
+
+### Changed
+
+- Action failures may now answer `504 timeout` (reply deadline) alongside the
+  existing 400/404/409/500 codes; the browser renders a timeout as an unknown
+  outcome instead of a generic failure.
+- Settings writes are budgeted (30 s, without cancelling the underlying RPC):
+  a timed-out host mutation returns `save-failed` with `uncertain:true`, keeps
+  the newly stored secrets (the mutation may land later), and a timed-out
+  credential set returns `secret-write-failed` with best-effort cleanup when
+  the late set lands — only if the ref is not referenced by the current
+  document and no later write superseded it; otherwise the literal stays and
+  must be cleared manually. The UI shows a distinct unknown-outcome copy for
+  an uncertain save. Both release the shared write tail.
+
+### Known limitations (this line)
+
+- A request whose body never finishes is buffered by the transport before the
+  plugin route (not fixable in this plugin).
+- `failed{cleanup}` remains a per-row terminal state that needs a plugin/Host
+  restart; late-confirmed teardown only logs and never auto-remounts.
+- A disposer hanging inside a third-party fiber is not bounded by the manager's
+  dispose cap; HMR may still need a Host restart.
+- Settings saves stay on their own client queue (separate from action
+  sessions) and are budgeted (30 s). A timeout is an unknown outcome: the
+  underlying RPC is not cancelled, a late host mutation can still land, and a
+  late credential set is best-effort unset (an unreferenced literal may remain
+  until Clear). It no longer leaves a permanent Saving… state.
+- A browser still running the previous 0.2.7 bundle has no client budgets or
+  action sessions; its pending action clears only through the host reply
+  deadline (a fixed 504 renders the shipped generic failure). Reload after
+  upgrading.
+- `dsh 0.2.3-alpha.3` remains an out-of-line anchor: its live smoke and action
+  route pass on this build, but `verify-generation` fails on the alpha.3 type
+  surface (`dsh-tools` removed `ToolRegistrationOptions`), so widening the
+  declared line needs a source/test migration first.
+
 ## [0.2.7] - 2026-11-29
 
 Adds the official-plane read-only ledger, long-poll status refresh and probe

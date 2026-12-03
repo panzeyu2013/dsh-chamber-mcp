@@ -9,6 +9,7 @@ import {
   decodeDoc,
   docsEqual,
   failureKey,
+  failureText,
   normalizeDoc,
   overrideDoc,
   pruneEmptyOverrideRows,
@@ -17,6 +18,7 @@ import {
   toggleOp,
   type CredentialsGateway,
   type ConfigFormPort,
+  type ControllerOptions,
   type SaveOutcome,
 } from '../../src/client/controller.js'
 import {
@@ -673,11 +675,12 @@ function makePipeline(
   initial: McpScopeDoc,
   log?: string[],
   status: 'ready' | 'loading' | 'unavailable' = 'ready',
+  options?: ControllerOptions,
 ) {
   const scope = new FakeScope(initial, log)
   scope.status = status
   const creds = new FakeCredentials(log)
-  const controller = new McpScopeController(scope, creds)
+  const controller = new McpScopeController(scope, creds, options)
   const stop = controller.start()
   return { scope, creds, controller, stop }
 }
@@ -1067,6 +1070,73 @@ describe('McpScopeController save pipeline (FE-4)', () => {
 
 
 
+
+  it('bounds a never-settling host mutation and releases the shared write tail', async () => {
+    const { scope, controller, stop } = makePipeline(doc([]), undefined, 'ready', { writeBudgetMs: 25 })
+    try {
+      const gate = deferred<void>()
+      scope.mutateGates.push(gate)
+      const startedAt = Date.now()
+      const timedOut = await controller.addServer({ server: stdioServer('slow'), secrets: [] })
+      expect(timedOut).toEqual({ ok: false, reason: 'save-failed', uncertain: true })
+      expect(Date.now() - startedAt).toBeLessThan(1_000)
+      // The abandoned write must not block the next settings write.
+      const next = await controller.addServer({ server: stdioServer('fast'), secrets: [] })
+      expect(next).toEqual({ ok: true })
+    } finally {
+      stop()
+    }
+  })
+
+
+  it('keeps newly stored secrets when the host mutation times out', async () => {
+    const { scope, creds, controller, stop } = makePipeline(doc([]), undefined, 'ready', { writeBudgetMs: 25 })
+    try {
+      const gate = deferred<void>()
+      scope.mutateGates.push(gate)
+      const outcome = await controller.addServer({
+        server: stdioServer('slow', ['TOKEN']),
+        secrets: [{ ref: 'TOKEN', value: 'secret-value' }],
+      })
+      expect(outcome).toEqual({
+        ok: false,
+        reason: 'save-failed',
+        uncertain: true,
+        keptSecretRefs: ['TOKEN'],
+      })
+      // The timed-out mutation may still land; the literal must stay so a
+      // late document cannot reference a deleted credential.
+      expect(creds.unsetCalls).not.toContain('TOKEN')
+      expect(creds.values.get('TOKEN')).toBe('secret-value')
+      gate.resolve(undefined)
+    } finally {
+      stop()
+    }
+  })
+
+  it('cleans up a credential set that lands after the write budget expired', async () => {
+    const { scope, creds, controller, stop } = makePipeline(doc([]), undefined, 'ready', { writeBudgetMs: 25 })
+    try {
+      const gate = deferred<void>()
+      creds.setGates.set('LATE', gate)
+      const outcome = await controller.addServer({
+        server: stdioServer('late', ['LATE']),
+        secrets: [{ ref: 'LATE', value: 'v' }],
+      })
+      expect(outcome).toEqual({ ok: false, reason: 'secret-write-failed', refs: ['LATE'] })
+      expect(creds.values.has('LATE')).toBe(false)
+      gate.resolve(undefined)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      // The doc mutation was never attempted, so the late literal has no
+      // reference: best-effort cleanup removed it.
+      expect(creds.values.has('LATE')).toBe(false)
+      expect(creds.unsetCalls).toContain('LATE')
+      expect(scope.mutateCalls).toHaveLength(0)
+    } finally {
+      stop()
+    }
+  })
+
   it('serializes mutations across section mounts so a reopen reuses no revision', async () => {
     const { scope, controller, stop } = makePipeline(doc([stdioServer('a')]))
     try {
@@ -1448,5 +1518,74 @@ describe('McpScopeController credential refresh (FE-6)', () => {
     } finally {
       stop()
     }
+  })
+})
+
+describe('late credential cleanup safety', () => {
+  it('keeps a late credential set that the current document still references', async () => {
+    const initial = doc([stdioServer('keep', ['TOKEN'])])
+    const { creds, controller, stop } = makePipeline(initial, undefined, 'ready', { writeBudgetMs: 25 })
+    try {
+      const gate = deferred<void>()
+      creds.setGates.set('TOKEN', gate)
+      const changed: ServerDef = {
+        serverName: 'keep',
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '@some/mcp'],
+        envKeys: ['TOKEN'],
+        cwd: '/tmp',
+      }
+      const outcome = await controller.replaceServer('keep', {
+        server: changed,
+        secrets: [{ ref: 'TOKEN', value: 'v2' }],
+      })
+      expect(outcome).toEqual({ ok: false, reason: 'secret-write-failed', refs: ['TOKEN'] })
+      gate.resolve(undefined)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      // The document references TOKEN, so the late literal must stay.
+      expect(creds.unsetCalls).not.toContain('TOKEN')
+      expect(creds.values.has('TOKEN')).toBe(true)
+    } finally {
+      stop()
+    }
+  })
+
+  it('does not let an earlier timed-out set delete a retried credential', async () => {
+    const { creds, controller, stop } = makePipeline(doc([]), undefined, 'ready', { writeBudgetMs: 25 })
+    try {
+      const gate = deferred<void>()
+      creds.setGates.set('R', gate)
+      const first = await controller.addServer({
+        server: stdioServer('retry', ['R']),
+        secrets: [{ ref: 'R', value: 'v1' }],
+      })
+      expect(first).toEqual({ ok: false, reason: 'secret-write-failed', refs: ['R'] })
+      creds.setGates.delete('R')
+      const second = await controller.addServer({
+        server: stdioServer('retry', ['R']),
+        secrets: [{ ref: 'R', value: 'v2' }],
+      })
+      expect(second).toEqual({ ok: true })
+      gate.resolve(undefined)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      // A newer generation for the same ref supersedes the late cleanup.
+      expect(creds.unsetCalls).not.toContain('R')
+      expect(creds.values.has('R')).toBe(true)
+    } finally {
+      stop()
+    }
+  })
+})
+
+describe('failureText (uncertain saves)', () => {
+  const t = ((key: string) => key) as unknown as Parameters<typeof failureText>[0]
+  it('uses the unknown copy for a timed-out host mutation', () => {
+    expect(failureText(t, { ok: false, reason: 'save-failed', uncertain: true })).toBe('error.saveUnknown')
+  })
+  it('names the kept refs for an uncertain save that stored secrets', () => {
+    expect(
+      failureText(t, { ok: false, reason: 'save-failed', uncertain: true, keptSecretRefs: ['A'] }),
+    ).toBe('error.saveUnknown error.conflictKeptRefs')
   })
 })

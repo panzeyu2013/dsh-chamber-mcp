@@ -32,8 +32,23 @@
  *   catalog size).
  * - onCredentialRecordUpdated(key) — silent refresh when a credential record in
  *   this plugin's mcp-client/ namespace changed (OAuth grant commit). The caller
- *   (index.ts fiber effect) owns the credentials/record-updated subscription;
- *   the store owns NO timer, DOM listener or fiber child.
+ *   (index.ts fiber effect) owns the credentials/record-updated subscription.
+ * - dispose() — abort every in-flight request, clear the deadline timers and
+ *   drop the visibility listener (fiber-owned plugin unload).
+ *
+ * Liveness contract (0.3.0+): every outbound request is bounded by a client
+ * budget (RuntimeStoreOptions.budgets, injectable for tests) and carries a
+ * per-request AbortController. A budget expiry settles as the fixed timeout
+ * identity — "outcome unknown", never a business failure — and the views derive
+ * their pending state from the client ActionSession table
+ * (RuntimeSnapshot.actions), one single-flight lane per server. The store owns
+ * the deadline timers and one visibilitychange listener (hidden-tab timer
+ * throttling must not stretch a budget). The action journal the host publishes
+ * additively (actionId/outcome, lastAction/actions, chain) is consumed for
+ * reconciliation only: an HTTP 504 or a local budget expiry is reconciled by
+ * a status pass, which either proves the host-side outcome (exact actionId)
+ * or leaves a heuristic "likely" hint. The browser never claims a terminal host
+ * state from a heuristic.
  *
  * Deliberately dependency-free (global fetch, no client package import — the
  * built bundle may require react only): the host routes are plain JSON on the
@@ -52,9 +67,17 @@ import {
   MCP_SCOPE_TOOLS_PATH,
   type HostFleetView,
   type HostServerView,
+  type RuntimeActionKind,
+  type RuntimeActionState,
+  type RuntimeActionView,
   type RuntimeActionRequest,
   type RuntimeActionResult,
+  type RuntimeAuthorizationPhase,
+  type RuntimeAuthorizationView,
   type RuntimeAuthorizeResult,
+  type RuntimeChainJobView,
+  type RuntimeChainView,
+  type RuntimePhase,
   type RuntimeProbeOptions,
   type RuntimeStatusView,
   type RuntimeTestResult,
@@ -71,6 +94,8 @@ export {
 export type {
   RuntimeActionErrorCode,
   RuntimeActionKind,
+  RuntimeActionState,
+  RuntimeActionView,
   RuntimeActionRequest,
   RuntimeActionResult,
   RuntimeAuthorizationPhase,
@@ -78,6 +103,8 @@ export type {
   RuntimeAuthorizationView,
   RuntimeAuthorizeResult,
   RuntimeErrorCode,
+  RuntimeChainJobView,
+  RuntimeChainView,
   HostFleetView,
   HostServerView,
   RuntimeErrorView,
@@ -96,6 +123,66 @@ export const RUNTIME_STATUS_PATH = MCP_SCOPE_STATUS_PATH
 export const RUNTIME_ACTION_PATH = MCP_SCOPE_ACTION_PATH
 export const RUNTIME_TOOLS_PATH = MCP_SCOPE_TOOLS_PATH
 
+/** Client-side single-flight lane of one server (never crosses the wire). */
+export type RuntimeActionLane = 'control' | 'test' | 'oauth' | 'tools' | 'refresh'
+
+/** Client-local lifecycle state of one action session. */
+export type RuntimeActionSessionState = 'sent' | 'settled' | 'failed' | 'timed-out' | 'reconciled'
+
+/** Kind of one local session: a wire action or one read-only browser lane. */
+export type RuntimeActionSessionKind = RuntimeActionKind | 'tools' | 'refresh'
+
+/** Why a local session ended without a business result. */
+export type RuntimeActionTimeoutReason = 'budget' | 'reset' | 'dispose'
+
+/**
+ * Heuristic reconciliation hint derived from a later status pass. It is never a
+ * claim of a terminal host state: the UI must present it as "likely".
+ */
+export type RuntimeActionLikelihood = 'completed' | 'unchanged' | 'not-reached'
+
+/**
+ * One client-local action session (never crosses the wire). It is derived from
+ * the request the browser sent plus the host projections it later reads back.
+ * A session is the single source of a view's pending state: the previous
+ * component-local ref locks were duplicates of this identity.
+ */
+export interface RuntimeActionSessionView {
+  /** Client-minted opaque id, also the host idempotency key. */
+  readonly id: string
+  /** Single-flight lane; one active session per (server, lane). */
+  readonly lane: RuntimeActionLane
+  readonly action: RuntimeActionSessionKind
+  readonly server: string
+  /** 1-based attempt counter of this lane. */
+  readonly attempt: number
+  readonly state: RuntimeActionSessionState
+  /** Monotonic start/deadline of the local budget (never displayed as a clock). */
+  readonly startedAt: number
+  readonly deadlineAt: number
+  readonly settledAt?: number
+  /** Fixed wire/browser failure code of a failed, timed-out or reconciled session. */
+  readonly code?: string
+  readonly reason?: RuntimeActionTimeoutReason
+  /** Heuristic only (see {@link RuntimeActionLikelihood}). */
+  readonly likely?: RuntimeActionLikelihood
+  /** Host action id echoed by the result or journal (additive wire). */
+  readonly actionId?: string
+  readonly outcome?: 'settled' | 'replayed'
+  /** Post-action projected phase when the host reported one. */
+  readonly phase?: RuntimePhase
+  /** Last host-journal state seen while reconciling an unknown outcome. */
+  readonly hostState?: RuntimeActionState
+  /** Cancel-authorization retry key (opaque attempt id; never echoed on the wire). */
+  readonly attemptId?: string
+}
+
+/** Sessions of one server, one per single-flight lane. */
+export type ServerActionSessions = Readonly<Partial<Record<RuntimeActionLane, RuntimeActionSessionView>>>
+
+/** Client-local session table carried in the snapshot (never crosses the wire). */
+export type RuntimeActionSessions = Readonly<Record<string, ServerActionSessions>>
+
 /** Store snapshot consumed by the section through the hooks seat. */
 export interface RuntimeSnapshot {
   phase: 'loading' | 'ready' | 'unavailable' | 'error'
@@ -105,6 +192,8 @@ export interface RuntimeSnapshot {
   host?: HostFleetView
   /** Host-fixed fallback message of the last failed refresh (never upstream text). */
   error?: string
+  /** Client-local action sessions keyed by server then lane (never wire). */
+  actions?: RuntimeActionSessions
 }
 
 /** Options for one refresh pass. */
@@ -129,6 +218,8 @@ export interface RuntimeStore {
   refresh(options?: RuntimeRefreshOptions): Promise<void>
   /** Forget every remembered/dead base and re-arm discovery (connection/reset). */
   resetBases(): void
+  /** Abort in-flight work, clear deadline timers and drop DOM listeners. */
+  dispose(): void
   /** POST connect/disconnect/restart; resolves to the post-action projection. */
   act(name: string, action: 'connect' | 'disconnect' | 'restart'): Promise<RuntimeActionResult>
   /** POST the read-only probe; resolves to the fixed probe result. */
@@ -150,6 +241,9 @@ export interface RuntimeStore {
   onCredentialRecordUpdated(key: string): void
 }
 
+/** Why a bounded browser request was aborted (never crosses the wire). */
+export type RuntimeCallAbortReason = 'budget' | 'reset' | 'dispose' | 'wait-superseded'
+
 /** Failure of one runtime call; carries the host's stable code when present. */
 export class RuntimeCallError extends Error {
   readonly code: string
@@ -162,12 +256,23 @@ export class RuntimeCallError extends Error {
    * retrying against another base candidate.
    */
   readonly routeMissing: boolean
-  constructor(code: string, message: string, options: { status?: number; routeMissing?: boolean } = {}) {
+  /**
+   * True when the BROWSER aborted the request at a budget/connection deadline.
+   * A local abort never proves the host-side outcome, so the store settles such
+   * a call as unknown (never as a business failure).
+   */
+  readonly reason?: RuntimeCallAbortReason
+  constructor(
+    code: string,
+    message: string,
+    options: { status?: number; routeMissing?: boolean; reason?: RuntimeCallAbortReason } = {},
+  ) {
     super(message)
     this.name = 'RuntimeCallError'
     this.code = code
     this.status = options.status
     this.routeMissing = options.routeMissing === true
+    this.reason = options.reason
   }
 }
 
@@ -202,6 +307,103 @@ const AUTH_PHASES: ReadonlySet<string> = new Set([
 ])
 
 const AUTH_REASONS: ReadonlySet<string> = new Set(['missing', 'expired', 'binding', 'rejected', 'scope'])
+
+/** Client-minted action id grammar (mirrors the host's additive validation). */
+const ACTION_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/
+
+/** Bounded action ring carried by a per-server status view. */
+const ACTION_RING_CAP = 8
+
+/** Bounded running-job list carried by the additive chain projection. */
+const CHAIN_JOB_CAP = 8
+
+/** Configured server-name contract (the keys of every session/row table). */
+const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/
+
+/** The seven frozen action kinds (a new wire kind must be added here). */
+const ACTION_VIEW_KINDS: ReadonlySet<string> = new Set([
+  'connect',
+  'disconnect',
+  'restart',
+  'test',
+  'authorize',
+  'cancel-authorization',
+  'sign-out',
+])
+
+/** Lifecycle states of one host action view. */
+const ACTION_VIEW_STATES: ReadonlySet<string> = new Set(['queued', 'running', 'settled', 'failed'])
+
+/** Fixed action business codes accepted inside an additive action view. */
+const ACTION_ERROR_CODES: ReadonlySet<string> = new Set([
+  'bad-request',
+  'not-found',
+  'not-connected',
+  'disabled',
+  'conflict',
+  'cleanup',
+  'load',
+  'config',
+  'oauth-not-configured',
+  'oauth-unavailable',
+  'oauth-busy',
+  'oauth-required',
+  'oauth-failed',
+  'oauth-cleanup',
+  'timeout',
+  'internal',
+])
+
+/** Job kinds of the additive chain projection. */
+const CHAIN_JOB_KINDS: ReadonlySet<string> = new Set(['action', 'reconcile'])
+
+/** Fixed browser-side timeout sentence (never upstream prose). */
+const TIMEOUT_MESSAGE = 'the request did not settle before the browser budget'
+
+/** Monotonic clock used for every local deadline (hidden-tab timers may be late). */
+function monotonicNow(): number {
+  const performanceLike = (globalThis as { performance?: { now?: () => number } }).performance
+  if (typeof performanceLike?.now === 'function') {
+    try {
+      return performanceLike.now()
+    } catch {
+      /* fall through to the wall clock */
+    }
+  }
+  return Date.now()
+}
+
+/** Client-minted opaque idempotency key (bounded, token-safe). */
+function mintActionId(): string {
+  const cryptoLike = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
+  let token: string
+  try {
+    token = typeof cryptoLike?.randomUUID === 'function' ? cryptoLike.randomUUID() : ''
+  } catch {
+    token = ''
+  }
+  if (token === '') token = Math.random().toString(36).slice(2) + Date.now().toString(36)
+  const compact = token.replace(/[^A-Za-z0-9-]/g, '')
+  const id = ('act-' + compact).slice(0, 64)
+  return id === 'act-' ? 'act-unknown' : id
+}
+
+/** Normalize any thrown value onto the typed runtime failure. */
+function asRuntimeCallError(error: unknown): RuntimeCallError {
+  if (error instanceof RuntimeCallError) return error
+  return new RuntimeCallError('error', error instanceof Error ? error.message : String(error))
+}
+
+/**
+ * Whether a failure leaves the host-side outcome UNKNOWN (never a business
+ * refusal): a local budget/reset abort or an HTTP 504 (host route deadline or
+ * the chamber gateway's own upstream timeout).
+ */
+function isUnknownOutcome(error: RuntimeCallError): boolean {
+  if (error.reason === 'budget' || error.reason === 'reset' || error.reason === 'dispose') return true
+  if (error.reason === 'wait-superseded') return false
+  return error.code === 'timeout' || error.status === 504
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -249,6 +451,82 @@ function isHostRow(value: unknown): value is HostServerView {
     if (!isRecord(value.error) || typeof value.error.code !== 'string') return false
   }
   return true
+}
+
+/** Validate one additive action view (bad entries are dropped, never rendered). */
+function projectActionView(value: unknown): RuntimeActionView | undefined {
+  if (!isRecord(value)) return undefined
+  if (typeof value.id !== 'string' || !ACTION_ID_PATTERN.test(value.id)) return undefined
+  if (typeof value.action !== 'string' || !ACTION_VIEW_KINDS.has(value.action)) return undefined
+  if (typeof value.state !== 'string' || !ACTION_VIEW_STATES.has(value.state)) return undefined
+  const phase = typeof value.phase === 'string' && HOST_PHASES.has(value.phase) ? (value.phase as RuntimePhase) : undefined
+  const code = typeof value.code === 'string' && ACTION_ERROR_CODES.has(value.code) ? value.code : undefined
+  const times: { startedAt?: number; settledAt?: number; durationMs?: number; abandonedAt?: number } = {}
+  for (const key of ['startedAt', 'settledAt', 'durationMs', 'abandonedAt'] as const) {
+    const raw = value[key]
+    if (raw !== undefined) {
+      if (!isFiniteNumber(raw) || raw < 0) return undefined
+      times[key] = raw
+    }
+  }
+  return {
+    id: value.id,
+    action: value.action as RuntimeActionKind,
+    state: value.state as RuntimeActionState,
+    ...(phase === undefined ? {} : { phase }),
+    ...(code === undefined ? {} : { code: code as RuntimeActionView['code'] }),
+    ...times,
+  }
+}
+
+/** Validate one authorization attempt view (token-free by construction). */
+function projectAuthorizationView(value: unknown): RuntimeAuthorizationView | undefined {
+  if (!isRecord(value)) return undefined
+  if (typeof value.id !== 'string' || value.id === '') return undefined
+  if (typeof value.phase !== 'string' || !AUTH_PHASES.has(value.phase)) return undefined
+  const url = typeof value.authorizationUrl === 'string' ? value.authorizationUrl : undefined
+  const failure =
+    value.failure === 'timeout' || value.failure === 'cleanup' || value.failure === 'rejected' || value.failure === 'failed'
+      ? value.failure
+      : undefined
+  return {
+    id: value.id,
+    phase: value.phase as RuntimeAuthorizationPhase,
+    ...(url === undefined ? {} : { authorizationUrl: url }),
+    ...(failure === undefined ? {} : { failure }),
+  }
+}
+
+/** Validate one additive chain projection (fixed enums/numbers only). */
+function projectChain(value: unknown): RuntimeChainView | undefined {
+  if (!isRecord(value)) return undefined
+  if (!isFiniteNumber(value.queued) || value.queued < 0) return undefined
+  if (typeof value.blocked !== 'boolean') return undefined
+  if (!Array.isArray(value.running)) return undefined
+  const running: RuntimeChainJobView[] = []
+  for (const raw of value.running.slice(0, CHAIN_JOB_CAP)) {
+    if (!isRecord(raw)) continue
+    if (typeof raw.kind !== 'string' || !CHAIN_JOB_KINDS.has(raw.kind)) continue
+    if (!isFiniteNumber(raw.elapsedMs) || raw.elapsedMs < 0) continue
+    if (raw.server !== undefined && (typeof raw.server !== 'string' || !SERVER_NAME_PATTERN.test(raw.server))) continue
+    if (raw.action !== undefined && (typeof raw.action !== 'string' || !ACTION_VIEW_KINDS.has(raw.action))) continue
+    if (raw.actionId !== undefined && (typeof raw.actionId !== 'string' || !ACTION_ID_PATTERN.test(raw.actionId))) continue
+    running.push({
+      kind: raw.kind as RuntimeChainJobView['kind'],
+      ...(typeof raw.server === 'string' ? { server: raw.server } : {}),
+      ...(typeof raw.action === 'string' ? { action: raw.action as RuntimeActionKind } : {}),
+      ...(typeof raw.actionId === 'string' ? { actionId: raw.actionId } : {}),
+      elapsedMs: raw.elapsedMs,
+    })
+  }
+  const oldest =
+    isFiniteNumber(value.oldestQueuedAgeMs) && value.oldestQueuedAgeMs >= 0 ? value.oldestQueuedAgeMs : undefined
+  return {
+    queued: value.queued,
+    ...(oldest === undefined ? {} : { oldestQueuedAgeMs: oldest }),
+    running,
+    blocked: value.blocked,
+  }
 }
 
 /** Project one validated row onto the fixed wire fields (never copy extras). */
@@ -315,9 +593,46 @@ function normalizeHost(value: unknown, at: number): HostFleetView {
   }
 }
 
-/** Store construction options (fetch is injectable for tests). */
+/**
+ * Per-lane client request budgets in milliseconds. Every budget stays above
+ * the matching host reply deadline so the host's real answer (or its fixed 504)
+ * wins the race; the defaults are injectable for tests.
+ */
+export interface RuntimeBudgets {
+  /** connect/disconnect/restart/cancel-authorization/sign-out POST. */
+  action: number
+  /** manual probe POST (probe <= 30 s + close + setup). */
+  test: number
+  /** authorize POST (host bounded wait 5 s + owner start). */
+  authorize: number
+  /** one status GET. */
+  status: number
+  /** background long-poll (host wait <= 25 s). */
+  wait: number
+  /** on-demand tool-list GET. */
+  tools: number
+  /** one shell instance-prefix discovery probe. */
+  discovery: number
+}
+
+/** Default client budgets (see {@link RuntimeBudgets}). */
+const DEFAULT_BUDGETS: RuntimeBudgets = Object.freeze({
+  action: 55_000,
+  test: 45_000,
+  authorize: 45_000,
+  status: 15_000,
+  wait: 35_000,
+  tools: 20_000,
+  discovery: 8_000,
+}) as RuntimeBudgets
+
+/** Store construction options (fetch and the clock are injectable for tests). */
 export interface RuntimeStoreOptions {
   fetchLike?: typeof fetch
+  /** Partial per-lane budget overrides (merged over the defaults). */
+  budgets?: Partial<RuntimeBudgets>
+  /** Monotonic clock source; defaults to performance.now() with a Date.now fallback. */
+  now?: () => number
   /**
    * Authoritative per-instance proxy prefix supplied by the EMBEDDING shell — the
    * chamber desktop provides chamberBasePath to the client plugins it mounts,
@@ -524,24 +839,75 @@ export function readShellBasePath(ctx: unknown): string | undefined {
  * A plain `dsh web` document has no such route (404) and is left untouched, and
  * a cross-origin document is never queried at all.
  */
-export async function discoverShellBasePath(fetchLike: typeof fetch = (...args) => globalThis.fetch(...args)): Promise<string | undefined> {
+export async function discoverShellBasePath(
+  fetchLike: typeof fetch = (...args) => globalThis.fetch(...args),
+  options: { budgetMs?: number; signal?: AbortSignal } = {},
+): Promise<string | undefined> {
   if (typeof globalThis === 'undefined') return undefined
   const origin = (globalThis as { location?: { origin?: unknown } }).location?.origin
   if (typeof origin !== 'string' || origin === '' || origin === 'null') return undefined
-  let payload: unknown
-  try {
-    const response = await fetchLike(origin + SHELL_CONNECTIONS_PATH, {
-      method: 'GET',
-      credentials: 'same-origin',
-      headers: { accept: 'application/json' },
-    })
-    if (!response.ok) return undefined
-    payload = await response.json()
-  } catch {
-    return undefined
+  // The probe is bounded: a shell that accepts the request but never answers
+  // must not hold the caller (the probe is joined by every concurrent pass).
+  const controller = new AbortController()
+  const budget = Math.max(1, options.budgetMs ?? DEFAULT_BUDGETS.discovery)
+  const timer = setTimeout(() => {
+    try {
+      controller.abort()
+    } catch {
+      /* already aborted */
+    }
+  }, budget)
+  timer.unref?.()
+  let detach: (() => void) | undefined
+  const aborted = new Promise<never>((_resolve, reject) => {
+    const fail = (): void => {
+      try {
+        reject(new DOMException('aborted', 'AbortError'))
+      } catch {
+        /* never throws */
+      }
+    }
+    if (controller.signal.aborted) fail()
+    else controller.signal.addEventListener('abort', fail, { once: true })
+  })
+  if (options.signal !== undefined) {
+    if (options.signal.aborted) {
+      clearTimeout(timer)
+      return undefined
+    }
+    const onExternalAbort = (): void => {
+      try {
+        controller.abort()
+      } catch {
+        /* already aborted */
+      }
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true })
+    detach = () => options.signal?.removeEventListener('abort', onExternalAbort)
   }
-  const id = shellConnectionId(payload)
-  return id === undefined ? undefined : normalizeBasePath('/api/i/' + id)
+  try {
+    let payload: unknown
+    try {
+      const response = await Promise.race([
+        fetchLike(origin + SHELL_CONNECTIONS_PATH, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+          signal: controller.signal,
+        }),
+        aborted,
+      ])
+      if (!response.ok) return undefined
+      payload = await Promise.race([response.json(), aborted])
+    } catch {
+      return undefined
+    }
+    const id = shellConnectionId(payload)
+    return id === undefined ? undefined : normalizeBasePath('/api/i/' + id)
+  } finally {
+    clearTimeout(timer)
+    detach?.()
+  }
 }
 
 function basePathFromResources(): string | undefined {
@@ -602,15 +968,186 @@ function basePathFromResources(): string | undefined {
   return undefined
 }
 
+/** Internal mutable session record (the published view is a frozen clone). */
+interface SessionRecord {
+  id: string
+  lane: RuntimeActionLane
+  action: RuntimeActionSessionKind
+  server: string
+  attempt: number
+  state: RuntimeActionSessionState
+  startedAt: number
+  deadlineAt: number
+  settledAt?: number
+  code?: string
+  reason?: RuntimeActionTimeoutReason
+  likely?: RuntimeActionLikelihood
+  actionId?: string
+  outcome?: 'settled' | 'replayed'
+  phase?: RuntimePhase
+  hostState?: RuntimeActionState
+  attemptId?: string
+  /** Join handle of a sent session (undefined after it settles). */
+  promise?: Promise<unknown>
+}
+
+/** One status snapshot worth of host action evidence for one server. */
+interface HostProjection {
+  at?: number
+  actions?: readonly RuntimeActionView[]
+  lastAction?: RuntimeActionView
+}
+
+/** Baseline of the host projection captured when one session is dispatched. */
+interface SessionBaseline {
+  phase?: RuntimePhase
+  connectedAt?: number
+  syncedAt?: number
+  authorizationId?: string
+}
+
+/** One bounded logical request (budget, deadline and abort identity). */
+interface ActiveCall {
+  controller: AbortController
+  reason: RuntimeCallAbortReason
+  aborted: boolean
+  deadlineAt: number
+  timer?: ReturnType<typeof setTimeout>
+  /** Force-settle this logical request (used by deadlines and reset/dispose). */
+  expire?: () => void
+}
+
+/** Options of one client action session. */
+interface StartSessionOptions<T> {
+  server: string
+  lane: RuntimeActionLane
+  action: RuntimeActionSessionKind
+  budgetMs: number
+  attemptId?: string
+  run(context: { actionId: string; attemptId?: string; signal: AbortSignal }): Promise<T>
+}
+
+/**
+ * Validate and project one status row onto the fixed wire fields.
+ *
+ * Core fields are mandatory (an unknown phase is skipped, never rendered). The
+ * additive action fields are validated individually and dropped when malformed
+ * — a bad journal entry must not hide a healthy row — and the action ring is
+ * capped at {@link ACTION_RING_CAP} entries.
+ */
+function projectServerRow(value: unknown): ServerRuntimeView | undefined {
+  if (!isServerRow(value)) return undefined
+  const row = value as ServerRuntimeView
+  const view: Record<string, unknown> = {
+    name: row.name,
+    phase: row.phase,
+    configured: row.configured,
+  }
+  for (const key of ['toolCount', 'attempts', 'maxAttempts', 'nextRetryAt', 'connectedAt', 'syncedAt'] as const) {
+    const raw = row[key]
+    if (isFiniteNumber(raw)) view[key] = raw
+  }
+  if (typeof row.authReason === 'string' && AUTH_REASONS.has(row.authReason)) view.authReason = row.authReason
+  if (row.error !== undefined && isRecord(row.error) && typeof row.error.code === 'string') {
+    view.error = { code: row.error.code }
+  }
+  const authorization = projectAuthorizationView(row.authorization)
+  if (authorization !== undefined) view.authorization = authorization
+  const lastAction = projectActionView(row.lastAction)
+  if (lastAction !== undefined) view.lastAction = lastAction
+  if (Array.isArray(row.actions)) {
+    const ring: RuntimeActionView[] = []
+    // Bound the scan hard before validation; the PUBLISHED ring is capped to
+    // the wire cap after dropping malformed entries.
+    for (const entry of row.actions.slice(0, 64)) {
+      const action = projectActionView(entry)
+      if (action !== undefined) ring.push(action)
+      if (ring.length >= ACTION_RING_CAP) break
+    }
+    view.actions = ring.slice(0, ACTION_RING_CAP)
+  }
+  return view as unknown as ServerRuntimeView
+}
+
+/**
+ * Field-by-field equality of two frozen session views (used by the store to
+ * avoid a redundant publish; the full snapshot comparator lives in view-model).
+ */
+function sessionViewsEqual(a: RuntimeActionSessionView | undefined, b: RuntimeActionSessionView | undefined): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  return (
+    a.id === b.id &&
+    a.lane === b.lane &&
+    a.action === b.action &&
+    a.server === b.server &&
+    a.attempt === b.attempt &&
+    a.state === b.state &&
+    a.startedAt === b.startedAt &&
+    a.deadlineAt === b.deadlineAt &&
+    a.settledAt === b.settledAt &&
+    a.code === b.code &&
+    a.reason === b.reason &&
+    a.likely === b.likely &&
+    a.actionId === b.actionId &&
+    a.outcome === b.outcome &&
+    a.phase === b.phase &&
+    a.hostState === b.hostState &&
+    a.attemptId === b.attemptId
+  )
+}
+
+/** Heuristic reconciliation of a legacy host (no additive journal at all). */
+function guessLikelihood(
+  action: RuntimeActionSessionKind,
+  baseline: SessionBaseline,
+  view: ServerRuntimeView | undefined,
+): RuntimeActionLikelihood | undefined {
+  switch (action) {
+    case 'connect':
+      return view?.phase === 'connected' && baseline.phase !== 'connected' ? 'completed' : undefined
+    case 'disconnect':
+      return view === undefined || view.phase === 'stopped' || view.phase === 'disabled' ? 'completed' : undefined
+    case 'restart': {
+      if (view === undefined) return baseline.phase === undefined ? undefined : 'completed'
+      if (view.phase === 'failed') return undefined
+      if (view.connectedAt !== undefined && (baseline.connectedAt === undefined || view.connectedAt > baseline.connectedAt)) {
+        return 'completed'
+      }
+      if (view.phase === baseline.phase && view.connectedAt === baseline.connectedAt) return 'unchanged'
+      return undefined
+    }
+    case 'authorize':
+      return view?.authorization !== undefined && view.authorization.id !== baseline.authorizationId ? 'completed' : undefined
+    case 'cancel-authorization':
+      return baseline.authorizationId !== undefined && view?.authorization?.id !== baseline.authorizationId
+        ? 'completed'
+        : undefined
+    case 'sign-out':
+      return baseline.authorizationId !== undefined && view?.authorization === undefined ? 'completed' : undefined
+    default:
+      // test/tools/refresh are read-only (or host-reconciled elsewhere): a
+      // status change cannot prove anything, so the outcome stays unknown.
+      return undefined
+  }
+}
+
 /**
  * Create the runtime store. Full refreshes dedupe concurrent runs (exactly one
  * trailing pass); per-server refreshes dedupe per server NAME and merge into the
  * current snapshot without ever joining a full pass. Actions funnel through one
  * POST helper and ALWAYS refresh in `finally` — a refusal can still move host
  * state (a cleanup guard or a conflict is information the panel must show).
+ *
+ * Every outbound request is bounded by a client budget: a budget expiry settles
+ * as `timeout`/unknown and releases the lane. The client ActionSession table is
+ * the single source of the views' pending state and survives a component
+ * unmount (`dispose()` is the fiber-owned teardown).
  */
 export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeStore {
   const fetchLike = options.fetchLike ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args))
+  const budgets: RuntimeBudgets = { ...DEFAULT_BUDGETS, ...options.budgets }
+  const clock = options.now ?? monotonicNow
   let snapshot: RuntimeSnapshot = EMPTY
   /** The full pass in flight, if any (deduped as before). */
   let fullInFlight: Promise<void> | undefined
@@ -620,11 +1157,6 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
   let waitSupported = true
   /** A full refresh asked for while one was in flight: one trailing pass. */
   let trailing = false
-  /**
-   * Per-server passes, deduped per server NAME only. They never join the full
-   * pass and the full pass never joins them: a detail's per-server retry must not
-   * be answered with — or swallowed by — another pass's result.
-   */
   const serverInFlight = new Map<string, Promise<void>>()
   const listeners = new Set<() => void>()
 
@@ -638,31 +1170,31 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
   let hasBase = false
   /** Bases that answered without this plugin's wire envelope: never retried. */
   const deadBases = new Set<string>()
-
-  /**
-   * Prefix recovered by discoverShellBasePath (chamber topology), if any, and
-   * the in-flight probe: concurrent callers JOIN one discovery instead of one of
-   * them failing while the other is still awaiting.
-   */
   let recoveredBase: string | undefined
-  /**
-   * The instance the shell itself named the last time it answered. Once the
-   * shell has spoken, it PINS the candidate set for the rest of the connection
-   * generation: if its service disappears (an older shell unloads, a route
-   * clears) the panel may serve that instance or nothing — never a sniffed or
-   * recovered prefix that could be a DIFFERENT one.
-   */
   let pinnedBase: string | undefined
   let discoveryInFlight: Promise<string | undefined> | undefined
+  /** Abort controller of the pending discovery probe (reset aborts it). */
+  let discoveryAbort: AbortController | undefined
   /** Discoveries attempted for this store; bounded so a dead shell costs two. */
   let discoveryAttempts = 0
   /**
    * Bumped by resetBases. A call that awaited a probe (or a full pass that
-   * awaited a route) across a reset must discard its answer: the previous
-   * connection generation's instance may no longer be the one on screen, and
-   * adopting it would show — and act on — the wrong one.
+   * awaited a route) across a reset must discard its answer.
    */
   let baseGeneration = 0
+
+  /** Client-local sessions: server -> lane -> record. */
+  const sessionRecords = new Map<string, Map<RuntimeActionLane, SessionRecord>>()
+  /** Frozen session table published into the snapshot (undefined while empty). */
+  let sessionTable: RuntimeActionSessions | undefined
+  /** Latest host action evidence per server (reconciliation only). */
+  const hostProjections = new Map<string, HostProjection>()
+  /** Last full-pass chain projection (queue health; full views only). */
+  let latestChain: RuntimeChainView | undefined
+  /** One bounded logical request in flight per entry. */
+  const activeCalls = new Set<ActiveCall>()
+  let disposed = false
+  let detachVisibility: (() => void) | undefined
 
   const candidateBases = (): string[] => {
     const bases: string[] = []
@@ -673,14 +1205,7 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     // root origin (same origin, no instance at all) stay candidates: a sniffed,
     // recovered or remembered prefix that disagrees with the shell could be
     // ANOTHER instance, and serving it would show — and ACT on — the wrong one
-    // (connect/disconnect POSTs included). A live base that stops answering
-    // leaves the panel on root/unavailable until it answers again or the shell
-    // publishes a new value; showing nothing beats showing someone else's state.
-    //
-    // Without a live answer: the freshly sniffed document base first, then a
-    // recovered prefix, then the remembered one, then the root origin. A base
-    // that already answered without this plugin's wire envelope is skipped, so a
-    // dead candidate costs one request instead of one per poll.
+    // (connect/disconnect POSTs included).
     const live = liveInstanceBase()
     if (live !== undefined) {
       pinnedBase = live
@@ -690,9 +1215,6 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
       return bases
     }
     if (pinnedBase !== undefined) {
-      // The shell already named the instance on this page and has now stopped
-      // answering: falling back to a sniffed/recovered/remembered prefix would
-      // risk another instance's data (and its connect/disconnect POSTs).
       add(pinnedBase)
       add('')
       return bases
@@ -725,9 +1247,15 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
       payload = undefined
     }
     if (payload === null || typeof payload !== 'object' || typeof (payload as { ok?: unknown }).ok !== 'boolean') {
-      // Not our wire: a static layer (or a proxy) answered. A 404 here means the
-      // route is simply not mounted at THIS origin, so another base is worth
-      // trying; anything else is reported as-is.
+      // The chamber gateway answers its own upstream deadline with 504 and no
+      // wire envelope. That is an UNKNOWN outcome (the host action may still
+      // run), never a business failure: it feeds the same reconciliation as a
+      // local budget expiry.
+      if (response.status === 504) {
+        throw new RuntimeCallError('timeout', 'runtime route did not answer before the gateway deadline', {
+          status: 504,
+        })
+      }
       const missing = response.status === 404
       const detail =
         (missing ? 'runtime route is not mounted at this origin' : 'runtime route returned no wire envelope') +
@@ -755,16 +1283,7 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     let last: RuntimeCallError | undefined
     let answered: T | undefined
     let delivered = false
-    /**
-     * The connection generation this attempt belongs to. Everything the awaits
-     * below learn describes THAT generation: after a connection/reset the
-     * remembered base, the dead-base cache and the recovered prefix must keep the
-     * new generation's meaning, or a stale answer could re-arm a base the reset
-     * dropped — or mark the NEW live base dead forever, which is exactly the
-     * "panel stays dark" failure the reset exists to prevent.
-     */
     const generation = baseGeneration
-    /** Bases this call itself proved dead: never re-adopted by its own probe. */
     const killedHere = new Set<string>()
     for (const base of candidateBases()) {
       try {
@@ -782,9 +1301,6 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         killedHere.add(base)
         if (generation !== baseGeneration) continue
         deadBases.add(base)
-        // A recovered prefix that stops answering is not evidence that the
-        // instance is gone: the shell may simply have moved on, so drop it and
-        // let the next attempt re-discover (bounded below).
         if (base === recoveredBase) recoveredBase = undefined
       }
     }
@@ -792,27 +1308,26 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     // Every candidate was answered by something that is not this plugin. In the
     // chamber topology the instance prefix is invisible in the document, so ask
     // the shell and retry with the recovered candidate; only route-missing
-    // failures reach here, so no request was ever delivered twice. The budget is
-    // bounded (a page that never reaches the shell cannot spin) and concurrent
-    // callers JOIN the probe in flight. An explicit refresh re-arms it.
-    // A pinned instance never guesses: the shell already named it, and a probe
-    // could only produce a DIFFERENT one.
+    // failures reach here, so no request was ever delivered twice. The probe is
+    // itself bounded (budgets.discovery) and reset aborts it.
     if (
       liveInstanceBase() === undefined &&
       pinnedBase === undefined &&
       (discoveryInFlight !== undefined || discoveryAttempts < MAX_DISCOVERY_ATTEMPTS)
     ) {
-      // Only the caller that actually starts a probe spends budget; callers that
-      // JOIN one must not exhaust it before the shell had a chance to answer —
-      // and a probe already in flight is joined even when the budget is spent.
       if (discoveryInFlight === undefined) discoveryAttempts += 1
-      const probe = discoveryInFlight ?? discoverShellBasePath(options.fetchLike ?? ((...args) => globalThis.fetch(...args)))
-      discoveryInFlight = probe
+      let probe = discoveryInFlight
+      if (probe === undefined) {
+        const controller = new AbortController()
+        discoveryAbort = controller
+        probe = discoverShellBasePath(fetchLike, { budgetMs: budgets.discovery, signal: controller.signal })
+        discoveryInFlight = probe
+      }
       const found = await probe
-      if (discoveryInFlight === probe) discoveryInFlight = undefined
-      // Discard an answer that crossed a reset, and never resurrect a base this
-      // very call proved dead (that would break the one-request-per-dead-base
-      // contract, and a middle layer could turn it into a real double delivery).
+      if (discoveryInFlight === probe) {
+        discoveryInFlight = undefined
+        discoveryAbort = undefined
+      }
       if (generation !== baseGeneration) return call<T>(path, init)
       if (found !== undefined && !killedHere.has(found)) {
         recoveredBase = found
@@ -830,23 +1345,16 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
    * refreshes are fire-and-forget.
    */
   async function refreshAll(refreshOptions?: RuntimeRefreshOptions): Promise<void> {
-    // A pass that crosses a connection/reset describes the PREVIOUS connection
-    // generation: its answer must not be published (the instance on screen may
-    // have changed with it).
     const generation = baseGeneration
     const requestedWait = refreshOptions?.wait ?? 0
     const waitSeconds = waitSupported ? requestedWait : 0
     if (waitSeconds <= 0) {
-      // An immediate pass (mount/action/detail) must never be delayed by a
-      // pending background long-poll: cancel it and let the trailing pass run.
       if (waitAbort !== undefined) {
         waitAbort.abort()
         waitAbort = undefined
       }
     }
     if (fullInFlight !== undefined) {
-      // An action's post-action refresh must not be absorbed by a poll that was
-      // already in flight when the click landed.
       trailing = true
       return fullInFlight
     }
@@ -856,26 +1364,35 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     const path = waitSeconds > 0 ? RUNTIME_STATUS_PATH + '?wait=' + String(waitSeconds) : RUNTIME_STATUS_PATH
     const run = (async () => {
       try {
-        const value = await call<RuntimeStatusView>(path, controller === undefined ? undefined : { signal: controller.signal })
+        const value = await withBudget(
+          requestedWait > 0 ? budgets.wait : budgets.status,
+          (signal) => call<RuntimeStatusView>(path, { signal }),
+          controller?.signal,
+        )
         if (generation !== baseGeneration) return
+        recordProjection(value, true)
         const servers: Record<string, ServerRuntimeView> = {}
         for (const server of value.servers) {
-          if (!isServerRow(server)) continue
-          servers[server.name] = server
+          const row = projectServerRow(server)
+          if (row !== undefined) servers[row.name] = row
         }
         if (requestedWait > 0) waitSupported = value.waited === true
-        publish({ phase: 'ready', at: value.at, servers, host: normalizeHost(value.host, value.at) })
+        publish({
+          phase: 'ready',
+          at: value.at,
+          servers,
+          host: normalizeHost(value.host, value.at),
+          ...(sessionTable === undefined ? {} : { actions: sessionTable }),
+        })
+        applyProjections()
       } catch (error) {
         // A failure learned against the PREVIOUS connection generation must not
         // paint the new one (its bases may be fine). An abort is a deliberate
         // cancellation (immediate refresh/action/reset), never a failure.
         if (generation !== baseGeneration) return
         if (controller?.signal.aborted === true) return
-        // A wait-path failure may mean the route/host does not support wait:
-        // stop offering it and let the caller's backoff + plain GET take over.
         if (requestedWait > 0) waitSupported = false
-        const runtimeError =
-          error instanceof RuntimeCallError ? error : new RuntimeCallError('error', String(error))
+        const runtimeError = error instanceof RuntimeCallError ? error : new RuntimeCallError('error', String(error))
         publish({
           ...snapshot,
           phase: runtimeError.code === 'unavailable' ? 'unavailable' : 'error',
@@ -891,38 +1408,48 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
       if (fullInFlight === run) fullInFlight = undefined
       if (trailing) {
         trailing = false
-        void refreshAll({ silent: true })
+        if (!disposed) void refreshAll({ silent: true })
       }
     }
   }
 
   /**
    * One PER-SERVER pass: the host projects the requested server and the store
-   * merges those entries into the current map (any other entry the host returned
-   * is merged too, never dropped). No loading flip and no failure snapshot: a
-   * failure rejects with its RuntimeCallError and leaves the global snapshot
-   * exactly as it was, so the asking detail can render its own error.
+   * MERGES those entries into the current map. No loading flip and no failure
+   * snapshot: a failure rejects with its RuntimeCallError and leaves the global
+   * snapshot exactly as it was, so the asking detail can render its own error.
+   * The budget is applied by the caller ({@link startSession} or a direct call).
    */
-  async function refreshServer(server: string): Promise<void> {
+  async function refreshServerPass(server: string, signal?: AbortSignal): Promise<void> {
     const running = serverInFlight.get(server)
     if (running !== undefined) return running
-    // Same rule as a full pass: an answer that crossed a connection/reset
-    // describes the instance that was on screen BEFORE it.
     const generation = baseGeneration
     const run = (async () => {
-      const value = await call<RuntimeStatusView>(RUNTIME_STATUS_PATH + '?server=' + encodeURIComponent(server))
+      // The DEDUPED promise must itself be bounded: a caller's budget may fire
+      // first (reset/abandon), but the shared pass must settle so a later caller
+      // never joins a request that already lost its waiter.
+      const value = await withBudget(
+        budgets.status,
+        (innerSignal) =>
+          call<RuntimeStatusView>(RUNTIME_STATUS_PATH + '?server=' + encodeURIComponent(server), {
+            signal: innerSignal,
+          }),
+        signal,
+      )
       if (generation !== baseGeneration) return
+      recordProjection(value, false)
       const servers: Record<string, ServerRuntimeView> = { ...snapshot.servers }
-      for (const entry of value.servers) servers[entry.name] = entry
-      // One server answering does not prove the OTHER entries are fresh: keep the
-      // snapshot's phase/error (the section's stale banner depends on it) unless
-      // the panel was still on its very first load.
+      for (const entry of value.servers) {
+        const row = projectServerRow(entry)
+        if (row !== undefined) servers[row.name] = row
+      }
       publish({
         ...snapshot,
         phase: snapshot.phase === 'loading' ? 'ready' : snapshot.phase,
         at: value.at,
         servers,
       })
+      applyProjections()
     })()
     serverInFlight.set(server, run)
     try {
@@ -933,36 +1460,444 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
   }
 
   /**
-   * Refresh the runtime status. Without server the whole map is replaced and
-   * failures degrade the section; with server only that view is re-pulled and
-   * merged, and a failure rejects (the detail owns the error).
+   * Remember the additive host evidence of one status answer. A per-server view
+   * carries no chain (full views only), so it must not ERASE the chain health
+   * learned by the last full pass.
    */
+  function recordProjection(value: RuntimeStatusView, full: boolean): void {
+    if (full) latestChain = projectChain(value.chain)
+    for (const entry of value.servers) {
+      const row = projectServerRow(entry)
+      if (row === undefined) continue
+      hostProjections.set(row.name, {
+        at: value.at,
+        ...(row.actions === undefined ? {} : { actions: row.actions }),
+        ...(row.lastAction === undefined ? {} : { lastAction: row.lastAction }),
+      })
+    }
+  }
+
+  /**
+   * Upgrade every timed-out mutating session whose exact action id now appears
+   * in the host journal (a later status pass can prove the lost reply). Only an
+   * exact id match patches: an absent/mismatched journal never claims terminal.
+   */
+  function applyProjections(): void {
+    for (const lanes of sessionRecords.values()) {
+      for (const record of lanes.values()) {
+        if (record.state !== 'timed-out') continue
+        if (record.lane !== 'control' && record.lane !== 'oauth') continue
+        const hostAction = hostActionOf(hostProjections.get(record.server), record.actionId ?? record.id)
+        if (hostAction === undefined) continue
+        if (hostAction.state === 'queued' || hostAction.state === 'running') {
+          patchSession(record, { hostState: hostAction.state })
+          continue
+        }
+        patchSession(
+          record,
+          hostAction.state === 'settled'
+            ? {
+                state: 'reconciled',
+                hostState: 'settled',
+                code: hostAction.code,
+                likely: undefined,
+                ...(hostAction.phase === undefined ? {} : { phase: hostAction.phase }),
+              }
+            : {
+                state: 'reconciled',
+                hostState: 'failed',
+                ...(hostAction.code === undefined ? {} : { code: hostAction.code }),
+              },
+        )
+      }
+    }
+  }
+
+  /** Refresh the runtime status (see {@link RuntimeStore.refresh}). */
   async function refresh(refreshOptions?: RuntimeRefreshOptions): Promise<void> {
-    // An EXPLICIT refresh re-arms DISCOVERY — a shell that answered late deserves
-    // another chance — but never the dead-base cache: "a base that answered
-    // without this plugin's wire envelope costs one request, not one per poll" is
-    // a documented contract of the cheap poll path. The full reset (dead bases
-    // included) belongs to connection/reset, where a new connection generation
-    // means the old answers prove nothing.
     if (refreshOptions?.silent !== true) discoveryAttempts = 0
     const server = refreshOptions?.server
     if (typeof server === 'string') return refreshServer(server)
     return refreshAll(refreshOptions)
   }
 
+  /** One per-server pass through the 'refresh' session lane (single-flight). */
+  function refreshServer(server: string): Promise<void> {
+    return startSession<void>({
+      server,
+      lane: 'refresh',
+      action: 'refresh',
+      budgetMs: budgets.status,
+      run: ({ signal }) => refreshServerPass(server, signal),
+    })
+  }
+
+  /** The current host view of one server as a session baseline. */
+  function baselineOf(server: string): SessionBaseline {
+    const view = Object.hasOwn(snapshot.servers, server) ? snapshot.servers[server] : undefined
+    return {
+      phase: view?.phase,
+      connectedAt: view?.connectedAt,
+      syncedAt: view?.syncedAt,
+      authorizationId: view?.authorization?.id,
+    }
+  }
+
+  function sessionRecordOf(server: string, lane: RuntimeActionLane): SessionRecord | undefined {
+    return sessionRecords.get(server)?.get(lane)
+  }
+
+  /** Freeze one mutable record into the published (read-only) view. */
+  function freezeSession(record: SessionRecord): RuntimeActionSessionView {
+    return {
+      id: record.id,
+      lane: record.lane,
+      action: record.action,
+      server: record.server,
+      attempt: record.attempt,
+      state: record.state,
+      startedAt: record.startedAt,
+      deadlineAt: record.deadlineAt,
+      ...(record.settledAt === undefined ? {} : { settledAt: record.settledAt }),
+      ...(record.code === undefined ? {} : { code: record.code }),
+      ...(record.reason === undefined ? {} : { reason: record.reason }),
+      ...(record.likely === undefined ? {} : { likely: record.likely }),
+      ...(record.actionId === undefined ? {} : { actionId: record.actionId }),
+      ...(record.outcome === undefined ? {} : { outcome: record.outcome }),
+      ...(record.phase === undefined ? {} : { phase: record.phase }),
+      ...(record.hostState === undefined ? {} : { hostState: record.hostState }),
+      ...(record.attemptId === undefined ? {} : { attemptId: record.attemptId }),
+    }
+  }
+
+  /** Publish the frozen session table if it actually changed. */
+  function publishSessions(): void {
+    const table: Record<string, ServerActionSessions> = {}
+    let any = false
+    for (const [server, lanes] of sessionRecords) {
+      const row: Partial<Record<RuntimeActionLane, RuntimeActionSessionView>> = {}
+      for (const [lane, record] of lanes) {
+        row[lane] = freezeSession(record)
+        any = true
+      }
+      table[server] = row
+    }
+    const next = any ? (table as RuntimeActionSessions) : undefined
+    const unchanged =
+      (next === undefined && sessionTable === undefined) ||
+      (next !== undefined &&
+        sessionTable !== undefined &&
+        Object.keys(next).length === Object.keys(sessionTable).length &&
+        Object.keys(next).every((server) => {
+          const left = next[server]
+          const right = sessionTable?.[server]
+          if (left === undefined || right === undefined) return left === right
+          const lanes: readonly RuntimeActionLane[] = ['control', 'test', 'oauth', 'tools', 'refresh']
+          return lanes.every((lane) => sessionViewsEqual(left[lane], right[lane]))
+        }))
+    sessionTable = next
+    if (disposed || unchanged) return
+    publish({ ...snapshot, actions: sessionTable })
+  }
+
+  /** Apply one patch to a session record (only while it is still current). */
+  function patchSession(record: SessionRecord, patch: Partial<SessionRecord>): void {
+    if (sessionRecordOf(record.server, record.lane) !== record) return
+    Object.assign(record, patch)
+    if (record.state !== 'sent') record.promise = undefined
+    publishSessions()
+  }
+
+  /** Move one sent session to a terminal state. */
+  function completeSession(record: SessionRecord, patch: Partial<SessionRecord>): void {
+    if (record.state !== 'sent') return
+    patchSession(record, { ...patch, settledAt: clock() })
+  }
+
+  /** Find the host action view whose id matches this session, if any. */
+  function hostActionOf(projection: HostProjection | undefined, actionId: string | undefined): RuntimeActionView | undefined {
+    if (projection === undefined || actionId === undefined) return undefined
+    if (projection.lastAction?.id === actionId) return projection.lastAction
+    return projection.actions?.find((action) => action.id === actionId)
+  }
+
+  /**
+   * Reconcile one timed-out session against ONE per-server status pass: exact
+   * host evidence (the echoed actionId in lastAction/actions) wins; otherwise a
+   * bounded chain/job match marks the session as still running, and a legacy
+   * host (no journal at all) degrades to a relative "likely" hint. The session
+   * never claims a terminal host state from a heuristic.
+   */
+  async function reconcileSession(record: SessionRecord, baseline: SessionBaseline): Promise<void> {
+    if (sessionRecordOf(record.server, record.lane) !== record || record.state !== 'timed-out') return
+    // Full pass first: it carries the scheduler chain and the per-server
+    // `lastAction` echo (and joins the post-action refresh already in flight), so
+    // an exact match can prove the lost reply without a second request. A
+    // failure folds into the snapshot and leaves the session unknown.
+    try {
+      await refreshAll({ silent: true })
+    } catch {
+      /* keep the session unknown */
+    }
+    if (sessionRecordOf(record.server, record.lane) !== record || record.state !== 'timed-out') return
+    // Then the per-server view: only it carries the bounded `actions` ring the
+    // not-reached classification needs.
+    try {
+      await refreshServerPass(record.server)
+    } catch {
+      /* keep the session unknown */
+    }
+    if (sessionRecordOf(record.server, record.lane) !== record || record.state !== 'timed-out') return
+    const projection = hostProjections.get(record.server)
+    const hostAction = hostActionOf(projection, record.actionId ?? record.id)
+    if (hostAction !== undefined) {
+      if (hostAction.state === 'queued' || hostAction.state === 'running') {
+        patchSession(record, { hostState: hostAction.state })
+        return
+      }
+      if (hostAction.state === 'settled') {
+        patchSession(record, {
+          state: 'reconciled',
+          hostState: 'settled',
+          code: hostAction.code,
+          likely: undefined,
+          ...(hostAction.phase === undefined ? {} : { phase: hostAction.phase }),
+        })
+        return
+      }
+      patchSession(record, {
+        state: 'reconciled',
+        hostState: 'failed',
+        ...(hostAction.code === undefined ? {} : { code: hostAction.code }),
+      })
+      return
+    }
+    // Chain health is independent evidence: a running job that carries this
+    // action id means the host is still executing it (never a lost request).
+    const running = latestChain?.running.find(
+      (job) => job.server === record.server && job.actionId === (record.actionId ?? record.id),
+    )
+    if (running !== undefined) {
+      patchSession(record, { hostState: 'running' })
+      return
+    }
+    const journaled = projection !== undefined && (projection.actions !== undefined || projection.lastAction !== undefined)
+    if (journaled) {
+      // A not-full ring carries every action the host journaled for this
+      // server, so an absent id means the request never reached the journal.
+      if (projection?.actions !== undefined && projection.actions.length < ACTION_RING_CAP) {
+        patchSession(record, { likely: 'not-reached' })
+      }
+      return
+    }
+    const likely = guessLikelihood(record.action, baseline, snapshot.servers[record.server])
+    if (likely !== undefined) patchSession(record, { likely })
+  }
+
+  /**
+   * Start one single-flight session. A second dispatch in the same lane joins
+   * the sent session instead of delivering a second request. A manual retry of
+   * a timed-out session reuses its action id so the host can join/replay the
+   * journaled action (at-most-once within the host's bounded journal).
+   */
+  function startSession<T>(request: StartSessionOptions<T>): Promise<T> {
+    const existing = sessionRecordOf(request.server, request.lane)
+    if (existing !== undefined && existing.state === 'sent') {
+      return (existing.promise ?? Promise.resolve(undefined as T)) as Promise<T>
+    }
+    const attempt = (existing?.attempt ?? 0) + 1
+    const reuse =
+      existing !== undefined &&
+      existing.state === 'timed-out' &&
+      existing.action === request.action &&
+      (request.action !== 'cancel-authorization' || existing.attemptId === request.attemptId)
+    const id = reuse && existing !== undefined ? existing.id : mintActionId()
+    const startedAt = clock()
+    const record: SessionRecord = {
+      id,
+      lane: request.lane,
+      action: request.action,
+      server: request.server,
+      attempt,
+      state: 'sent',
+      startedAt,
+      deadlineAt: startedAt + Math.max(1, request.budgetMs),
+      actionId: id,
+      ...(request.attemptId === undefined ? {} : { attemptId: request.attemptId }),
+    }
+    const baseline = baselineOf(request.server)
+    const promise = (async (): Promise<T> => {
+      try {
+        const value = await withBudget(request.budgetMs, (signal) =>
+          request.run({ actionId: id, attemptId: request.attemptId, signal }),
+        )
+        const result = value as { actionId?: unknown; outcome?: unknown; phase?: unknown }
+        completeSession(record, {
+          state: 'settled',
+          actionId:
+            typeof result?.actionId === 'string' && ACTION_ID_PATTERN.test(result.actionId) ? result.actionId : id,
+          ...(result?.outcome === 'settled' || result?.outcome === 'replayed' ? { outcome: result.outcome } : {}),
+          ...(typeof result?.phase === 'string' && HOST_PHASES.has(result.phase)
+            ? { phase: result.phase as RuntimePhase }
+            : {}),
+        })
+        return value
+      } catch (error) {
+        const failure = asRuntimeCallError(error)
+        if (isUnknownOutcome(failure)) {
+          const timeoutReason: RuntimeActionTimeoutReason | undefined =
+            failure.reason === 'budget' || failure.reason === 'reset' || failure.reason === 'dispose'
+              ? failure.reason
+              : undefined
+          completeSession(record, {
+            state: 'timed-out',
+            code: failure.code,
+            ...(timeoutReason === undefined ? {} : { reason: timeoutReason }),
+          })
+          // Only mutating server actions have a host-side outcome worth
+          // reconciling; a read-only lane (test/tools/refresh) can be retried.
+          if (request.lane === 'control' || request.lane === 'oauth') {
+            void reconcileSession(record, baseline)
+          }
+        } else {
+          completeSession(record, { state: 'failed', code: failure.code })
+        }
+        throw error
+      }
+    })()
+    record.promise = promise
+    let lanes = sessionRecords.get(request.server)
+    if (lanes === undefined) {
+      lanes = new Map()
+      sessionRecords.set(request.server, lanes)
+    }
+    lanes.set(request.lane, record)
+    publishSessions()
+    if (record.state !== 'sent') record.promise = undefined
+    return promise
+  }
+
+  /** One bounded logical request: race the work against the local deadline. */
+  async function withBudget<T>(
+    budgetMs: number,
+    run: (signal: AbortSignal) => Promise<T>,
+    external?: AbortSignal,
+  ): Promise<T> {
+    const budget = Math.max(1, Math.floor(budgetMs))
+    const call_: ActiveCall = {
+      controller: new AbortController(),
+      reason: 'budget',
+      aborted: false,
+      deadlineAt: clock() + budget,
+    }
+    activeCalls.add(call_)
+    let settled = false
+    let detachExternal: (() => void) | undefined
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        const finish = (complete: () => void): void => {
+          if (settled) return
+          settled = true
+          if (call_.timer !== undefined) clearTimeout(call_.timer)
+          complete()
+        }
+        const expire = (): void => {
+          finish(() => {
+            abortActive(call_, call_.reason)
+            reject(new RuntimeCallError('timeout', TIMEOUT_MESSAGE, { status: 504, reason: call_.reason }))
+          })
+        }
+        call_.expire = expire
+        call_.timer = setTimeout(expire, budget)
+        call_.timer.unref?.()
+        if (external !== undefined) {
+          const onExternalAbort = (): void => {
+            abortActive(call_, 'wait-superseded')
+            expire()
+          }
+          if (external.aborted) onExternalAbort()
+          else {
+            external.addEventListener('abort', onExternalAbort, { once: true })
+            detachExternal = () => external.removeEventListener('abort', onExternalAbort)
+          }
+        }
+        run(call_.controller.signal).then(
+          (value) => finish(() => resolve(value)),
+          (error: unknown) =>
+            finish(() => {
+              if (call_.aborted) {
+                reject(new RuntimeCallError('timeout', TIMEOUT_MESSAGE, { status: 504, reason: call_.reason }))
+              } else {
+                reject(error)
+              }
+            }),
+        )
+      })
+    } finally {
+      activeCalls.delete(call_)
+      detachExternal?.()
+      if (call_.timer !== undefined) clearTimeout(call_.timer)
+    }
+  }
+
+  /** Abort one bounded call (budget expiry, reset or dispose). */
+  function abortActive(call_: ActiveCall, reason: RuntimeCallAbortReason): void {
+    if (call_.aborted) return
+    call_.aborted = true
+    call_.reason = reason
+    try {
+      call_.controller.abort()
+    } catch {
+      /* already aborted */
+    }
+  }
+
+  /** Fire every deadline that elapsed while a hidden tab throttled its timers. */
+  function sweepDeadlines(): void {
+    const at = clock()
+    for (const call_ of [...activeCalls]) {
+      if (at >= call_.deadlineAt) call_.expire?.()
+    }
+  }
+
+  // Hidden-tab timer throttling must not stretch a budget: re-check every
+  // deadline when the page becomes visible again. Bounded to the store's life.
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const listener = (): void => {
+      if (document.visibilityState === 'visible') sweepDeadlines()
+    }
+    document.addEventListener('visibilitychange', listener)
+    detachVisibility = () => document.removeEventListener('visibilitychange', listener)
+  }
+
+  /**
+   * The ONE action funnel: POST the action body (with the client idempotency
+   * key), then refresh silently in `finally` (a fixed refusal can still change
+   * host state — e.g. the cleanup guard or an attempt teardown). The POST itself
+   * is never re-delivered: call() only falls through on an origin-level
+   * route-missing 404.
+   */
+  async function callAction<T>(body: RuntimeActionRequest, actionId: string, signal: AbortSignal): Promise<T> {
+    try {
+      return await call<T>(RUNTIME_ACTION_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...body, actionId }),
+        signal,
+      })
+    } finally {
+      if (!disposed) void refresh({ silent: true })
+    }
+  }
+
   /** Drop every remembered base and re-arm discovery (see RuntimeStore.resetBases). */
   function resetBases(): void {
     baseGeneration += 1
     discoveryInFlight = undefined
-    // A pass from the previous generation would return without publishing, so a
-    // caller joining it would see neither a request nor a fresh snapshot (and a
-    // request that never settles would hold the panel on loading forever). The
-    // passes' own finally blocks use identity checks, so they cannot clear the
-    // fresh ones.
+    discoveryAbort?.abort()
+    discoveryAbort = undefined
     waitAbort?.abort()
     waitAbort = undefined
-    // A new connection generation may support wait again (a host/route upgrade,
-    // or a transient proxy failure that has since cleared).
     waitSupported = true
     serverInFlight.clear()
     fullInFlight = undefined
@@ -972,24 +1907,56 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     discoveryAttempts = 0
     hasBase = false
     basePath = undefined
+    hostProjections.clear()
+    latestChain = undefined
+    // Every in-flight request belongs to the previous connection generation:
+    // abort it AND force-settle the caller (a request may ignore its signal).
+    for (const call_ of [...activeCalls]) {
+      abortActive(call_, 'reset')
+      call_.expire?.()
+    }
+    for (const lanes of sessionRecords.values()) {
+      for (const record of lanes.values()) {
+        if (record.state === 'sent') {
+          completeSession(record, { state: 'timed-out', code: 'timeout', reason: 'reset' })
+        }
+      }
+    }
   }
 
-  /**
-   * The ONE action funnel: POST the action body, then refresh silently in
-   * finally (a fixed refusal can still change host state — e.g. the cleanup
-   * guard or an attempt teardown). The POST itself is never re-delivered: call()
-   * only falls through on an origin-level route-missing 404.
-   */
-  async function callAction<T>(body: RuntimeActionRequest): Promise<T> {
-    try {
-      return await call<T>(RUNTIME_ACTION_PATH, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-    } finally {
-      void refresh({ silent: true })
+  /** Fiber-owned teardown: abort in-flight work, clear timers and listeners. */
+  function dispose(): void {
+    if (disposed) return
+    disposed = true
+    for (const call_ of [...activeCalls]) {
+      abortActive(call_, 'dispose')
+      call_.expire?.()
     }
+    activeCalls.clear()
+    for (const lanes of sessionRecords.values()) {
+      for (const record of lanes.values()) {
+        if (record.state === 'sent') {
+          record.state = 'timed-out'
+          record.reason = 'dispose'
+          record.promise = undefined
+        }
+      }
+    }
+    sessionRecords.clear()
+    sessionTable = undefined
+    hostProjections.clear()
+    latestChain = undefined
+    waitAbort?.abort()
+    waitAbort = undefined
+    discoveryInFlight = undefined
+    discoveryAbort?.abort()
+    discoveryAbort = undefined
+    detachVisibility?.()
+    detachVisibility = undefined
+    // The fiber is being torn down: drop the terminal session table from the
+    // snapshot without notifying (the listeners are released below).
+    snapshot = { ...snapshot, actions: undefined }
+    listeners.clear()
   }
 
   return {
@@ -1000,37 +1967,82 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     },
     refresh,
     resetBases,
+    dispose,
     act(name, action) {
-      return callAction<RuntimeActionResult>({ action, server: name })
+      return startSession<RuntimeActionResult>({
+        server: name,
+        lane: 'control',
+        action,
+        budgetMs: budgets.action,
+        run: ({ actionId, signal }) =>
+          callAction<RuntimeActionResult>({ action, server: name }, actionId, signal),
+      })
     },
     test(name, probe) {
-      return callAction<RuntimeTestResult>({
-        action: 'test',
+      return startSession<RuntimeTestResult>({
         server: name,
-        ...(probe === undefined ? {} : { probe }),
+        lane: 'test',
+        action: 'test',
+        budgetMs: budgets.test,
+        run: ({ actionId, signal }) =>
+          callAction<RuntimeTestResult>(
+            { action: 'test', server: name, ...(probe === undefined ? {} : { probe }) },
+            actionId,
+            signal,
+          ),
       })
     },
     authorize(name) {
-      // The host answers the attempt view (with the authorization URL while
-      // waiting-browser) or the fixed oauth-unavailable refusal when the
-      // composition cannot authorize.
-      return callAction<RuntimeAuthorizeResult>({ action: 'authorize', server: name })
+      return startSession<RuntimeAuthorizeResult>({
+        server: name,
+        lane: 'oauth',
+        action: 'authorize',
+        budgetMs: budgets.authorize,
+        run: ({ actionId, signal }) =>
+          callAction<RuntimeAuthorizeResult>({ action: 'authorize', server: name }, actionId, signal),
+      })
     },
     cancelAuthorization(name, attemptId) {
-      return callAction<RuntimeActionResult>({ action: 'cancel-authorization', server: name, attemptId })
+      return startSession<RuntimeActionResult>({
+        server: name,
+        lane: 'oauth',
+        action: 'cancel-authorization',
+        attemptId,
+        budgetMs: budgets.action,
+        run: ({ actionId, attemptId: cancelId, signal }) =>
+          callAction<RuntimeActionResult>(
+            { action: 'cancel-authorization', server: name, attemptId: cancelId as string },
+            actionId,
+            signal,
+          ),
+      })
     },
     signOut(name) {
-      return callAction<RuntimeActionResult>({ action: 'sign-out', server: name })
+      return startSession<RuntimeActionResult>({
+        server: name,
+        lane: 'oauth',
+        action: 'sign-out',
+        budgetMs: budgets.action,
+        run: ({ actionId, signal }) =>
+          callAction<RuntimeActionResult>({ action: 'sign-out', server: name }, actionId, signal),
+      })
     },
     tools(name) {
-      return call<ToolListView>(RUNTIME_TOOLS_PATH + '?server=' + encodeURIComponent(name))
+      return startSession<ToolListView>({
+        server: name,
+        lane: 'tools',
+        action: 'tools',
+        budgetMs: budgets.tools,
+        run: ({ signal }) =>
+          call<ToolListView>(RUNTIME_TOOLS_PATH + '?server=' + encodeURIComponent(name), { signal }),
+      })
     },
     onCredentialRecordUpdated(key) {
       if (typeof key !== 'string' || !key.startsWith(MCP_CLIENT_KEY_PREFIX)) return
       // No key -> server map exists in the browser (the host key is a hash): one
-      // full silent pass is the cheap, total refresh; the store's in-flight
-      // dedupe coalesces a burst of record updates.
-      void refresh({ silent: true })
+      // full silent pass is the cheap, total refresh; the in-flight dedupe
+      // coalesces a burst of record updates.
+      if (!disposed) void refresh({ silent: true })
     },
   }
 }
