@@ -207,7 +207,7 @@ describe('upstream status -> runtime phase', () => {
       instance.resolveReady({ state: 'connected', toolCount: 0, connectedAt: 1 })
       await waitFor(() => viewOf(b.manager, 'fix').phase === 'connected', 'connected projection')
       const full: RuntimeStatusView = b.manager.runtimeStatus()
-      // Additive chain health is a full-view-only field (0.3.0 wire).
+      // Additive chain health is a full-view-only field (0.2.8 wire).
       expect(Object.keys(full)).toEqual(['v', 'at', 'servers', 'chain'])
       expect(full.chain).toMatchObject({ queued: 0, running: [], blocked: false })
       const filtered = b.manager.runtimeStatus('fix')

@@ -36,7 +36,7 @@
  * - dispose() — abort every in-flight request, clear the deadline timers and
  *   drop the visibility listener (fiber-owned plugin unload).
  *
- * Liveness contract (0.3.0+): every outbound request is bounded by a client
+ * Liveness contract (0.2.8+): every outbound request is bounded by a client
  * budget (RuntimeStoreOptions.budgets, injectable for tests) and carries a
  * per-request AbortController. A budget expiry settles as the fixed timeout
  * identity — "outcome unknown", never a business failure — and the views derive

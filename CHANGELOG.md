@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
-## [0.3.0] - 2026-12-03
+## [0.2.8] - 2026-12-04
 
 Runtime action liveness: every action is bounded end to end, one server's
 wedged teardown can no longer block another server's actions, and a lost action

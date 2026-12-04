@@ -2,7 +2,7 @@
  * Manager liveness / scheduler / action-journal fault-injection suite (host lane).
  *
  * Turns the systemic-audit probes (H1–H7, H2b, H5b, N0) into permanent specs for
- * the 0.3.0 bounded-teardown + journal + per-server-lane design:
+ * the 0.2.8 bounded-teardown + journal + per-server-lane design:
  * - every seam is budgeted, so a wedged await lets the lane advance (never a
  *   permanent pending action) and converts to failed{cleanup} when unconfirmed;
  * - a per-server lane keeps one server's wedge away from another server's

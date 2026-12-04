@@ -315,7 +315,7 @@ breaking a child's creation.
 | `tests/fixture/{mcp-fixture-server.mjs,oauth-auth-server.mjs}` | spawnable real MCP stdio fixture (add/greet/fail/image/crash/admin.reset/dyn_add/env_probe; instructions, one resource and one URI TEMPLATE; the unused oversized/no-resources experiment switches were removed) and the in-process fake OAuth authorization server |
 | `tests/tools.spec.ts`, `tests/host/*.spec.ts` | 20 host suites + `tests/tools.spec.ts`; browser half 21 client suites; 3 acceptance suites; `tests/delegation.spec.ts` — repo total **947 tests / 46 files** |
 
-Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green at `0.3.0` on the merged working tree (2026-12-04, unreleased): **46 spec files / 947 tests**, coverage statements/lines **93.15 %**, branches **86.31–86.32 %**, functions **89.90 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/0.3.0/check.log` (EXIT 0), `.scratch/exec/0.3.0/verify-gen.log` (`verify-generation 0.2.3-alpha.2` PASS, no `--pin`) and `.scratch/exec/0.3.0/smoke.log` (alpha.2 M0 live smoke PASS). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract.
+Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green at `0.2.8` on the merged working tree (2026-12-04, unreleased): **46 spec files / 947 tests**, coverage statements/lines **93.15 %**, branches **86.31–86.32 %**, functions **89.90 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/0.2.8/check.log` (EXIT 0), `.scratch/exec/0.2.8/verify-gen.log` (`verify-generation 0.2.3-alpha.2` PASS, no `--pin`) and `.scratch/exec/0.2.8/smoke.log` (alpha.2 M0 live smoke PASS). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract.
 
 **Deleted by this line:** `src/server.ts`, `src/transport.ts`, `src/server-context.ts`, `src/tools.ts` (the plugin's own connection layer) and `src/client/nav-icon.ts` (the retired DOM patch). The host half no longer owns a transport, a definition builder or a resource-provider registrar of its own.
 
@@ -904,7 +904,7 @@ written — through the platform's own seams rather than a new channel:
 
 ### (g) Landed architecture A (0.2.6 line, extended at 0.2.7)
 
-**Status: LANDED at `0.2.6`; 0.2.7 adds the read-only official-plane ledger (Host MCP tab), long-poll status refresh and probe diagnostics; 0.3.0 adds runtime action liveness (§5(h)).** This section is the authoritative
+**Status: LANDED at `0.2.6`; 0.2.7 adds the read-only official-plane ledger (Host MCP tab), long-poll status refresh and probe diagnostics; 0.2.8 adds runtime action liveness (§5(h)).** This section is the authoritative
 description of the shipped architecture; §4 and §5(c) describe its runtime
 consequences, and §5 lists the module inventory. User-facing limitations:
 `docs/acceptance.md` §"Known limitations".

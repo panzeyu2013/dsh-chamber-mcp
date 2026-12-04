@@ -563,7 +563,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   }
 
   // ---------------------------------------------------------------------------
-  // Scheduler + action journal + seam budgets (0.3.0 B/C1/C2)
+  // Scheduler + action journal + seam budgets (0.2.8 B/C1/C2)
   // ---------------------------------------------------------------------------
 
   /** One job's scheduling metadata (supplied by an action method or a reconcile intent). */

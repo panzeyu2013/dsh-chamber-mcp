@@ -7,7 +7,7 @@ and the UI review that followed (E7); re-based again on 0.2.6 by the single-line
 generation move to dsh **0.2.3-alpha.2** and the architecture-A landing
 (connection layer retired into the official `McpClientHost` instance), and on
 0.2.7 by the read-only official-plane ledger/long-poll/probe diagnostics
-(E14–E15; §Known limitations), and on 0.3.0 by runtime action liveness (client
+(E14–E15; §Known limitations), and on 0.2.8 by runtime action liveness (client
 budgets/ActionSession, host lanes/seams/journal, additive wire; §Known
 limitations). Each row: requirement → how we prove it (smoke / unit / E2E) →
 evidence location.
@@ -323,7 +323,7 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   formatting are the mounted client's; the plugin only titles the transcript row
   ("Load tools") and parses the catalog for the registered-tools notice.
 
-- **Action liveness (0.3.0, unreleased).** Every runtime action has a client budget
+- **Action liveness (0.2.8, unreleased).** Every runtime action has a client budget
   and a host reply budget; a reply timeout answers `504 {code:'timeout'}` while
   the action may still run (an uncancellable teardown is never aborted), and the
   browser renders it as an unknown outcome with a manual retry (never automatic;
@@ -348,28 +348,28 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   reply deadline (a fixed 504 renders the shipped generic failure), so reload
   the page after upgrading.
 
-## Gate evidence (0.3.0)
+## Gate evidence (0.2.8)
 
 - `npm run check` (typecheck → test:coverage → build → verify:package) on the
-  merged 0.3.0 tree: **46 files / 947 tests passed**; coverage 93.15 statements
+  merged 0.2.8 tree: **46 files / 947 tests passed**; coverage 93.15 statements
   / 86.31–86.32 branches / 89.90 functions / 93.15 lines (thresholds 93/85/86/93);
   `verify:package` PASS (69 tarball entries, including the new package-icon
   contract on the packed bytes); build determinism 64 files. Evidence:
-  `.scratch/exec/0.3.0/check.log` (EXIT 0).
+  `.scratch/exec/0.2.8/check.log` (EXIT 0).
 - `node scripts/verify-generation.mjs 0.2.3-alpha.2`: PASS (28 pinned
   `@deepseek-ai/dsh-*` deps; src + tests compile against the declared line).
-  Evidence: `.scratch/exec/0.3.0/verify-gen.log`.
-- `release-notes.mjs 0.3.0` composes the dated section; workflow action-pin
-  verification PASS (`.scratch/exec/0.3.0/action-pins.log`).
+  Evidence: `.scratch/exec/0.2.8/verify-gen.log`.
+- `release-notes.mjs 0.2.8` composes the dated section; workflow action-pin
+  verification PASS (`.scratch/exec/0.2.8/action-pins.log`).
 - `npm run test:smoke` with `DSH_ANCHOR_CLI` on the `dsh@0.2.3-alpha.2` CLI at
   `.scratch/exec/dsh-a2`: EXIT 0. M0 lists the configured fixture server's two
   tools before and after a Host-side restart and drives the workspace gate flips;
   M1 records `R3-live-capture: not-captured` (the documented headless
   limitation, no UI surface claim); M0 also fails the run when the installed
   inventory row carries no SVG package-icon data URL. Evidence:
-  `.scratch/exec/0.3.0/smoke.log`.
+  `.scratch/exec/0.2.8/smoke.log`.
 - **Real-browser pass.** The behavioural 18/18 run was recorded on 2026-12-03
-  on the pre-merge 0.3.0 bytes (`tgz 44af3924…`, `lib/client.js 110c6c5b…`):
+  on the pre-merge 0.2.8 bytes (`tgz 44af3924…`, `lib/client.js 110c6c5b…`):
   Chrome for Testing 159 / Playwright 1.65 against a scratch
   `dsh@0.2.3-alpha.2` instance — Settings → MCP renders the fixture row, Test
   reports 8 tools, a normal Restart clears the disabled button in 57 ms and the
@@ -388,11 +388,11 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   the bundle-detail header draw the package icon at 36 px and the plugin row at
   30 px in light and dark themes, with no `[data-package-meta-error]`
   diagnostic (7 steps / 4 icon checks; evidence
-  `.scratch/browser-pass-0.3.0/`). Tagging, pushing and publishing remain
+  `.scratch/browser-pass-0.2.8/`). Tagging, pushing and publishing remain
   maintainer actions. `0.2.3-alpha.3` remains an
   out-of-line anchor decision: **live smoke PASS** (M0/M1 identical to the
   alpha.2 baseline) and an action-route probe PASS (`restart` 200/13ms, replay
-  3ms) on the current 0.3.0 build, while `verify-generation 0.2.3-alpha.3`
+  3ms) on the current 0.2.8 build, while `verify-generation 0.2.3-alpha.3`
   **FAILs** (ERESOLVE on the dev pin; after framework pins, `dsh-tools@alpha.3`
   removed `ToolRegistrationOptions`, breaking `src/facade.ts` plus four test
   shims). Do not widen the declared line without a source/test migration; keep

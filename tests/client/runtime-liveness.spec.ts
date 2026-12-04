@@ -1,5 +1,5 @@
 /**
- * Client liveness tests (0.3.0 A/C1): every outbound request is bounded, a
+ * Client liveness tests (0.2.8 A/C1): every outbound request is bounded, a
  * budget/504 settles as UNKNOWN (never a business failure), the lane is
  * released for a manual retry, reset/dispose force-settle in-flight work, and
  * the host action journal (actionId/lastAction/actions) is consumed for exact
