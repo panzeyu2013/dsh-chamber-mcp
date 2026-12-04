@@ -18,6 +18,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -35,6 +36,14 @@ if (lockRoot?.version !== pkg.version || lockRoot?.name !== pkg.name) {
   throw new Error(
     'package.json ' + pkg.name + '@' + pkg.version + ' != package-lock root '
     + String(lockRoot?.name) + '@' + String(lockRoot?.version) + ' — regenerate the lockfile',
+  )
+}
+// The lock's TOP-LEVEL version is a second copy of the same field; nothing else
+// reads it, so a hand bump that only edits packages[""] would still pass every
+// gate while shipping a lock that claims another version.
+if (lock.version !== pkg.version) {
+  throw new Error(
+    'package.json ' + pkg.version + ' != package-lock top-level version ' + String(lock.version),
   )
 }
 // The lock's root block must describe the SAME surface as the manifest. Name and
@@ -108,6 +117,9 @@ if (banned.length > 0) throw new Error(`tarball leaks non-publish paths: ${banne
 for (const required of ['lib/index.js', 'lib/client.js', 'cordis.patch.yml', 'LICENSE', 'README.md', 'package.json']) {
   if (!listing.includes(required)) throw new Error(`tarball missing required entry: ${required}`)
 }
+for (const required of ['icon.svg']) {
+   if (!listing.includes(required)) throw new Error(`tarball missing required entry: ${required}`)
+}
 if (!listing.some((l) => l.startsWith('lib/types/'))) throw new Error('tarball missing lib/types declarations')
 // Every compiled module/declaration must map to a CURRENT src file: tsc only
 // adds files, so without this a removed source keeps shipping its last build
@@ -134,6 +146,33 @@ mkdirSync(extractDir, { recursive: true })
 // npm tarballs root everything under `package/`; strip it so the consumer
 // resolves the module from the directory named after the package.
 run('tar', ['-xzf', join(scratch, 'dist', tgzName), '-C', extractDir, '--strip-components=1'], root)
+// 2b. package icon: app-boot's iconOf() reads package.json.icon (a relative
+// path inside the package), converts the bytes to a data URL and the Plugins
+// page renders it as an <img>. A parse failure there is a SILENT fallback to
+// the default artwork, so every constraint is asserted here on the packed
+// bytes instead of being discovered in the browser.
+if (pkg.icon !== 'icon.svg') {
+  throw new Error(`package.json icon must be icon.svg, found ${String(pkg.icon)}`)
+}
+const iconFile = join(extractDir, 'icon.svg')
+if (!existsSync(iconFile)) throw new Error('tarball missing icon.svg')
+const iconBytes = readFileSync(iconFile)
+if (iconBytes.length > 256 * 1024) throw new Error(`icon.svg exceeds 256 KiB (${iconBytes.length} bytes)`)
+const iconText = iconBytes.toString('utf8').trimStart()
+if (!/^<svg[\s>]/.test(iconText)) throw new Error('icon.svg must begin with the <svg> root element')
+if (!/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/.test(iconText)) {
+  throw new Error('icon.svg is missing the SVG xmlns attribute — an <img> load would fail and fall back to the default artwork')
+}
+if (!/viewBox="0 0 24 24"/.test(iconText)) throw new Error('icon.svg viewBox must stay on the shared 24-unit canvas')
+const iconPaths = [...iconText.matchAll(/<path d="([^"]+)"/g)].map((m) => m[1])
+const plugPaths = ['M12 22v-5', 'M9 8V2', 'M15 8V2', 'M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z']
+if (iconPaths.join('|') !== plugPaths.join('|')) {
+  throw new Error('icon.svg paths drifted from the plugin plug mark in src/client/tool-card/icon.tsx')
+}
+if (/<script|<style|<image|<foreignObject/i.test(iconText)) {
+  throw new Error('icon.svg must stay self-contained (no script/style/image/foreignObject)')
+}
+console.log(`package icon OK (${iconBytes.length} bytes, ${iconPaths.length} paths)`)
 const consumerDir = join(scratch, 'consumer')
 const consumer = join(consumerDir, 'consumer.ts')
 writeFileSync(consumer, `// Consumer-surface typecheck against the packed artifact.

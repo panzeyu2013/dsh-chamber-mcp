@@ -443,7 +443,8 @@ export const css = `
    head with a 16px leading box (14px glyphs) and a 6px gap, the same 13px
    secondary title, the shipped 2x2 caption separator, and the same 141px
    code-block body the system-prompt and injected-context rows expand into.
-   Only the glyph is this plugin's own mark: dsh ships no MCP icon. */
+   The glyph is Lucide's "plug" adapted for this plugin (ISC — see LICENSE):
+   dsh ships no MCP icon of its own. */
 
 .mcpScope_injectionRoot {
   display: flex;

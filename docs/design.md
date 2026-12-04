@@ -26,6 +26,9 @@ package.json           main lib/index.js; exports: "." | "./client" | "./cordis.
                        "dsh": { "bundle": { "patch": "./cordis.patch.yml" },
                                  "client": { "inject": [...], "platform": "web" } }
 cordis.patch.yml       - insert: - id: mcp-scope, name: dsh-chamber-mcp
+icon.svg               package artwork: manifest "icon" -> app-boot iconOf() ->
+                       data-URL <img> in the Plugins page (relative path inside
+                       the package, SVG/PNG/JPEG/WebP, <= 256 KiB; see §9.5)
 src/index.ts           HOST half entry: plugin shape + manager/routes/reconcile wiring
 src/{manager,server-fiber,facade,host-config,upstream,oauth-authorization}.ts
                        HOST half runtime (see §5 files): bridge manager, per-
@@ -1486,7 +1489,7 @@ migration first (`.scratch/verify/alpha3/report.md`).
 | `src/client/styles.ts` | style seat: the plugin's stylesheet, its class-name map, and the `data-plugin-css` tag mount (§9) |
 | `src/client/workspaces.ts` | minimal workspace-row narrowing (typed items) |
 | `src/client/tool-card/{names,icon,row,view,register}.ts(x)` | transcript lane: MCP tool identity from the session's request header (including the on-demand loader marker and lossy-name detection), the keyed tool view and its registration lifecycle, plus the official icon-seat glyph (§6, §5(f), §9.4) |
-| `tests/client/{controller,locales,styles,section-render,section-editor,section-repaint,tool-card,tool-register,import,runtime,runtime-host,host-list,injection,injection-row,draft,view-model,apply}.spec.ts(x)` | browser-half vitest suites (17 files; the section suites cover list/detail/workspaces/editor, document-status transitions, optimistic rollback, queue ordering, draft restore, focus, the OAuth/catalog wire-v2 views, the read-only Host ledger and the real browser-entry registration incl. the icon seat) |
+| `tests/client/{controller,locales,styles,section-render,section-editor,section-repaint,tool-card,tool-register,import,runtime,runtime-host,host-list,injection,injection-row,draft,view-model,apply,icon-asset}.spec.ts(x)` | browser-half vitest suites (18 files; the section suites cover list/detail/workspaces/editor, document-status transitions, optimistic rollback, queue ordering, draft restore, focus, the OAuth/catalog wire-v2 views, the read-only Host ledger and the real browser-entry registration incl. the icon seat) |
 | `tests/acceptance/{store,host-route,section}.acceptance.spec.ts(x)` | component/route acceptance suites; `host-route` keeps only the real-manager projection (the route matrix is in `routes.spec.ts`), and copy/style invariants live in their owner suites (`locales.spec.ts` / `styles.spec.tsx`) |
 | `src/client/injection.ts` (contract) + `tests/client/injection.spec.ts` | see §5(f) for the notice and §6 for the lane |
 
@@ -1571,8 +1574,9 @@ The strings are the en dictionary (`src/client/locales.ts`: `injection.title` =
 summary line and used per source disclosure, `injection.catalog` =
 `{name} · {count} catalog tools` for an on-demand source, `injection.catalogTitle`
 for its disclosure and `injection.omitted` for names past the cap); the
-plug and chevron are the plugin's own inline glyphs (`tool-card/icon.tsx`, the
-chevron is the shipped `IconChevronDownOutline14` geometry). Rules lane
+plug and chevron are the plugin's inline glyphs (`tool-card/icon.tsx`; the plug
+is adapted from Lucide `plug` (ISC — see LICENSE), the chevron is the shipped
+`IconChevronDownOutline14` geometry). Rules lane
 derives, each traceable to source:
 
 - **One Context per `request/header`.** `match()` answers every `request/header`
@@ -1881,6 +1885,24 @@ nav seed are DELETED. Measured on the real shell, the row is
 `button > span.navIcon > svg` + `span.navLabel` while the patch required a
 first-child svg, so the patch was a no-op — the official seat is what actually
 paints the plug.
+
+### 9.5 Package artwork (the app-boot manifest icon)
+
+The Plugins page does not read the style seat: it renders the package's
+`icon` from `package.json` (or an exported `<specifier>/icon`) through
+app-boot's `iconOf()`, which admits only a RELATIVE path inside the package,
+a regular file, SVG/PNG/JPEG/WebP, at most 256 KiB, and hands the browser a
+`data:<media>;base64` URL. This package ships `icon.svg` on the same 24-unit
+canvas as the inline plug mark and declares it in `"icon"` and `files`.
+Two constraints are load-bearing: an `<img>`-loaded SVG has no CSS context,
+so the file carries a fixed ink gradient instead of `currentColor`; and it
+must keep `xmlns` (with `gradientUnits="userSpaceOnUse"`), or the browser's
+error handler silently falls back to the default artwork — the very state
+the icon exists to end. Consumers are the bundle card (36 px), its plugin row
+(30 px) and the detail header (36 px). `tests/client/icon-asset.spec.ts`
+renders `McpPlugIcon` and asserts its four paths equal the shipped file's, so
+the two copies cannot drift; a declared-but-unreadable icon surfaces as a
+`meta.error` diagnostic plus the default artwork.
 
 ## 10. Settings UI layout reference
 

@@ -147,6 +147,14 @@ step('plugin-inventory after install')
 const inv1 = await inst.rpc('pluginInventory/list', {})
 const row = inv1.entries.find((e) => e.moduleName === PKG_NAME)
 say(`row: ${JSON.stringify(row)}`)
+// The package icon rides the same inventory row: app-boot turns package.json
+// icon into a data URL. A missing/torn icon is a silent default-artwork
+// fallback in the Plugins page, so the live smoke fails on it instead.
+const packageIcon = row?.meta?.icon
+if (typeof packageIcon !== 'string' || !packageIcon.startsWith('data:image/svg+xml;base64,')) {
+  throw new Error(`plugin inventory row carries no SVG icon data URL: ${String(packageIcon)}`)
+}
+say(`package icon: ${packageIcon.slice(0, 56)}… (${packageIcon.length} chars)`)
 
 step('settings describe: mcp-scope namespace')
 const s1 = await inst.rpc('settings/describe')

@@ -18,7 +18,8 @@ self-hosted live-smoke lane is reachable.
 4. `npm run build` — host ESM + client bundle + d.ts
 5. `npm run verify:package` — packs the artifact and asserts:
    - tarball asserts the required entries (`lib/index.js`, `lib/client.js`,
-     `lib/types/**`, `cordis.patch.yml`, `LICENSE`, `README.md`, `package.json`)
+     `lib/types/**`, `cordis.patch.yml`, `LICENSE`, `README.md`, `package.json`,
+     `icon.svg`)
      and rejects `src|tests|.smoke|scripts|docs|.github` paths;
    - a consumer typecheck passes against the **packed** artifact for both
      entry points (`dsh-chamber-mcp` and `dsh-chamber-mcp/client`);
@@ -36,8 +37,10 @@ currently dsh 0.2.3-alpha.2) is available as `workflow_dispatch` on a
 self-hosted runner tagged `dsh-smoke` (see §Smoke). `DSH_SMOKE_ANCHORS` is a
 REQUIRED repository variable for that job: a comma-separated list of anchor CLI
 paths inside the declared peer range. An empty value fails the job; the
-driver's built-in default anchor is the chamber gateway CLI, which is outside
-`^0.2.3-alpha.2` and is refused by the driver's own range gate. The job never
+driver's built-in default anchor is the chamber gateway CLI (currently
+0.2.3-alpha.3, which DOES satisfy `^0.2.3-alpha.2`), so the range gate alone no
+longer excludes it: the declared-line run must name the alpha.2 CLI explicitly
+and the transcript must record `dsh@0.2.3-alpha.2`. The job never
 runs on ordinary runners. There is deliberately **no cross-line `compat`
 matrix**: the plugin declares ONE support line and the dev pin, the CI
 typecheck and the smoke all name it.
@@ -114,6 +117,10 @@ npm run test:smoke
 #       - Settings → MCP servers renders from the Factory settings section;
 #       - the same section is reused from the shell's Plugins page;
 #       - the settings.section.icon seat renders the plug mark in the sidebar;
+#       - Settings -> Plugins renders the package icon on the dsh-chamber-mcp
+#         card and bundle-detail header (36 px) in light AND dark themes, with no
+#         [data-package-meta-error] diagnostic (the plugin-row variant draws the
+#         same component at 30 px);
 #       - an OAuth round-trip (Authorize opens the popup, the callback completes,
 #         the detail flips to authorized, Sign out clears the grant);
 #       - coexistence with an official-plane manager server (no visual/name
@@ -146,6 +153,18 @@ gh run watch <ci-run-id> --exit-status
 #     the run id under .scratch/.
 gh workflow run release.yml --ref main -f version=<version> -f dry_run=true
 gh run list --workflow release.yml --limit 1
+gh run watch <dry-run-id> --exit-status
+
+# 3d. maintenance release from a release/x.y.z branch (a patch on the last
+#     released tag, not a new main line). A branch push does NOT trigger CI, so
+#     dispatch it on the branch and dry-run the Release there too. Never open a
+#     release/* -> main PR: its merge base is the old tag, so GitHub renders the
+#     whole pending main line as a revert.
+gh workflow run ci.yml --ref release/<version>
+gh run list --workflow ci.yml --branch release/<version> --limit 1
+gh run watch <ci-run-id> --exit-status
+gh workflow run release.yml --ref release/<version> -f version=<version> -f dry_run=true
+gh run list --workflow release.yml --branch release/<version> --limit 1
 gh run watch <dry-run-id> --exit-status
 
 # 4. what the remote actually has (never quote a released version from memory)
@@ -306,8 +325,8 @@ Compatibility notes for consumers:
   `DSH_ANCHOR_CLI` at that line's CLI (for a local run,
   `npm install @deepseek-ai/dsh@0.2.3-alpha.2` in a scratch directory and point
   at its `@deepseek-ai/dsh/lib/bin.js`; the driver's built-in default is the
-  chamber gateway anchor, which is outside the declared range and is refused
-  by the driver);
+  chamber gateway anchor (0.2.3-alpha.3, which now satisfies the declared range),
+  so pin the alpha.2 CLI explicitly and check the transcript names it);
   each transcript records the version it used. In CI the workflow_dispatch
   smoke job REQUIRES `DSH_SMOKE_ANCHORS` and hard-fails when it is unset.
   Note that the M1 driver installs through
@@ -412,8 +431,9 @@ transcript evidence, not an exit-code assertion) then `scripts/smoke/m0.mjs`
 the plugin from the working tree on every run** and drive the install *and* the
 boot through the anchor CLI (`scripts/smoke/instance.mjs`'s `ANCHOR_CLI`, from
 `DSH_ANCHOR_CLI`; it must be a CLI of the declared line — the driver's built-in
-default is the chamber gateway anchor, which is outside `^0.2.3-alpha.2` and is
-refused), recording the anchor version, tarball path and installed artifact at
+default is the chamber gateway anchor (0.2.3-alpha.3, which now satisfies the
+range, so pin alpha.2 explicitly and check the transcript's version line),
+recording the anchor version, tarball path and installed artifact at
 the top of the transcript; both fail the run if the installed version differs
 from `package.json`, and m0 additionally fails if the install exits non-zero or
 the profile does not gain the bundle. The workflow_dispatch smoke job requires
