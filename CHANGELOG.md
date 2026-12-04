@@ -35,8 +35,9 @@ response is recoverable through the additive action journal. The wire stays
   shipped file to the inline glyph, and M0 fails when the installed inventory
   row carries no SVG icon data URL.
 - **Icon attribution.** The plug geometry reproduces Lucide's `plug`
-  (`lucide-static` 0.525.0, ISC; 0.263.0-0.525.0 carry the same paths);
+  (`lucide-static` 0.525.0, ISC; sampled 0.263.0/0.309.0/0.400.0/0.468.0/0.525.0 carry the same paths);
   `LICENSE` gains a Third-party notices section.
+
 ### Fixed — runtime action liveness
 
 - **Runtime actions can no longer leave the UI pending forever.** The action

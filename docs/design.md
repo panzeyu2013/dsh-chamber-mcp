@@ -553,7 +553,7 @@ behaviour-change ledger and the deferred register.
    `~4.2.0-alpha.1`) and the live smoke runs one anchor of that line. The
    multi-line window (0.2.0/0.2.1/0.2.2) is closed: **0.2.5 is frozen as the
    last release of the old line**, and this tree carries no compatibility shims
-   for older generations. Measured on 2026-12-03: `npm run check` green
+   for older generations. Measured on 2026-12-04: `npm run check` green
    (46 files / 947 tests, coverage thresholds, packed artifact + determinism),
    `verify-generation 0.2.3-alpha.2` PASS with NO `--pin` (the dev pin IS the
    generation under test) and the alpha.2 M0 live smoke PASS. The mounted

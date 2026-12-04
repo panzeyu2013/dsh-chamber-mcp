@@ -4,6 +4,9 @@
  *  1. explicit build, then npm pack into a scratch dir;
  *  2. assert the tarball carries exactly the publish surface (no src/tests/
  *     .smoke/node_modules leakage; lib + cordis.patch.yml + LICENSE + README);
+ *     the packed bytes must also satisfy the app-boot package-icon contract
+ *     (manifest icon, one well-formed <svg> root with xmlns, the four plug
+ *     paths, 256 KiB cap) and the lock's top-level version must match;
  *  3. extract the tarball and typecheck a small consumer against BOTH
  *     entry points (`dsh-chamber-mcp` host types and `dsh-chamber-mcp/client`)
  *     with peer types resolved from the repo tree;
@@ -17,8 +20,7 @@
  *     lib/index.js and lib/client.js.
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -114,11 +116,8 @@ const listing = execFileSync('tar', ['-tzf', join(scratch, 'dist', tgzName)], { 
   .split('\n').filter(Boolean).map((l) => l.replace(/^package\//, ''))
 const banned = listing.filter((l) => /^(src|tests|\.smoke|node_modules|scripts|docs|\.github)\//.test(l))
 if (banned.length > 0) throw new Error(`tarball leaks non-publish paths: ${banned.join(', ')}`)
-for (const required of ['lib/index.js', 'lib/client.js', 'cordis.patch.yml', 'LICENSE', 'README.md', 'package.json']) {
+for (const required of ['lib/index.js', 'lib/client.js', 'cordis.patch.yml', 'LICENSE', 'README.md', 'package.json', 'icon.svg']) {
   if (!listing.includes(required)) throw new Error(`tarball missing required entry: ${required}`)
-}
-for (const required of ['icon.svg']) {
-   if (!listing.includes(required)) throw new Error(`tarball missing required entry: ${required}`)
 }
 if (!listing.some((l) => l.startsWith('lib/types/'))) throw new Error('tarball missing lib/types declarations')
 // Every compiled module/declaration must map to a CURRENT src file: tsc only
@@ -160,6 +159,11 @@ const iconBytes = readFileSync(iconFile)
 if (iconBytes.length > 256 * 1024) throw new Error(`icon.svg exceeds 256 KiB (${iconBytes.length} bytes)`)
 const iconText = iconBytes.toString('utf8').trimStart()
 if (!/^<svg[\s>]/.test(iconText)) throw new Error('icon.svg must begin with the <svg> root element')
+const svgOpen = (iconText.match(/<svg\b/g) ?? []).length
+const svgClose = (iconText.match(/<\/svg>/g) ?? []).length
+if (svgOpen !== 1 || svgClose !== 1 || !/^<svg\b[^>]*>[\s\S]*<\/svg>\s*$/.test(iconText)) {
+  throw new Error('icon.svg must be one well-formed <svg> root with no trailing content')
+}
 if (!/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/.test(iconText)) {
   throw new Error('icon.svg is missing the SVG xmlns attribute — an <img> load would fail and fall back to the default artwork')
 }

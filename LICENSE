@@ -34,7 +34,7 @@ SOFTWARE.
 
 The plug glyph drawn inline in `src/client/tool-card/icon.tsx` and shipped as
 `icon.svg` reproduces the geometry of the `plug` icon from lucide-static
-0.525.0; versions 0.263.0 through 0.525.0 carry the same four paths. It is
+0.525.0 (sampled 0.263.0, 0.309.0, 0.400.0, 0.468.0 and 0.525.0 carry the same four paths). It is
 ISC-licensed:
 
 ```

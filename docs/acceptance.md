@@ -361,8 +361,8 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   Evidence: `.scratch/exec/0.3.0/verify-gen.log`.
 - `release-notes.mjs 0.3.0` composes the dated section; workflow action-pin
   verification PASS (`.scratch/exec/0.3.0/action-pins.log`).
-- `npm run test:smoke` with `DSH_ANCHOR_CLI` on a freshly installed
-  `dsh@0.2.3-alpha.2` CLI: EXIT 0. M0 lists the configured fixture server's two
+- `npm run test:smoke` with `DSH_ANCHOR_CLI` on the `dsh@0.2.3-alpha.2` CLI at
+  `.scratch/exec/dsh-a2`: EXIT 0. M0 lists the configured fixture server's two
   tools before and after a Host-side restart and drives the workspace gate flips;
   M1 records `R3-live-capture: not-captured` (the documented headless
   limitation, no UI surface claim); M0 also fails the run when the installed

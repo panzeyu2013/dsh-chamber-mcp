@@ -2,7 +2,7 @@
  * Icons of the MCP tool row.
  *
  * The plug mark is adapted from Lucide's `plug` glyph (lucide-static 0.525.0,
- * ISC; 0.263.0-0.525.0 carry the same geometry — see LICENSE, "Third-party
+ * ISC; sampled 0.263.0/0.309.0/0.400.0/0.468.0/0.525.0 carry the same geometry — see LICENSE, "Third-party
  * notices"). It is inlined on a private 24-unit canvas, rendered at 14px with
  * its visual weight tuned to sit beside the shipped set, whose marks are
  * mostly 14- and 16-unit filled paths (a few 20/28-unit or stroked outlines);
