@@ -352,7 +352,7 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 
 - `npm run check` (typecheck → test:coverage → build → verify:package) on the
   merged 0.3.0 tree: **46 files / 947 tests passed**; coverage 93.15 statements
-  / 86.32 branches / 89.90 functions / 93.15 lines (thresholds 93/85/86/93);
+  / 86.31–86.32 branches / 89.90 functions / 93.15 lines (thresholds 93/85/86/93);
   `verify:package` PASS (69 tarball entries, including the new package-icon
   contract on the packed bytes); build determinism 64 files. Evidence:
   `.scratch/exec/0.3.0/check.log` (EXIT 0).
