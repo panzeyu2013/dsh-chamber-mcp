@@ -20,6 +20,23 @@ wedged teardown can no longer block another server's actions, and a lost action
 response is recoverable through the additive action journal. The wire stays
 `v:1` and additive; the declared support line (`0.2.3-alpha.2`) is unchanged.
 
+### Added — package icon
+
+- **The Plugins page now shows the plugin's own icon.** The bundle shipped no
+  package artwork (`package.json` had no `icon` field, no `./icon` export and
+  `files` carried only `lib` + the patch), so dsh's app-boot `iconOf()`
+  returned nothing and the Installed-plugins card fell back to the panel's
+  default artwork. `icon.svg` ships the plug mark on the shared 24-unit canvas
+  with a fixed ink gradient (an `<img>`-loaded SVG has no CSS context for
+  `currentColor`), declared through the manifest `icon` field and the `files`
+  whitelist; `verify-package` asserts the packed bytes (one well-formed `<svg>`
+  root with `xmlns`, the four plug paths, the 256 KiB cap) and now also guards
+  the lock's top-level `version`. `tests/client/icon-asset.spec.ts` pins the
+  shipped file to the inline glyph, and M0 fails when the installed inventory
+  row carries no SVG icon data URL.
+- **Icon attribution.** The plug geometry reproduces Lucide's `plug`
+  (`lucide-static` 0.525.0, ISC; 0.263.0-0.525.0 carry the same paths);
+  `LICENSE` gains a Third-party notices section.
 ### Fixed — runtime action liveness
 
 - **Runtime actions can no longer leave the UI pending forever.** The action

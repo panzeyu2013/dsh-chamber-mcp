@@ -351,25 +351,27 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 ## Gate evidence (0.3.0)
 
 - `npm run check` (typecheck → test:coverage → build → verify:package) on the
-  0.3.0 tree: **45 files / 943 tests passed**; coverage 93.15 statements /
-  86.32 branches / 89.90 functions / 93.15 lines (thresholds 93/85/86/93);
-  `verify:package` PASS; build determinism 64 files. Evidence:
-  `.scratch/exec/check-verify16.log`.
+  merged 0.3.0 tree: **46 files / 947 tests passed**; coverage 93.15 statements
+  / 86.32 branches / 89.90 functions / 93.15 lines (thresholds 93/85/86/93);
+  `verify:package` PASS (69 tarball entries, including the new package-icon
+  contract on the packed bytes); build determinism 64 files. Evidence:
+  `.scratch/exec/0.3.0/check.log` (EXIT 0).
 - `node scripts/verify-generation.mjs 0.2.3-alpha.2`: PASS (28 pinned
   `@deepseek-ai/dsh-*` deps; src + tests compile against the declared line).
-  Evidence: `.scratch/exec/verify-generation-0.3.0-final3.log`.
+  Evidence: `.scratch/exec/0.3.0/verify-gen.log`.
 - `release-notes.mjs 0.3.0` composes the dated section; workflow action-pin
-  verification PASS.
+  verification PASS (`.scratch/exec/0.3.0/action-pins.log`).
 - `npm run test:smoke` with `DSH_ANCHOR_CLI` on a freshly installed
   `dsh@0.2.3-alpha.2` CLI: EXIT 0. M0 lists the configured fixture server's two
   tools before and after a Host-side restart and drives the workspace gate flips;
   M1 records `R3-live-capture: not-captured` (the documented headless
-  limitation, no UI surface claim). Evidence:
-  `.scratch/exec/smoke-0.3.0-final3.log`.
-- **Real-browser pass: RECORDED on 2026-12-03 (final bytes).** Chrome for
-  Testing 159 / Playwright 1.65 against a scratch `dsh@0.2.3-alpha.2` instance
-  running the packed 0.3.0 build (`tgz 44af3924…`, `lib/client.js 110c6c5b…`):
-  **18/18 checks** — the Settings → MCP section renders the fixture row, Test
+  limitation, no UI surface claim); M0 also fails the run when the installed
+  inventory row carries no SVG package-icon data URL. Evidence:
+  `.scratch/exec/0.3.0/smoke.log`.
+- **Real-browser pass.** The behavioural 18/18 run was recorded on 2026-12-03
+  on the pre-merge 0.3.0 bytes (`tgz 44af3924…`, `lib/client.js 110c6c5b…`):
+  Chrome for Testing 159 / Playwright 1.65 against a scratch
+  `dsh@0.2.3-alpha.2` instance — Settings → MCP renders the fixture row, Test
   reports 8 tools, a normal Restart clears the disabled button in 57 ms and the
   status badge reaches Connected in 1,038 ms (F1 was 33.8 s before the
   fast-transition poll fix), a mocked host reply-deadline 504 clears pending in
@@ -378,8 +380,15 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   hanging `POST /api/settings/mutate` and renders the new
   `error.saveUnknown` copy in **en** (30.0 s) and **zh** (30.0 s), with the late
   504 swallowed and Retry landing. Evidence: `.scratch/browser-pass/`
-  (`result.json`, `run.log`, trace, shots incl. `08/09`) and
-  `.scratch/verify/browser/report.md`. Tagging, pushing and publishing remain
+  (`evidence/result.json`, `run.log`, trace, shots incl. `08/09`) and
+  `.scratch/verify/browser/report.md`. The icon merge touched no
+  host/wire/locale code, so that behavioural result carries with an explicit
+  maintainer waiver; the changed surface was re-verified on the merged build:
+  the Installed-plugins card and
+  the bundle-detail header draw the package icon at 36 px and the plugin row at
+  30 px in light and dark themes, with no `[data-package-meta-error]`
+  diagnostic (7 steps / 4 icon checks; evidence
+  `.scratch/browser-pass-0.3.0/`). Tagging, pushing and publishing remain
   maintainer actions. `0.2.3-alpha.3` remains an
   out-of-line anchor decision: **live smoke PASS** (M0/M1 identical to the
   alpha.2 baseline) and an action-route probe PASS (`restart` 200/13ms, replay
