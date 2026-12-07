@@ -161,6 +161,33 @@ describe('tool view registry', () => {
 })
 
 describe('session window observer', () => {
+  it('ignores repeated list notices and follows a replaced event source for the same stage', () => {
+    const sink = registrar()
+    const registry = createToolCardRegistry({ host: sink.host, servers: () => SERVERS })
+    const first = source({ entries: [headerEntry(['mcp__github__search'])] })
+    const second = source({ entries: [headerEntry(['mcp__fixture__greet'])] })
+    const readFirst = vi.fn(first.getSnapshot)
+    const list = source<SessionListLike>({ byId: { s1: { retainedBy: { mainView: 1 } } } })
+    const retain = source({ retained: true })
+    let eventSource = { ...first, getSnapshot: readFirst }
+    const sessions: SessionsLike = { list, binding: () => ({ eventSource }), retainInfo: () => retain }
+    const stop = startToolCardObserver({ sessions, registry })
+    list.publish({ byId: { s1: { retainedBy: { mainView: 1 } } } })
+    retain.publish({ retained: true })
+    expect(readFirst).toHaveBeenCalledTimes(1)
+    expect(first.listenerCount()).toBe(1)
+
+    eventSource = { ...second, getSnapshot: vi.fn(second.getSnapshot) }
+    list.publish({ byId: { s1: { retainedBy: { mainView: 1 } } } })
+    expect(sink.order).toEqual(['+mcp__github__search', '+mcp__fixture__greet'])
+    expect(first.listenerCount()).toBe(0)
+    expect(second.listenerCount()).toBe(1)
+    expect(retain.listenerCount()).toBe(1)
+    stop()
+    expect(second.listenerCount()).toBe(0)
+    expect(retain.listenerCount()).toBe(0)
+  })
+
   it('feeds the registry from the staged session and follows the stage', () => {
     const sink = registrar()
     const registry = createToolCardRegistry({ host: sink.host, servers: () => SERVERS })

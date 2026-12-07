@@ -26,7 +26,7 @@
  */
 
 import type { ServerDef } from '../../shared/model.js'
-import { identifyMcpTool, mcpToolNamesOf, type McpToolIdentity } from './names.js'
+import { createMcpToolWindowReader, identifyMcpTool, type McpToolEventWindow, type McpToolIdentity } from './names.js'
 
 /**
  * Registers one keyed tool view for an exact wire name. Returns its disposer,
@@ -204,7 +204,7 @@ export interface SessionsLike {
    * runs inside framework publish paths, and a call into a method that is not
    * there throws INTO them.
    */
-  binding?(id: string): { eventSource: SnapshotSource<{ entries?: readonly unknown[] }> } | undefined
+  binding?(id: string): { eventSource: SnapshotSource<McpToolEventWindow> } | undefined
   /** Per-session retain observable (0.1.7); absent on older generations. */
   retainInfo?(id: string): SnapshotSource<unknown> | undefined
 }
@@ -261,7 +261,8 @@ export function startToolCardObserver(options: ToolCardObserverOptions): () => v
   let offEvents: (() => void) | undefined
   let offRetain: (() => void) | undefined
   let boundId: string | undefined
-  let retainedId: string | undefined
+  let boundSource: SnapshotSource<McpToolEventWindow> | undefined
+  let readWindow = createMcpToolWindowReader()
   let disposed = false
   // Names accumulate across sessions: a registration stays valid for the life
   // of the page, so rows in a revisited session keep their custom view even
@@ -285,17 +286,16 @@ export function startToolCardObserver(options: ToolCardObserverOptions): () => v
     }
   }
 
-  const readBound = (id: string) => {
-    const binding = borrow(id)
-    if (binding === undefined) return
-    let window: { entries?: readonly unknown[] } | undefined
+  const readBound = (source: SnapshotSource<McpToolEventWindow>) => {
+    if (disposed || source !== boundSource) return
+    let names: string[]
     try {
-      window = binding.eventSource?.getSnapshot?.()
+      const window = source.getSnapshot?.()
+      if (window == null) return
+      names = readWindow(window)
     } catch {
       return
     }
-    const names = mcpToolNamesOf(window?.entries ?? [])
-    if (names.length === 0) return
     let added = false
     for (const name of names) {
       if (seen.has(name)) continue
@@ -344,40 +344,34 @@ export function startToolCardObserver(options: ToolCardObserverOptions): () => v
   const bindStaged = () => {
     if (disposed) return
     const nextId = stagedId()
-    if (nextId === boundId) {
-      if (nextId !== undefined) readBound(nextId)
+    const nextSource = nextId === undefined ? undefined : borrow(nextId)?.eventSource
+    if (nextId === boundId && nextSource === boundSource) {
+      // A read-only window can only be refreshed from the list or retain edge.
+      if (nextSource !== undefined && offEvents === undefined) readBound(nextSource)
       return
     }
+    boundSource = nextSource
+    readWindow = createMcpToolWindowReader()
     offEvents?.()
     offEvents = undefined
-    boundId = nextId
-    if (nextId === undefined) {
-      offRetain?.()
-      offRetain = undefined
-      retainedId = undefined
-      return
-    }
     // The main-view retain is released BEFORE the next session gains it, so
     // watching the bound session's retain is what makes a stage switch
     // observable even when the catalog snapshot itself does not republish.
-    if (retainedId !== nextId) {
+    if (boundId !== nextId) {
+      boundId = nextId
       offRetain?.()
       offRetain = undefined
-      retainedId = nextId
-      try {
-        offRetain = sessions.retainInfo?.(nextId)?.subscribe(() => bindStaged())
-      } catch {
-        offRetain = undefined
+      if (nextId !== undefined) {
+        try { offRetain = sessions.retainInfo?.(nextId)?.subscribe(bindStaged) } catch {}
       }
     }
-    const binding = borrow(nextId)
-    if (binding === undefined) return
+    if (nextSource === undefined) return
     try {
-      offEvents = binding.eventSource?.subscribe?.(() => readBound(nextId))
+      offEvents = nextSource.subscribe?.(() => readBound(nextSource))
     } catch {
       offEvents = undefined
     }
-    readBound(nextId)
+    readBound(nextSource)
   }
 
   let offList: (() => void) | undefined

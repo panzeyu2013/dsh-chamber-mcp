@@ -13,6 +13,7 @@ import { styles } from '../../src/client/styles.ts'
 import type { ServerDef } from '../../src/shared/model.ts'
 import {
   argsRawOf,
+  createMcpToolWindowReader,
   identifyMcpTool,
   isLoaderTool,
   mcpToolNamesOf,
@@ -123,6 +124,38 @@ describe('MCP tool identity', () => {
 })
 
 describe('session event window collection', () => {
+  it('reads consecutive deltas without materializing history and recovers a skipped revision', () => {
+    const read = createMcpToolWindowReader()
+    const call = (name: string) => ({ type: 'event', event: { type: 'tool/call', data: { name } } })
+    const opening = { revision: 1, entries: [call('mcp__fixture__old')] }
+    expect(read(opening)).toEqual(['mcp__fixture__old'])
+    expect(read(opening)).toEqual([])
+
+    const live = {
+      revision: 2,
+      get entries(): readonly unknown[] { throw new Error('materialized prior history') },
+      change: { kind: 'append', entries: [{ type: 'transient' }] },
+    }
+    expect(read(live)).toEqual([])
+    expect(read(live)).toEqual([])
+    expect(read({
+      revision: 3,
+      get entries(): readonly unknown[] { throw new Error('materialized prior history') },
+      change: { kind: 'prepend', entries: [call('mcp__fixture__earlier')] },
+    })).toEqual(['mcp__fixture__earlier'])
+    expect(read({
+      revision: 5, entries: [call('mcp__fixture__missed'), call('mcp__fixture__new')],
+      change: { kind: 'append', entries: [call('mcp__fixture__new')] },
+    })).toEqual(['mcp__fixture__missed', 'mcp__fixture__new'])
+  })
+
+  it('skips a repeated immutable entries array when the feed has no revision', () => {
+    const read = createMcpToolWindowReader()
+    const entries = [{ type: 'event', event: { type: 'tool/call', data: { name: 'mcp__fixture__echo' } } }]
+    expect(read({ entries })).toEqual(['mcp__fixture__echo'])
+    expect(read({ entries })).toEqual([])
+  })
+
   it('collects distinct MCP names from the request headers', () => {
     const entries = [
       { type: 'event', event: { type: 'user/message', data: {} } },

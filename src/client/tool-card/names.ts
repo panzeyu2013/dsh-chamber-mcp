@@ -187,10 +187,44 @@ export function mcpToolNamesOf(entries: readonly unknown[]): string[] {
     if (entry === null || typeof entry !== 'object') continue
     if (entry.type !== 'event') continue
     const event = entry.event
-    if (event === undefined || typeof event !== 'object') continue
+    if (event === null || typeof event !== 'object') continue
     for (const name of eventToolNames(event)) names.add(name)
   }
   return [...names]
+}
+
+/** The event-window face can expose an exact delta beside the complete entries. */
+export interface McpToolEventWindow {
+  readonly entries?: readonly unknown[]
+  readonly revision?: number
+  readonly change?: {
+    readonly kind: string
+    readonly entries?: readonly unknown[]
+    readonly entry?: unknown
+  }
+}
+
+/** Read one binding's window, materializing history only when a delta cannot catch us up. */
+export function createMcpToolWindowReader(): (window: McpToolEventWindow) => string[] {
+  let previous: McpToolEventWindow | undefined
+  let previousEntries: readonly unknown[] | undefined
+  return window => {
+    if (window === previous) return []
+    const change = window.change
+    const contiguous = typeof previous?.revision === 'number' && window.revision === previous.revision + 1
+    let delta: readonly unknown[] | undefined
+    if (contiguous && change != null) {
+      if (change.kind === 'settle-assistant') delta = change.entry === undefined ? [] : [change.entry]
+      else if (change.kind === 'append' || change.kind === 'prepend' || change.kind === 'replace') delta = change.entries
+    }
+    const entries = delta ?? window.entries
+    const names = entries === undefined || (delta === undefined && entries === previousEntries)
+      ? []
+      : mcpToolNamesOf(entries)
+    previous = window
+    previousEntries = delta === undefined ? entries : undefined
+    return names
+  }
 }
 
 /**
