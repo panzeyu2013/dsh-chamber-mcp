@@ -34,7 +34,7 @@ import {
   HEADER_NAME_PATTERN,
   INVALID_CREDENTIAL_VALUE_PATTERN,
   LEGACY_TIMEOUT_FIELD,
-  OAUTH_CREDENTIAL_KEY_PATTERN,
+  PLUGIN_CREDENTIAL_KEY_PATTERN,
   RECONNECT_DEFAULTS,
   SERVER_DEFAULTS,
   credentialRefsIn,
@@ -264,10 +264,10 @@ function oauthInput(def: StreamableHttpServerDef): McpOAuthConfigInput | undefin
   if (oauth === undefined) return undefined
   if (oauth.credentialKey !== undefined) {
     // Grammar AND namespace: only mcp-client/<id> records belong to this plane.
-    if (!OAUTH_CREDENTIAL_KEY_PATTERN.test(oauth.credentialKey)) {
+    if (!PLUGIN_CREDENTIAL_KEY_PATTERN.test(oauth.credentialKey)) {
       throw new HostConfigError(
         'invalid-config',
-        whereOf(def) + '.oauth.credentialKey must match ' + String(OAUTH_CREDENTIAL_KEY_PATTERN),
+        whereOf(def) + '.oauth.credentialKey must match ' + String(PLUGIN_CREDENTIAL_KEY_PATTERN),
       )
     }
     try {

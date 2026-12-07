@@ -13,10 +13,11 @@
  *   API, then update BOTH workflows in one commit and re-run this script. Upstream
  *   dsh pivots moving majors; chamber pins SHAs — this script enforces chamber's
  *   rule and keeps drift visible.
- * - Structural release invariants (chamber release.yml postmortems):
- *   release.yml carries concurrency.group release-publish with
- *   cancel-in-progress:false; every GitHub-Release mutation step appears
- *   AFTER the full gate; a refuse-published-release guard exists.
+ * - Structural release invariants (chamber release.yml postmortems) live in
+ *   scripts/workflow-release-check.mjs (pure + mutation-tested): comment lines
+ *   are stripped before matching, the refuse/publish steps must be unique and
+ *   correctly ordered, their `if:` must negate dry_run and be push-only, and
+ *   no other step may mutate a GitHub Release.
  * - ci.yml runs the same chain on push main/master, tags v*, and PRs, and is
  *   also dispatchable (self-hosted smoke lane).
  * - Installs use `npm ci` (frozen) — never bare `npm install`.
@@ -26,6 +27,7 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkReleaseWorkflow } from './workflow-release-check.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const workflowsDir = join(root, '.github', 'workflows')
@@ -36,7 +38,6 @@ const workflowsDir = join(root, '.github', 'workflows')
 const ALLOWED_MAJORS = new Map()
 
 const shaPattern = /^[0-9a-f]{40}$/
-const usesPattern = /uses:\s*(.+?)(\s+#.*)?$/
 
 function fail(message) {
   console.error(`verify-workflow-action-pins: ${message}`)
@@ -82,58 +83,9 @@ for (const file of workflowFiles) {
   }
 }
 
-// Structural release invariants
-if (!/concurrency:\s*\n\s*group:\s*release-publish/.test(releaseYaml)) {
-  fail('release.yml: missing concurrency.group: release-publish')
-}
-if (!/cancel-in-progress:\s*false/.test(releaseYaml)) {
-  fail('release.yml: concurrency.cancel-in-progress must be false')
-}
-/** One step block, from its "- name:" line to the next step. */
-function stepBlock(text, name) {
-  const start = new RegExp('- name:\\s*' + name + '\\b').exec(text)
-  if (start === null) return undefined
-  const rest = text.slice(start.index)
-  const next = /\n[ \t]*- name:/.exec(rest.slice(1))
-  return next === null ? rest : rest.slice(0, next.index + 1)
-}
-const mutationStep = /name:\s*Create GitHub Release/.exec(releaseYaml)
-const gateStep = /name:\s*Full gate/.exec(releaseYaml)
-if (mutationStep === null || gateStep === null) {
-  // Both names are required: a rename used to silently disable this ordering check.
-  fail('release.yml: expected a "Full gate" step and a "Create GitHub Release" step (rename detected)')
-} else if (mutationStep.index < gateStep.index) {
-  fail('release.yml: the GitHub-Release mutation step must come AFTER the full gate')
-}
-const refuseStep = stepBlock(releaseYaml, 'Refuse re-publishing an existing release')
-if (refuseStep === undefined) {
-  fail('release.yml: missing the "Refuse re-publishing an existing release" step (softprops silently updates existing releases)')
-} else {
-  // The guard must INSPECT the release and fail closed — prose in a comment or a
-  // step name does not count.
-  if (!/gh release view/.test(refuseStep) || !/gh release delete/.test(refuseStep) || !/exit 1/.test(refuseStep)) {
-    fail('release.yml: the refuse step no longer inspects the release and fails closed (expected gh release view / gh release delete / exit 1)')
-  }
-  if (!/if:.*inputs\.dry_run/.test(refuseStep)) {
-    fail('release.yml: the refuse step must be skipped on a dry run (expected "if: !inputs.dry_run")')
-  }
-}
-const publishStep = stepBlock(releaseYaml, 'Create GitHub Release with tgz asset')
-if (publishStep === undefined) {
-  fail('release.yml: missing the "Create GitHub Release with tgz asset" step')
-} else {
-  if (!/if:.*inputs\.dry_run/.test(publishStep)) {
-    fail('release.yml: the release mutation step must be skipped on a dry run (expected "if: !inputs.dry_run")')
-  }
-  // A manual dispatch from a branch must never create a branch-named release:
-  // creation is tag-push-only and names the tag explicitly.
-  if (!/github\.event_name == 'push'/.test(publishStep)) {
-    fail("release.yml: the release mutation step must be tag-push-only (expected github.event_name == 'push')")
-  }
-  if (!/tag_name:\s*\$\{\{\s*github\.ref_name\s*\}\}/.test(publishStep)) {
-    fail('release.yml: the release mutation step must set tag_name explicitly (expected tag_name: ${{ github.ref_name }})')
-  }
-}
+// Structural release invariants (pure, mutation-tested in
+// tests/host/release-workflow.spec.ts): this script only reads, prints and exits.
+for (const problem of checkReleaseWorkflow(releaseYaml)) fail(problem)
 
 // ci.yml trigger parity
 if (!/tags:\s*\n\s*- 'v\*'|tags:\s*\[['\"]v\*['\"]\]/.test(ciYaml)) {

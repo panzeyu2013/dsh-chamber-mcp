@@ -230,7 +230,7 @@ describe('draft materialization', () => {
     expect((input.server as { oauth?: unknown }).oauth).toEqual({ clientId: 'client-1', scope: 'read write' })
   })
 
-  it('enables oauth with defaults through the documented presence sentinel and never a credentialKey', () => {
+  it('enables oauth with defaults through the documented presence sentinel and no staged credentialKey', () => {
     const input = draftToServer(
       base({ name: 'remote', transport: 'streamable-http', url: 'https://x.test/mcp', oauthEnabled: true }),
     )

@@ -235,6 +235,12 @@ describe('manager action journal + chain projection (C1)', () => {
       await expect(
         b.manager.runAction({ action: 'connect', server: 'journal', actionId: 'abc-1' }),
       ).rejects.toMatchObject({ code: 'conflict' })
+      // Same server/action but a CHANGED definition: the bound id is stale, not
+      // rebound — the additive 409 tells the caller to retry with a fresh id.
+      b.setDoc(docOf([stdioRow('journal', { cwd: '/tmp/other' })]))
+      await expect(
+        b.manager.runAction({ action: 'restart', server: 'journal', actionId: 'abc-1' }),
+      ).rejects.toMatchObject({ code: 'stale' })
       const single = b.manager.runtimeStatus('journal').servers[0]!
       expect(single.lastAction).toMatchObject({ id: 'abc-1', action: 'restart', state: 'settled' })
       expect(single.actions).toHaveLength(1)
@@ -271,6 +277,36 @@ describe('manager action journal + chain projection (C1)', () => {
       expect(seat.probeCalls).toHaveLength(1)
     } finally {
       probeGate.resolve()
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('answers stale for a same-id retry while the original action is still queued', async () => {
+    const gate = deferred<void>()
+    const b = await bootManager({
+      doc: docOf([stdioRow('joinstale')]),
+      seat: { readyStatus: CONNECTED, disposeGate: gate.promise },
+      budgets: { teardownMs: 5_000 },
+    })
+    try {
+      b.manager.reconcile()
+      await waitFor(() => phaseOf(b, 'joinstale') === 'connected', 'connected')
+      const seat = b.seats.get('joinstale')!
+      // A long teardown job (NO action id) holds the lane.
+      const blocker = b.manager.restart('joinstale')
+      await waitFor(() => (seat.instances[0]?.disposeCalls ?? 0) >= 1, 'teardown started')
+      const queued = b.manager.runAction({ action: 'restart', server: 'joinstale', actionId: 'stale-queued' })
+      b.setDoc(docOf([stdioRow('joinstale', { cwd: '/tmp/stale' })]))
+      // The binding mismatch is detected BEFORE joining the queued entry.
+      await expect(
+        b.manager.runAction({ action: 'restart', server: 'joinstale', actionId: 'stale-queued' }),
+      ).rejects.toMatchObject({ code: 'stale' })
+      gate.resolve()
+      await blocker
+      // When the original job finally runs, the lane also refuses the stale binding.
+      await expect(queued).rejects.toMatchObject({ code: 'stale' })
+    } finally {
+      gate.resolve()
       await b.dispose()
     }
   }, 30_000)
@@ -465,7 +501,10 @@ describe('manager stale activation cleanup (M2)', () => {
         seat.options.readyError = undefined
         seat.options.readyStatus = CONNECTED
       }
-      await b.manager.restart('stale')
+      // connect() on the failed record mounts a fresh generation WITHOUT an
+      // unmount, so the old activation-failure disposal is still in flight when
+      // the new epoch publishes; its late result must be dropped (not merged).
+      await b.manager.connect('stale')
       await waitFor(() => phaseOf(b, 'stale') === 'connected', 'the remounted generation connected')
       gate.resolve()
       await new Promise((resolve) => setTimeout(resolve, 20))
@@ -499,10 +538,14 @@ describe('manager plugin-dispose cleanup latch (M5)', () => {
       )
       await expect(second.manager.connect('unloadlatch')).rejects.toMatchObject({ code: 'cleanup' })
       expect(second.seatHistory).toHaveLength(0)
-      // A changed definition names new resources and releases the stale latch.
+      // A changed definition may release the latch only AFTER the abandoned
+      // teardown proves quiescence: with the gate still held nothing mounts.
       second.setDoc(docOf([stdioRow('unloadlatch', { cwd: '/tmp' })]))
       second.manager.reconcile()
-      await waitFor(() => second.seatHistory.length === 1, 'the changed-definition mount')
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(second.seatHistory).toHaveLength(0)
+      gate.resolve()
+      await waitFor(() => second.seatHistory.length === 1, 'the quiescent changed-definition mount')
     } finally {
       gate.resolve()
       await second.dispose()

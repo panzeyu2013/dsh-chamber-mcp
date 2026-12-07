@@ -5,7 +5,10 @@
  * Mount/helper plumbing lives in tests/support/section-kit.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { webcrypto } from 'node:crypto'
 import type { ServerSaveInput } from '../../src/client/controller.ts'
+import { deriveCredentialKeyFromName } from '../../src/client/credential-key.ts'
+import type { ServerDef } from '../../src/shared/model.ts'
 import { cleanupSections } from '../support/section-harness.tsx'
 import {
   buttonByText,
@@ -26,6 +29,14 @@ import {
 afterEach(() => {
   cleanupSections()
   sessionStorage.clear()
+})
+
+/** One HTTP definition carrying (optionally) a stored OAuth credential key. */
+const oauthHttp = (serverName: string, credentialKey?: string): ServerDef => ({
+  serverName,
+  transport: 'streamable-http',
+  url: 'https://example.test/mcp',
+  oauth: { clientId: 'client-1', ...(credentialKey === undefined ? {} : { credentialKey }) },
 })
 beforeEach(() => {
   sessionStorage.clear()
@@ -633,7 +644,7 @@ describe('editor: alpha.2 advanced fields', () => {
     expect((added[0]!.server as { reconnect?: unknown }).reconnect).toBeUndefined()
   })
 
-  it('keeps the OAuth group collapsed until enabled, and never writes a credential key', async () => {
+  it('keeps the OAuth group collapsed until enabled, and persists a stable credential key', async () => {
     const added: ServerSaveInput[] = []
     const mounted = mountSection(
       { servers: [], overrides: {} },
@@ -670,12 +681,83 @@ describe('editor: alpha.2 advanced fields', () => {
     buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
     await flush()
     expect(added).toHaveLength(1)
-    expect((added[0]!.server as { oauth?: unknown }).oauth).toEqual({
-      clientId: 'client-123',
-      scope: 'read write',
-    })
-    // The credential key is host-derived, never written by the UI.
-    expect(JSON.stringify(added[0]!.server)).not.toContain('credentialKey')
+    expect((added[0]!.server as { oauth?: unknown }).oauth).toEqual(
+      expect.objectContaining({ clientId: 'client-123', scope: 'read write' }),
+    )
+    expect(((added[0]!.server as { oauth?: { credentialKey?: string } }).oauth)?.credentialKey).toMatch(
+      /^mcp-client\/mcp-scope-[0-9a-f]{12}$/,
+    )
+    // The stable key is persisted by the UI from now on (rename keeps the grant).
+  })
+
+  it('flags a stored key outside the plugin namespace and saves a derived plugin key', async () => {
+    // jsdom's Crypto exposes getRandomValues but no WebCrypto subtle: the
+    // editor's derive path needs it, so this case supplies it and restores.
+    vi.stubGlobal('crypto', webcrypto)
+    try {
+      const replaced: unknown[][] = []
+      const mounted = mountSection(
+        { servers: [oauthHttp('legacy', 'mcp-client/other')], overrides: {} },
+        {
+          replaceServer: async (...args) => {
+            replaced.push(args)
+            return { ok: true }
+          },
+        },
+        { wsItems: WS, runtime: runtimeWith('legacy') },
+      )
+      await flush()
+      const detail = await openServer(mounted, 'legacy')
+      buttonByText(detail, t('server.edit'))!.click()
+      await flush()
+      // The migration is VISIBLE: a fixed notice, never a silent rewrite.
+      expect(mounted.text()).toContain(t('auth.keyMigrated'))
+      buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+      await flush()
+      expect(replaced).toHaveLength(1)
+      const [oldName, input] = replaced[0] as [string, ServerSaveInput]
+      expect(oldName).toBe('legacy')
+      const key = (input.server as { oauth?: { credentialKey?: string } }).oauth?.credentialKey
+      // Edit mode derives from the ORIGINAL name: the plugin namespace is
+      // written, the foreign key is neither read nor deleted.
+      expect(key).toMatch(/^mcp-client\/mcp-scope-[0-9a-f]{16}$/)
+      expect(key).toBe(await deriveCredentialKeyFromName('legacy'))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps the staged credential key across an OAuth off -> on toggle', async () => {
+    const key = 'mcp-client/mcp-scope-0123456789ab'
+    const replaced: unknown[][] = []
+    const mounted = mountSection(
+      { servers: [oauthHttp('remote', key)], overrides: {} },
+      {
+        replaceServer: async (...args) => {
+          replaced.push(args)
+          return { ok: true }
+        },
+      },
+      { wsItems: WS, runtime: runtimeWith('remote') },
+    )
+    await flush()
+    const detail = await openServer(mounted, 'remote')
+    buttonByText(detail, t('server.edit'))!.click()
+    await flush()
+    const enable = document.getElementById('mcp-scope-editor-oauth-enabled') as HTMLInputElement
+    expect(enable.checked).toBe(true)
+    enable.click()
+    await flush()
+    // OFF only hides the group; it must not clear the staged key or client id.
+    expect(document.getElementById('mcp-scope-editor-oauth-client-id')).toBeNull()
+    document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
+    await flush()
+    expect((document.getElementById('mcp-scope-editor-oauth-client-id') as HTMLInputElement).value).toBe('client-1')
+    buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+    await flush()
+    expect(replaced).toHaveLength(1)
+    const input = (replaced[0] as [string, ServerSaveInput])[1]
+    expect((input.server as { oauth?: { credentialKey?: string } }).oauth?.credentialKey).toBe(key)
   })
 
   it('refuses OAuth beside an Authorization header instead of saving', async () => {
@@ -773,5 +855,217 @@ describe('editor: alpha.2 advanced fields', () => {
     await flush()
     expect(mounted.host.querySelector('#mcp-scope-editor-name')).not.toBeNull()
   })
-})
+  it('drops a foreign credential key from a restored ADD draft without the edit-only notice', async () => {
+    sessionStorage.setItem(
+      'mcp-scope.draft.v3:add',
+      JSON.stringify({
+        name: 'restored',
+        transport: 'streamable-http',
+        command: '',
+        cwd: '',
+        args: [''],
+        env: [{ key: '', ref: '', value: '' }],
+        url: 'https://example.test/mcp',
+        headers: [{ name: '', ref: '', value: '' }],
+        enabled: true,
+        startupTimeoutMs: '',
+        closeTimeoutMs: '',
+        toolCallTimeoutMs: '',
+        toolLoading: 'eager',
+        oauthEnabled: true,
+        oauthClientId: 'client-1',
+        oauthScope: '',
+        // A draft persisted by the pre-gate version could still carry this.
+        credentialKey: 'mcp-client/other',
+      }),
+    )
+    const mounted = mountSection({ servers: [], overrides: {} })
+    await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    expect(mounted.text()).toContain(t('editor.restored'))
+    // Restore applies the same detection as a saved-row prefill (no crash, the
+    // foreign key is gone), but the migration notice is EDIT-ONLY: an add mints
+    // a fresh key, so "re-derives from the server name" would be wrong copy.
+    expect(mounted.text()).not.toContain(t('auth.keyMigrated'))
+    buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+    await flush()
+    const write = mounted.calls.writeArgs.find((entry) => entry.action === 'addServer')
+    expect(write).toBeDefined()
+    const input = write!.args[0] as ServerSaveInput
+    const key = (input.server as { oauth?: { credentialKey?: string } }).oauth?.credentialKey
+    expect(key).toMatch(/^mcp-client\/mcp-scope-[0-9a-f]{12}$/)
+  })
 
+  it('lets the fresh row key win over a stale persisted edit-draft key', async () => {
+    const rowKey = 'mcp-client/mcp-scope-aaaaaaaaaaaa'
+    const staleKey = 'mcp-client/mcp-scope-bbbbbbbbbbbb'
+    sessionStorage.setItem(
+      'mcp-scope.draft.v3:edit:remote',
+      JSON.stringify({
+        name: 'remote',
+        transport: 'streamable-http',
+        command: '',
+        cwd: '',
+        args: [''],
+        env: [{ key: '', ref: '', value: '' }],
+        url: 'https://example.test/mcp',
+        headers: [{ name: '', ref: '', value: '' }],
+        enabled: true,
+        startupTimeoutMs: '',
+        closeTimeoutMs: '',
+        toolCallTimeoutMs: '',
+        toolLoading: 'eager',
+        oauthEnabled: true,
+        oauthClientId: 'client-1',
+        oauthScope: '',
+        credentialKey: staleKey,
+      }),
+    )
+    const replaced: unknown[][] = []
+    const mounted = mountSection(
+      { servers: [oauthHttp('remote', rowKey)], overrides: {} },
+      {
+        replaceServer: async (...args) => {
+          replaced.push(args)
+          return { ok: true }
+        },
+      },
+      { wsItems: WS, runtime: runtimeWith('remote') },
+    )
+    await flush()
+    const detail = await openServer(mounted, 'remote')
+    buttonByText(detail, t('server.edit'))!.click()
+    await flush()
+    // The row is the record-identity authority: the stale draft must not show a
+    // migration or rebind the row to its old key.
+    expect(mounted.text()).not.toContain(t('auth.keyMigrated'))
+    buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+    await flush()
+    expect(replaced).toHaveLength(1)
+    const input = (replaced[0] as [string, ServerSaveInput])[1]
+    expect((input.server as { oauth?: { credentialKey?: string } }).oauth?.credentialKey).toBe(rowKey)
+  })
+
+  it('requires re-authorization after an OAuth-OFF save of a MINTED-key row', async () => {
+    // A MINTED random key cannot be recovered from the name: saving with OAuth
+    // OFF drops it, and the reopen derives a DIFFERENT key -> re-authorization.
+    vi.stubGlobal('crypto', webcrypto)
+    try {
+      const minted = 'mcp-client/mcp-scope-0123456789ab'
+      const saved: ServerDef[] = []
+      const mounted = mountSection(
+        { servers: [oauthHttp('remote', minted)], overrides: {} },
+        {
+          replaceServer: async (_old, input) => {
+            saved.push(input.server)
+            return { ok: true }
+          },
+        },
+        { wsItems: WS, runtime: runtimeWith('remote') },
+      )
+      await flush()
+      let detail = await openServer(mounted, 'remote')
+      buttonByText(detail, t('server.edit'))!.click()
+      await flush()
+      // ONE: save with OAuth OFF -> the document cannot carry the key at all.
+      document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
+      await flush()
+      buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+      await flush()
+      expect(saved).toHaveLength(1)
+      expect((saved[0] as { oauth?: unknown }).oauth).toBeUndefined()
+      mounted.commitDoc({ servers: [saved[0]!], overrides: {}, disabled: {} })
+      await flush()
+      // TWO: reopen and re-enable. Edit mode derives from the name again, which
+      // is NOT the minted record: the old grant is orphaned (re-auth needed).
+      buttonByText(mounted.host, t('server.back'))!.click()
+      await flush()
+      detail = await openServer(mounted, 'remote')
+      buttonByText(detail, t('server.edit'))!.click()
+      await flush()
+      buttonByText(mounted.host, t('editor.advanced'))!.click()
+      await flush()
+      document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
+      await flush()
+      buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+      await flush()
+      expect(saved).toHaveLength(2)
+      const reopenedKey = (saved[1] as { oauth?: { credentialKey?: string } }).oauth?.credentialKey
+      expect(reopenedKey).toMatch(/^mcp-client\/mcp-scope-[0-9a-f]{16}$/)
+      expect(reopenedKey).not.toBe(minted)
+      expect(reopenedKey).toBe(await deriveCredentialKeyFromName('remote'))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('re-derives the SAME key after an OAuth-OFF save of a legacy derive-by-name row', async () => {
+    // A legacy row has no persisted key: every save derives sha256(name)[:16],
+    // so an OFF save/reopen reproduces the SAME record -> the grant survives.
+    vi.stubGlobal('crypto', webcrypto)
+    try {
+      const row: ServerDef = {
+        serverName: 'remote',
+        transport: 'streamable-http',
+        url: 'https://example.test/mcp',
+        oauth: { clientId: 'client-1' },
+      }
+      const saved: ServerDef[] = []
+      const mounted = mountSection(
+        { servers: [row], overrides: {} },
+        {
+          replaceServer: async (_old, input) => {
+            saved.push(input.server)
+            return { ok: true }
+          },
+        },
+        { wsItems: WS, runtime: runtimeWith('remote') },
+      )
+      await flush()
+      let detail = await openServer(mounted, 'remote')
+      buttonByText(detail, t('server.edit'))!.click()
+      await flush()
+      // ONE: the first edit persists the derived key (rename keeps the grant).
+      buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+      await flush()
+      expect(saved).toHaveLength(1)
+      const persisted = (saved[0] as { oauth?: { credentialKey?: string } }).oauth?.credentialKey
+      expect(persisted).toBe(await deriveCredentialKeyFromName('remote'))
+      mounted.commitDoc({ servers: [saved[0]!], overrides: {}, disabled: {} })
+      await flush()
+      // TWO: the OFF save drops the key from the document...
+      buttonByText(mounted.host, t('server.back'))!.click()
+      await flush()
+      detail = await openServer(mounted, 'remote')
+      buttonByText(detail, t('server.edit'))!.click()
+      await flush()
+      document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
+      await flush()
+      buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+      await flush()
+      expect(saved).toHaveLength(2)
+      expect((saved[1] as { oauth?: unknown }).oauth).toBeUndefined()
+      mounted.commitDoc({ servers: [saved[1]!], overrides: {}, disabled: {} })
+      await flush()
+      // THREE: re-enabling derives the SAME key, so the stored grant is still
+      // referenced and NO re-authorization is required.
+      buttonByText(mounted.host, t('server.back'))!.click()
+      await flush()
+      detail = await openServer(mounted, 'remote')
+      buttonByText(detail, t('server.edit'))!.click()
+      await flush()
+      buttonByText(mounted.host, t('editor.advanced'))!.click()
+      await flush()
+      document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
+      await flush()
+      buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+      await flush()
+      expect(saved).toHaveLength(3)
+      const reopened = (saved[2] as { oauth?: { credentialKey?: string } }).oauth?.credentialKey
+      expect(reopened).toBe(persisted)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})

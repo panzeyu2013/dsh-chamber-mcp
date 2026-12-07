@@ -10,7 +10,7 @@
  *
  * - getSnapshot(): RuntimeSnapshot and subscribe(listener) — the hook seat.
  *   RuntimeSnapshot = { phase: 'loading'|'ready'|'unavailable'|'error', at?,
- *   servers: Record<string, ServerRuntimeView>, error? }; error is the
+ *   servers: Record<string, RuntimeServerView>, error? }; error is the
  *   host-fixed fallback message of the last FAILED refresh (the document UI
  *   keeps working regardless).
  * - refresh({ silent?, server? }) — full pass (failure folds into the snapshot)
@@ -65,6 +65,12 @@ import {
   MCP_SCOPE_ACTION_PATH,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
+  RUNTIME_ACTION_KINDS,
+  RUNTIME_ACTION_STATES,
+  RUNTIME_AUTHORIZATION_PHASES,
+  RUNTIME_AUTHORIZATION_REASONS,
+  RUNTIME_CHAIN_JOB_KINDS,
+  RUNTIME_PHASES,
   type HostFleetView,
   type HostServerView,
   type RuntimeActionKind,
@@ -161,7 +167,7 @@ export interface RuntimeActionSessionView {
   readonly startedAt: number
   readonly deadlineAt: number
   readonly settledAt?: number
-  /** Fixed wire/browser failure code of a failed, timed-out or reconciled session. */
+  /** Open string: an unknown/future code degrades to the generic action copy. */
   readonly code?: string
   readonly reason?: RuntimeActionTimeoutReason
   /** Heuristic only (see {@link RuntimeActionLikelihood}). */
@@ -187,7 +193,7 @@ export type RuntimeActionSessions = Readonly<Record<string, ServerActionSessions
 export interface RuntimeSnapshot {
   phase: 'loading' | 'ready' | 'unavailable' | 'error'
   at?: number
-  servers: Readonly<Record<string, ServerRuntimeView>>
+  servers: Readonly<Record<string, RuntimeServerView>>
   /** Official-plane ledger (full views only; absent on single-server refreshes). */
   host?: HostFleetView
   /** Host-fixed fallback message of the last failed refresh (never upstream text). */
@@ -242,7 +248,7 @@ export interface RuntimeStore {
 }
 
 /** Why a bounded browser request was aborted (never crosses the wire). */
-export type RuntimeCallAbortReason = 'budget' | 'reset' | 'dispose' | 'wait-superseded'
+export type RuntimeCallAbortReason = 'budget' | 'reset' | 'dispose' | 'wait-superseded' | 'transport'
 
 /** Failure of one runtime call; carries the host's stable code when present. */
 export class RuntimeCallError extends Error {
@@ -257,6 +263,12 @@ export class RuntimeCallError extends Error {
    */
   readonly routeMissing: boolean
   /**
+   * True when the origin ANSWERED but the body carried no wire envelope (an
+   * HTML/proxy page, a gateway error page, a non-JSON 2xx). Such an answer
+   * cannot prove the host did not run the action.
+   */
+  readonly envelopeMissing: boolean
+  /**
    * True when the BROWSER aborted the request at a budget/connection deadline.
    * A local abort never proves the host-side outcome, so the store settles such
    * a call as unknown (never as a business failure).
@@ -265,13 +277,19 @@ export class RuntimeCallError extends Error {
   constructor(
     code: string,
     message: string,
-    options: { status?: number; routeMissing?: boolean; reason?: RuntimeCallAbortReason } = {},
+    options: {
+      status?: number
+      routeMissing?: boolean
+      envelopeMissing?: boolean
+      reason?: RuntimeCallAbortReason
+    } = {},
   ) {
     super(message)
     this.name = 'RuntimeCallError'
     this.code = code
     this.status = options.status
     this.routeMissing = options.routeMissing === true
+    this.envelopeMissing = options.envelopeMissing === true
     this.reason = options.reason
   }
 }
@@ -284,29 +302,11 @@ interface Envelope<T> {
 
 const EMPTY: RuntimeSnapshot = Object.freeze({ phase: 'loading', servers: Object.freeze({}) }) as RuntimeSnapshot
 
-const HOST_PHASES: ReadonlySet<string> = new Set([
-  'connected',
-  'connecting',
-  'reconnecting',
-  'waiting-credentials',
-  'waiting-authorization',
-  'failed',
-  'stopped',
-  'disabled',
-  'unknown',
-])
-
-const AUTH_PHASES: ReadonlySet<string> = new Set([
-  'starting',
-  'waiting-browser',
-  'exchanging',
-  'committing',
-  'authorized',
-  'cancelled',
-  'failed',
-])
-
-const AUTH_REASONS: ReadonlySet<string> = new Set(['missing', 'expired', 'binding', 'rejected', 'scope'])
+// Derived from the wire tables: a new union member without a table entry is a
+// compile error in wire.ts, and the browser accepts exactly the table keys.
+const HOST_PHASES: ReadonlySet<string> = new Set(Object.keys(RUNTIME_PHASES))
+const AUTH_PHASES: ReadonlySet<string> = new Set(Object.keys(RUNTIME_AUTHORIZATION_PHASES))
+const AUTH_REASONS: ReadonlySet<string> = new Set(Object.keys(RUNTIME_AUTHORIZATION_REASONS))
 
 /** Client-minted action id grammar (mirrors the host's additive validation). */
 const ACTION_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/
@@ -320,42 +320,14 @@ const CHAIN_JOB_CAP = 8
 /** Configured server-name contract (the keys of every session/row table). */
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/
 
-/** The seven frozen action kinds (a new wire kind must be added here). */
-const ACTION_VIEW_KINDS: ReadonlySet<string> = new Set([
-  'connect',
-  'disconnect',
-  'restart',
-  'test',
-  'authorize',
-  'cancel-authorization',
-  'sign-out',
-])
+/** The seven frozen action kinds (derived from the wire table). */
+const ACTION_VIEW_KINDS: ReadonlySet<string> = new Set(Object.keys(RUNTIME_ACTION_KINDS))
 
-/** Lifecycle states of one host action view. */
-const ACTION_VIEW_STATES: ReadonlySet<string> = new Set(['queued', 'running', 'settled', 'failed'])
-
-/** Fixed action business codes accepted inside an additive action view. */
-const ACTION_ERROR_CODES: ReadonlySet<string> = new Set([
-  'bad-request',
-  'not-found',
-  'not-connected',
-  'disabled',
-  'conflict',
-  'cleanup',
-  'load',
-  'config',
-  'oauth-not-configured',
-  'oauth-unavailable',
-  'oauth-busy',
-  'oauth-required',
-  'oauth-failed',
-  'oauth-cleanup',
-  'timeout',
-  'internal',
-])
+/** Lifecycle states of one host action view (derived from the wire table). */
+const ACTION_VIEW_STATES: ReadonlySet<string> = new Set(Object.keys(RUNTIME_ACTION_STATES))
 
 /** Job kinds of the additive chain projection. */
-const CHAIN_JOB_KINDS: ReadonlySet<string> = new Set(['action', 'reconcile'])
+const CHAIN_JOB_KINDS: ReadonlySet<string> = new Set(Object.keys(RUNTIME_CHAIN_JOB_KINDS))
 
 /** Fixed browser-side timeout sentence (never upstream prose). */
 const TIMEOUT_MESSAGE = 'the request did not settle before the browser budget'
@@ -395,14 +367,41 @@ function asRuntimeCallError(error: unknown): RuntimeCallError {
 }
 
 /**
- * Whether a failure leaves the host-side outcome UNKNOWN (never a business
- * refusal): a local budget/reset abort or an HTTP 504 (host route deadline or
- * the chamber gateway's own upstream timeout).
+ * One classification of a bounded call failure:
+ * - `unknown`: the host may still be executing (budget/reset/dispose abort, or
+ *   a 504 / the fixed `timeout` code — WITH or WITHOUT our envelope: the host
+ *   reply deadline answers an enveloped 504 while the action keeps running);
+ * - `unreachable`: every base answered route-missing (the POST was never
+ *   delivered, so a retry is safe but the action certainly did not run);
+ * - `refused`: a business refusal (a non-504 envelope).
  */
-function isUnknownOutcome(error: RuntimeCallError): boolean {
-  if (error.reason === 'budget' || error.reason === 'reset' || error.reason === 'dispose') return true
-  if (error.reason === 'wait-superseded') return false
-  return error.code === 'timeout' || error.status === 504
+type CallFailureKind = 'unknown' | 'refused' | 'unreachable'
+function classifyCallFailure(error: RuntimeCallError): CallFailureKind {
+  if (error.routeMissing) return 'unreachable'
+  if (
+    error.reason === 'budget' ||
+    error.reason === 'reset' ||
+    error.reason === 'dispose' ||
+    error.reason === 'transport'
+  ) {
+    return 'unknown'
+  }
+  if (error.reason === 'wait-superseded') return 'refused'
+  if (error.status === 504 || error.code === 'timeout') return 'unknown'
+  // An ANSWERED request whose body is not our envelope cannot prove the host
+  // did not execute the action: a non-JSON 2xx (a proxy/login page) or a 5xx
+  // gateway page is an UNKNOWN outcome (reconciled like a budget expiry), and so
+  // is a 408: the upstream may still be processing the delivered request. Other
+  // 4xx no-envelope answers (401/403/429/...) are the gateway refusing before
+  // or at the plugin route, so they stay deterministic refusals.
+  if (
+    error.envelopeMissing &&
+    error.status !== undefined &&
+    (error.status >= 500 || error.status < 300 || error.status === 408)
+  ) {
+    return 'unknown'
+  }
+  return 'refused'
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -453,14 +452,28 @@ function isHostRow(value: unknown): value is HostServerView {
   return true
 }
 
+/**
+ * Browser-side projection of one host action-journal entry. The host wire code
+ * union is CLOSED, but the browser deliberately keeps an unknown/future code as
+ * an open string (all display paths degrade it to the generic action-failure
+ * copy) instead of asserting it into that union.
+ */
+export type ProjectedActionView = Omit<RuntimeActionView, 'code'> & { readonly code?: string }
+
+/** Server row whose journal codes are open (see {@link ProjectedActionView}). */
+export type RuntimeServerView = Omit<ServerRuntimeView, 'lastAction' | 'actions'> & {
+  readonly lastAction?: ProjectedActionView
+  readonly actions?: readonly ProjectedActionView[]
+}
+
 /** Validate one additive action view (bad entries are dropped, never rendered). */
-function projectActionView(value: unknown): RuntimeActionView | undefined {
+function projectActionView(value: unknown): ProjectedActionView | undefined {
   if (!isRecord(value)) return undefined
   if (typeof value.id !== 'string' || !ACTION_ID_PATTERN.test(value.id)) return undefined
   if (typeof value.action !== 'string' || !ACTION_VIEW_KINDS.has(value.action)) return undefined
   if (typeof value.state !== 'string' || !ACTION_VIEW_STATES.has(value.state)) return undefined
   const phase = typeof value.phase === 'string' && HOST_PHASES.has(value.phase) ? (value.phase as RuntimePhase) : undefined
-  const code = typeof value.code === 'string' && ACTION_ERROR_CODES.has(value.code) ? value.code : undefined
+  const code = typeof value.code === 'string' ? value.code : undefined
   const times: { startedAt?: number; settledAt?: number; durationMs?: number; abandonedAt?: number } = {}
   for (const key of ['startedAt', 'settledAt', 'durationMs', 'abandonedAt'] as const) {
     const raw = value[key]
@@ -474,7 +487,7 @@ function projectActionView(value: unknown): RuntimeActionView | undefined {
     action: value.action as RuntimeActionKind,
     state: value.state as RuntimeActionState,
     ...(phase === undefined ? {} : { phase }),
-    ...(code === undefined ? {} : { code: code as RuntimeActionView['code'] }),
+    ...(code === undefined ? {} : { code }),
     ...times,
   }
 }
@@ -994,8 +1007,8 @@ interface SessionRecord {
 /** One status snapshot worth of host action evidence for one server. */
 interface HostProjection {
   at?: number
-  actions?: readonly RuntimeActionView[]
-  lastAction?: RuntimeActionView
+  actions?: readonly ProjectedActionView[]
+  lastAction?: ProjectedActionView
 }
 
 /** Baseline of the host projection captured when one session is dispatched. */
@@ -1035,28 +1048,29 @@ interface StartSessionOptions<T> {
  * — a bad journal entry must not hide a healthy row — and the action ring is
  * capped at {@link ACTION_RING_CAP} entries.
  */
-function projectServerRow(value: unknown): ServerRuntimeView | undefined {
+function projectServerRow(value: unknown): RuntimeServerView | undefined {
   if (!isServerRow(value)) return undefined
-  const row = value as ServerRuntimeView
-  const view: Record<string, unknown> = {
-    name: row.name,
-    phase: row.phase,
-    configured: row.configured,
-  }
-  for (const key of ['toolCount', 'attempts', 'maxAttempts', 'nextRetryAt', 'connectedAt', 'syncedAt'] as const) {
-    const raw = row[key]
-    if (isFiniteNumber(raw)) view[key] = raw
-  }
-  if (typeof row.authReason === 'string' && AUTH_REASONS.has(row.authReason)) view.authReason = row.authReason
-  if (row.error !== undefined && isRecord(row.error) && typeof row.error.code === 'string') {
-    view.error = { code: row.error.code }
-  }
+  // `isServerRow` narrows to the closed WIRE row; the projection widens only the
+  // additive action codes (unknown/future ones are preserved and degraded).
+  const row = value
+  // The three wire numbers are REQUIRED in the projection type: a malformed row
+  // that passed `isServerRow` without them degrades to 0 (the UI's "no count").
+  const toolCount = isFiniteNumber(row.toolCount) ? row.toolCount : 0
+  const attempts = isFiniteNumber(row.attempts) ? row.attempts : 0
+  const maxAttempts = isFiniteNumber(row.maxAttempts) ? row.maxAttempts : 0
+  const nextRetryAt = isFiniteNumber(row.nextRetryAt) ? row.nextRetryAt : undefined
+  const connectedAt = isFiniteNumber(row.connectedAt) ? row.connectedAt : undefined
+  const syncedAt = isFiniteNumber(row.syncedAt) ? row.syncedAt : undefined
+  const authReason = typeof row.authReason === 'string' && AUTH_REASONS.has(row.authReason) ? row.authReason : undefined
+  const error =
+    row.error !== undefined && isRecord(row.error) && typeof row.error.code === 'string'
+      ? { code: row.error.code }
+      : undefined
   const authorization = projectAuthorizationView(row.authorization)
-  if (authorization !== undefined) view.authorization = authorization
   const lastAction = projectActionView(row.lastAction)
-  if (lastAction !== undefined) view.lastAction = lastAction
+  let actions: readonly ProjectedActionView[] | undefined
   if (Array.isArray(row.actions)) {
-    const ring: RuntimeActionView[] = []
+    const ring: ProjectedActionView[] = []
     // Bound the scan hard before validation; the PUBLISHED ring is capped to
     // the wire cap after dropping malformed entries.
     for (const entry of row.actions.slice(0, 64)) {
@@ -1064,9 +1078,24 @@ function projectServerRow(value: unknown): ServerRuntimeView | undefined {
       if (action !== undefined) ring.push(action)
       if (ring.length >= ACTION_RING_CAP) break
     }
-    view.actions = ring.slice(0, ACTION_RING_CAP)
+    actions = ring.slice(0, ACTION_RING_CAP)
   }
-  return view as unknown as ServerRuntimeView
+  return {
+    name: row.name,
+    phase: row.phase,
+    configured: row.configured,
+    toolCount,
+    attempts,
+    maxAttempts,
+    ...(nextRetryAt === undefined ? {} : { nextRetryAt }),
+    ...(connectedAt === undefined ? {} : { connectedAt }),
+    ...(syncedAt === undefined ? {} : { syncedAt }),
+    ...(authReason === undefined ? {} : { authReason }),
+    ...(error === undefined ? {} : { error }),
+    ...(authorization === undefined ? {} : { authorization }),
+    ...(lastAction === undefined ? {} : { lastAction }),
+    ...(actions === undefined ? {} : { actions }),
+  }
 }
 
 /**
@@ -1101,7 +1130,7 @@ function sessionViewsEqual(a: RuntimeActionSessionView | undefined, b: RuntimeAc
 function guessLikelihood(
   action: RuntimeActionSessionKind,
   baseline: SessionBaseline,
-  view: ServerRuntimeView | undefined,
+  view: RuntimeServerView | undefined,
 ): RuntimeActionLikelihood | undefined {
   switch (action) {
     case 'connect':
@@ -1238,7 +1267,13 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
     try {
       response = await fetchLike(url, init)
     } catch (error) {
-      throw new RuntimeCallError('unavailable', error instanceof Error ? error.message : 'runtime route unreachable')
+      // A transport rejection may have DELIVERED the request (the response was
+      // lost), so it is an unknown outcome, never a business refusal.
+      throw new RuntimeCallError(
+        'unavailable',
+        error instanceof Error ? error.message : 'runtime route unreachable',
+        { reason: 'transport' },
+      )
     }
     let payload: Envelope<T> | undefined
     try {
@@ -1262,7 +1297,13 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         ' (HTTP ' +
         String(response.status) +
         ')'
-      throw new RuntimeCallError('unavailable', detail, { status: response.status, routeMissing: missing })
+      throw new RuntimeCallError('unavailable', detail, {
+        status: response.status,
+        routeMissing: missing,
+        // An answered request without our envelope cannot prove the host did not
+        // execute the action; classifyCallFailure reconciles a 2xx/5xx answer.
+        envelopeMissing: true,
+      })
     }
     if (payload.ok !== true) {
       const code = payload.error?.code ?? 'error'
@@ -1279,13 +1320,24 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
    * delivered twice by accident. The base that answered is remembered and
    * re-validated on every call, so a stale guess self-heals.
    */
-  async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  async function call<T>(path: string, init?: RequestInit, retryBases = false): Promise<T> {
     let last: RuntimeCallError | undefined
     let answered: T | undefined
     let delivered = false
     const generation = baseGeneration
     const killedHere = new Set<string>()
-    for (const base of candidateBases()) {
+    // A never-delivered request may re-try a dead-cached base once: without
+    // this, a user Retry after a transient 404 issues ZERO requests (the dead
+    // set suppressed every candidate) and fails locally. A POST is safe by
+    // definition (it never reached a host); a READ-ONLY caller opts in because
+    // a GET has no side effect and its Retry must reach the network.
+    const isWrite = (init?.method ?? 'GET').toUpperCase() === 'POST'
+    let candidates = candidateBases()
+    if (candidates.length === 0 && (isWrite || retryBases)) {
+      deadBases.clear()
+      candidates = candidateBases()
+    }
+    for (const base of candidates) {
       try {
         answered = await callOnce<T>(base + path, init)
         if (generation === baseGeneration) {
@@ -1328,11 +1380,11 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         discoveryInFlight = undefined
         discoveryAbort = undefined
       }
-      if (generation !== baseGeneration) return call<T>(path, init)
+      if (generation !== baseGeneration) return call<T>(path, init, retryBases)
       if (found !== undefined && !killedHere.has(found)) {
         recoveredBase = found
         deadBases.delete(found)
-        return call<T>(path, init)
+        return call<T>(path, init, retryBases)
       }
     }
     throw last ?? new RuntimeCallError('error', 'runtime route failed')
@@ -1371,7 +1423,7 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         )
         if (generation !== baseGeneration) return
         recordProjection(value, true)
-        const servers: Record<string, ServerRuntimeView> = {}
+        const servers: Record<string, RuntimeServerView> = {}
         for (const server of value.servers) {
           const row = projectServerRow(server)
           if (row !== undefined) servers[row.name] = row
@@ -1438,7 +1490,7 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
       )
       if (generation !== baseGeneration) return
       recordProjection(value, false)
-      const servers: Record<string, ServerRuntimeView> = { ...snapshot.servers }
+      const servers: Record<string, RuntimeServerView> = { ...snapshot.servers }
       for (const entry of value.servers) {
         const row = projectServerRow(entry)
         if (row !== undefined) servers[row.name] = row
@@ -1515,7 +1567,11 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
 
   /** Refresh the runtime status (see {@link RuntimeStore.refresh}). */
   async function refresh(refreshOptions?: RuntimeRefreshOptions): Promise<void> {
-    if (refreshOptions?.silent !== true) discoveryAttempts = 0
+    if (refreshOptions?.silent !== true) {
+      // Explicit refresh re-arms discovery + dead bases (see call()).
+      discoveryAttempts = 0
+      deadBases.clear()
+    }
     const server = refreshOptions?.server
     if (typeof server === 'string') return refreshServer(server)
     return refreshAll(refreshOptions)
@@ -1615,7 +1671,10 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
   }
 
   /** Find the host action view whose id matches this session, if any. */
-  function hostActionOf(projection: HostProjection | undefined, actionId: string | undefined): RuntimeActionView | undefined {
+  function hostActionOf(
+    projection: HostProjection | undefined,
+    actionId: string | undefined,
+  ): ProjectedActionView | undefined {
     if (projection === undefined || actionId === undefined) return undefined
     if (projection.lastAction?.id === actionId) return projection.lastAction
     return projection.actions?.find((action) => action.id === actionId)
@@ -1744,7 +1803,8 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         return value
       } catch (error) {
         const failure = asRuntimeCallError(error)
-        if (isUnknownOutcome(failure)) {
+        const kind = classifyCallFailure(failure)
+        if (kind === 'unknown') {
           const timeoutReason: RuntimeActionTimeoutReason | undefined =
             failure.reason === 'budget' || failure.reason === 'reset' || failure.reason === 'dispose'
               ? failure.reason
@@ -1760,7 +1820,12 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
             void reconcileSession(record, baseline)
           }
         } else {
-          completeSession(record, { state: 'failed', code: failure.code })
+          completeSession(record, {
+            state: 'failed',
+            // A never-mounted route is a fixed `unavailable`; a business refusal
+            // keeps its wire code.
+            code: kind === 'unreachable' ? 'unavailable' : failure.code,
+          })
         }
         throw error
       }
@@ -2033,8 +2098,9 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         lane: 'tools',
         action: 'tools',
         budgetMs: budgets.tools,
+        // Read-only user-visible Retry: re-arm dead bases (see call()).
         run: ({ signal }) =>
-          call<ToolListView>(RUNTIME_TOOLS_PATH + '?server=' + encodeURIComponent(name), { signal }),
+          call<ToolListView>(RUNTIME_TOOLS_PATH + '?server=' + encodeURIComponent(name), { signal }, true),
       })
     },
     onCredentialRecordUpdated(key) {

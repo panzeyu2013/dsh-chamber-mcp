@@ -81,6 +81,13 @@ describe('locales: en/zh parity', () => {
     expect(en['auth.popupBlocked']).toContain('authorization')
     expect(zh['auth.popupBlocked'].length).toBeGreaterThan(0)
     expect(en['auth.derivedKeyHint'].length).toBeGreaterThan(0)
+    // Cross-plugin credential-key migration is a fixed, visible notice in both
+    // locales (the save re-derives the key; the old grant needs re-authorization).
+    expect(en['auth.keyMigrated']).toContain('another plugin namespace')
+    expect(zh['auth.keyMigrated']).toContain('不属于本插件命名空间')
+    // The additive `stale` runtime code has a fixed sentence (never raw prose).
+    expect(en['runtime.error.stale']).toBe('The definition changed; retry.')
+    expect(zh['runtime.error.stale']).toBe('定义已变更，请重试。')
     // On-demand catalog copy + loader tool title.
     expect(en['tool.loaderName']).toBe('Load tools')
     expect(zh['tool.loaderName']).toBe('加载工具')

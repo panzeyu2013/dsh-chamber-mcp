@@ -42,6 +42,7 @@ function fakeHandle(closeResult: McpCloseResult = { closeConfirmed: true }): Mcp
     current: () => ({ state: 'connected', toolCount: 1, connectedAt: 1 }),
     closure: () => closeResult,
     onChange: () => () => {},
+    registers: () => false,
   }
 }
 

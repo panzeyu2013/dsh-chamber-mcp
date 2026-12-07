@@ -472,6 +472,23 @@ describe('mcp-scope runtime routes', () => {
     await expectStatus({ action: 'sign-out', server: 'x' }, 500, 'oauth-cleanup')
   })
 
+  it('maps the additive stale action code to 409', async () => {
+    const { routes, ready } = await mount(
+      fakeManager({
+        connect: async () => {
+          throw new RuntimeActionError('stale', 'the definition changed while the action was queued')
+        },
+      }),
+    )
+    await ready
+    const response = await post(routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, { action: 'connect', server: 'x' })
+    expect(response.status).toBe(409)
+    expect(((await response.json()) as { ok: boolean; error: { code: string } })).toMatchObject({
+      ok: false,
+      error: { code: 'stale' },
+    })
+  })
+
   it('serves tool identity, distinguishing not-connected from not-found and catalog from definitions', async () => {
     const { routes, ready } = await mount(
       fakeManager({
@@ -766,6 +783,27 @@ describe('action reply deadline, logs and idempotency key', () => {
       action: 'restart',
       server: 'x',
       actionId: 'bad id!',
+    })
+    expect(response.status).toBe(400)
+    expect(called).toBe(0)
+    await mounted.ctx.fiber.dispose()
+  })
+
+  it('rejects the host- reserved actionId namespace without calling the manager', async () => {
+    let called = 0
+    const mounted = await mount(
+      fakeManager({
+        runAction: async (request) => {
+          called += 1
+          return action(request.server)
+        },
+      }),
+    )
+    await mounted.ready
+    const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
+      action: 'restart',
+      server: 'x',
+      actionId: 'host-7',
     })
     expect(response.status).toBe(400)
     expect(called).toBe(0)

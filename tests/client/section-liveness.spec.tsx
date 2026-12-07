@@ -284,4 +284,76 @@ describe('client session liveness in the detail', () => {
     expect(replies).toHaveLength(1)
     store.dispose()
   })
+
+  it('re-probes a dead base on the user-visible Refresh and on its Retry', async () => {
+    // Every status request answers like the chamber static layer (404, no
+    // envelope), so the one base is remembered as dead after the first pass.
+    let statusGets = 0
+    const store = createRuntimeStore({
+      budgets: { status: 200, discovery: 50 },
+      fetchLike: async (input) => {
+        if (String(input).startsWith(RUNTIME_STATUS_PATH)) statusGets += 1
+        return new Response('<html>not mounted</html>', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        })
+      },
+    })
+    const mounted = mountSection(doc(), {}, { wsItems: WS, runtimeStore: store })
+    await flush()
+    // Let the mount's first silent pass reach the injected fetch (2ms flush can
+    // run ahead of the store's async first pass on a cold worker).
+    await wait(40)
+    await flush()
+    expect(statusGets).toBeGreaterThan(0)
+    const detail = await openServer(mounted, 'alpha')
+    const afterFirstPass = statusGets
+    // The detail Refresh is user-initiated (never the silent poll): it must
+    // issue a REAL request instead of resolving locally with zero fetches.
+    buttonByText(detail, t('runtime.refresh'))!.click()
+    await wait(20)
+    await flush()
+    expect(statusGets).toBeGreaterThan(afterFirstPass)
+    // The failed refresh lane offers a Retry; that too must reach the network.
+    const retry = buttonByText(mounted.host, t('action.retry'))
+    expect(retry, 'the failed refresh notice has no Retry').toBeDefined()
+    const beforeRetry = statusGets
+    retry!.click()
+    await wait(20)
+    await flush()
+    expect(statusGets).toBeGreaterThan(beforeRetry)
+    store.dispose()
+  })
+
+  it('offers a visible Retry for an empty document after an all-dead pass', async () => {
+    let statusGets = 0
+    const store = createRuntimeStore({
+      budgets: { status: 200, discovery: 50 },
+      fetchLike: async (input) => {
+        if (String(input).startsWith(RUNTIME_STATUS_PATH)) statusGets += 1
+        return new Response('<html>not mounted</html>', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        })
+      },
+    })
+    // The EMPTY-document / Host-tab shape: no per-server row exists to hang a
+    // notification on, so the failed SNAPSHOT itself must offer the Retry.
+    const mounted = mountSection({ servers: [], overrides: {} }, {}, { wsItems: WS, runtimeStore: store })
+    await flush()
+    await wait(40)
+    await flush()
+    expect(statusGets).toBeGreaterThan(0)
+    expect(mounted.text()).toContain(t('runtime.stale'))
+    const retry = buttonByText(mounted.host, t('action.retry'))
+    expect(retry, 'the failed empty snapshot has no visible Retry').toBeDefined()
+    const before = statusGets
+    retry!.click()
+    await wait(40)
+    await flush()
+    // The visible Retry is non-silent: it re-arms the dead-base cache and
+    // issues a real request instead of resolving locally with zero fetches.
+    expect(statusGets).toBeGreaterThan(before)
+    store.dispose()
+  })
 })

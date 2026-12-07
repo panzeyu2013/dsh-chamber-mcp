@@ -71,7 +71,7 @@ jobs:
 
       - name: Install dependencies
         # No --legacy-peer-deps: every @deepseek-ai devDep is pinned to the
-        # SAME resolved generation (0.2.3-alpha.2), so
+        # SAME resolved generation (0.2.3-alpha.4), so
         # npm resolves the peer graph unaided — the release gate must resolve
         # exactly like the CI gate in ci.yml (see its comment for the rationale).
         run: npm ci --no-audit --no-fund
@@ -110,22 +110,15 @@ jobs:
       # release by tag and silently UPDATES it, discarding the fresh body.
       # A published release for this version is therefore a hard stop; only
       # stale drafts from an aborted run are deleted first.
-      - name: Refuse re-publishing an existing release
-        if: ${{ !inputs.dry_run }}
+      - name: Refuse re-publishing an existing release (fail closed)
+        # Tag pushes only: a manual dispatch must never mutate a Release. The
+        # decision logic lives in scripts/release-guard.mjs (unit-tested): a 404
+        # proceeds, a 200 draft is deleted, a 200 published release and every
+        # auth/network/other error fail closed.
+        if: ${{ !inputs.dry_run && github.event_name == 'push' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if gh release view "v${{ env.PKG_VERSION }}" --json id,draft --jq '{id,draft}' >/tmp/rel.json 2>/dev/null; then
-            draft=$(jq -r '.draft' /tmp/rel.json)
-            if [ "$draft" = "true" ]; then
-              echo "stale draft v${{ env.PKG_VERSION }} exists — deleting before re-release"
-              gh release delete "v${{ env.PKG_VERSION }}" --yes --cleanup-tag=false
-            else
-              echo "::error::release v${{ env.PKG_VERSION }} is already published; refusing to overwrite"
-              exit 1
-            fi
-          fi
+        run: node scripts/release-guard.mjs "$PKG_VERSION"
 
       # ------------------------------------------------------------------
       # Temporarily disabled — npm publish. Re-enable when ready:

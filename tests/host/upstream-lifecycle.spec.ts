@@ -76,7 +76,7 @@ describe('official instance lifecycle through the production manager', () => {
     }
   }, 30_000)
 
-  it('remounts once on a definition change, keeping the old generation published until the new one lands', async () => {
+  it('remounts once on a definition change and revokes the old generation first', async () => {
     const b = await bootManager({ doc: docOf([stdioRow('fix')]) })
     try {
       const first = await connectOne(b)
@@ -93,9 +93,9 @@ describe('official instance lifecycle through the production manager', () => {
       await waitFor(() => b.seatHistory.length === 2, 'the remount seat')
       expect(b.seatHistory[0]).toBe(first)
       expect(firstInstance.disposed).toBe(true)
-      // revokeFirst=false: the previous generation stays model-visible until the
-      // new instance publishes its own.
-      expect(b.applier.removals).toHaveLength(removalsBefore)
+      // v2: a definition change revokes the previous generation BEFORE the
+      // teardown so a failed remount cannot leave stale tools model-visible.
+      expect(b.applier.removals).toHaveLength(removalsBefore + 1)
       expect(stopped(b.lines, 'fix')).toBe(1)
       expect(started(b.lines, 'fix')).toBe(2)
 

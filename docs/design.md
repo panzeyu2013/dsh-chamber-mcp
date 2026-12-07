@@ -2,7 +2,7 @@
 
 Architecture, contracts and deliberate deviations for the plugin. Compile and
 verification target: the pinned `@deepseek-ai/*` devDependency generation, dsh
-**0.2.3-alpha.2** (the compile-time API surface and the CI guard); the peer
+**0.2.3-alpha.4** (the compile-time API surface and the CI guard); the peer
 range declares the ONE line the plugin supports and is verified against, and
 the live smoke installs and boots through an anchor CLI of that line
 (`DSH_ANCHOR_CLI`, read at run time; the CI smoke job requires
@@ -109,13 +109,21 @@ ServerDef =
 // serverName: /^[A-Za-z0-9_-]{1,32}$/ (official contract); refs [A-Za-z_][A-Za-z0-9_]*
 // credential template token: ${credential:REF}; values stay write-only in the credentials domain
 // OAuth: streamable-http only, refused beside an Authorization header; the record key is
-// derived (mcp-client/mcp-scope-<sha256(serverName)[:16]>) and never shown
+// persisted per row and must match PLUGIN_CREDENTIAL_KEY_PATTERN
+// (mcp-client/mcp-scope-<lowercase alnum/hyphen>; new rows mint one, legacy rows
+// fall back to sha256(serverName)[:16]) and is never shown
 ```
 The schema cannot express cross-field uniqueness: duplicate serverName across
 `servers`, duplicate env keys or duplicate header names within one server are
 rejected by the EDITOR before a write (`validateDoc`), not by the schema — and
 the schema deliberately carries no transform, because a transform would not
-rehydrate in the browser's `ConfigForm` default decode.
+rehydrate in the browser's `ConfigForm` default decode. OAuth credential keys
+are deliberately NOT document-unique: `validateDoc` checks only the ROW-LEVEL
+grammar/shape, so a document that still names a foreign `mcp-client/<other>` key
+or two rows sharing a key stays editable (save/migrate/remove/toggle). The HOST
+is the fail-closed authority: mount/probe/reconcile project `failed{config}`,
+the OAuth actions answer `config`, and a mounted row that starts sharing a
+record is revoked.
 
 Cross-field rules (`src/shared/model.ts` `validateDoc`): unique `serverName`
 (`[A-Za-z0-9_-]{1,32}`, never `__proto__` / `constructor` / `prototype` and never
@@ -123,7 +131,10 @@ a reserved override key), a required `command` (stdio) or `url` (http), no
 duplicate env keys or header names, credential refs matching
 `[A-Za-z_][A-Za-z0-9_]*` (the `overrides` values of exactly `true` are enforced by
 the schema, `src/schema.ts`, not by `validateDoc`), valid reconnect/knob bounds,
-and the two OAuth rules (http only; never beside an `Authorization` header).
+and the OAuth ROW-LEVEL rules (http only; never beside an `Authorization`
+header; an explicit key matching the general `mcp-client/<id>` grammar). The
+plugin NAMESPACE (`mcp-client/mcp-scope-*`) and cross-row uniqueness are host
+rules, not `validateDoc` rules.
 The **template trap** is rejected at save time: once a row carries a credential
 token the mounted host turns `${credential:…}` expansion on, so any OTHER
 brace-delimited dollar expression in command/args/cwd/url is a configuration
@@ -141,8 +152,11 @@ instance log names the error and the settings section reports unavailable (there
 is no in-place repair form). An edit the shape admits but the cross-field rules
 forbid (duplicate serverNames/env keys/header names) is canonicalized by
 `readDocument`/the editor's `validateDoc` gate rather than making the manager
-throw. UI writes are leaf-level YAML diffs, so comments, anchors and formatting
-survive on untouched nodes.
+throw. A foreign or duplicate OAuth credential key is different: it is not a
+document error, so the row stays editable, but the host refuses to serve it
+(mount/probe/reconcile `failed{config}`, OAuth actions `config`). UI writes are
+leaf-level YAML diffs, so comments, anchors and formatting survive on untouched
+nodes.
 
 ## 4. Host behavior
 
@@ -277,10 +291,10 @@ breaking a child's creation.
   tool set follows the switch. (An enabled http+OAuth row keeps its seat/host while disabled; a
   disabled one is provisioned lazily on authorize — no instance and no tools.)
 - **Cleanup guard.** Every teardown merges the official `McpCloseResult`
-  (`closeConfirmed`/`cleanupError`). An unconfirmed cleanup projects
-  `failed{cleanup}`, blocks remounting until the plugin/Host restarts, and keeps
-  a removed row on the status wire as a `configured:false` orphan row until the
-  teardown is confirmed.
+  (`closeConfirmed`/`cleanupError`). ONE process-wide cleanup store is the only
+  latch: an unconfirmed teardown projects `failed{cleanup}`, blocks remounting
+  and keeps a removed row as a `configured:false` orphan row until confirmed.
+  Recovery classes and the release rule: §5(h) (I5).
 - **Context footprint**: registered definitions are ordinary request tool
   schemas, so the host's context meter prices them under "Tool definitions".
   For an enabled server the applier also replays the captured literal
@@ -299,7 +313,7 @@ breaking a child's creation.
 | `src/manager.ts` | bridge orchestrator: document→lifecycle reconcile, seat/instance ownership, capture coalescing + publication, status projection, conflict/cleanup guards, the seven actions and the OAuth lifecycle port |
 | `src/server-fiber.ts` | per-definition seat: ONE child fiber per configured server that isolates the five service labels, installs the capture façades, constructs the private `McpClientHost`, and owns mount/probe/authorization/teardown sequencing |
 | `src/facade.ts` | capture-only `tools`/`systemPrompt`/`mcpResources`/`credentials` façades + `CaptureStore`/`CaptureSnapshot`; fail-closed catalog visibility; `replayCapturedContext` (the applier's only context path) |
-| `src/host-config.ts` | the ONE document-row → upstream `ConfigInput` adapter: credential-template parse/emit, derived OAuth credential key, legacy read-compat translation, the single `host.validate` resolution shared by mount/probe/authorization |
+| `src/host-config.ts` | the ONE document-row → upstream `ConfigInput` adapter: credential-template parse/emit, the row's persisted (or legacy-derived) OAuth credential key with its plugin-namespace check, legacy read-compat translation, the single `host.validate` resolution shared by mount/probe/authorization |
 | `src/upstream.ts` | lazy, memoized `@deepseek-ai/dsh-mcp-client` acquisition (structural `McpClientHostLike`; a failed load is never cached), definition fingerprinting, config/mount/dispose helpers |
 | `src/oauth-authorization.ts` | host-side OAuth (O2): credential-key helpers, token-free wire mapping, the owner wrapper over `host.authorization`, and the registry behind the three OAuth actions (sign-out ordering) |
 | `src/status.ts` | pure status projection: the wire error-code classifier, probe-failure classifier and connection-status to `RuntimePhase` projector (no I/O; imported directly by the manager/routes — no re-export shims) |
@@ -313,15 +327,15 @@ breaking a child's creation.
 | `src/shared/{model,defaults,wire,oauth}.ts` | pure shared model: canonical document + `validateDoc`, the ONE defaults table / field vocabulary / normalizer, the frozen host↔browser wire contract (zero imports), and the browser-safe OAuth vocabulary |
 | `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.2.3 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture and the section harnesses |
 | `tests/fixture/{mcp-fixture-server.mjs,oauth-auth-server.mjs}` | spawnable real MCP stdio fixture (add/greet/fail/image/crash/admin.reset/dyn_add/env_probe; instructions, one resource and one URI TEMPLATE; the unused oversized/no-resources experiment switches were removed) and the in-process fake OAuth authorization server |
-| `tests/tools.spec.ts`, `tests/host/*.spec.ts` | 20 host suites + `tests/tools.spec.ts`; browser half 21 client suites; 3 acceptance suites; `tests/delegation.spec.ts` — repo total **947 tests / 46 files** |
+| `tests/tools.spec.ts`, `tests/host/*.spec.ts` | 26 host suites + `tests/tools.spec.ts`; browser half 24 client suites; 3 acceptance suites; `tests/delegation.spec.ts` — repo total **1096 tests / 55 files** |
 
-Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green at `0.2.8` on the merged working tree (2026-12-04, unreleased): **46 spec files / 947 tests**, coverage statements/lines **93.15 %**, branches **86.31–86.32 %**, functions **89.90 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/0.2.8/check.log` (EXIT 0), `.scratch/exec/0.2.8/verify-gen.log` (`verify-generation 0.2.3-alpha.2` PASS, no `--pin`) and `.scratch/exec/0.2.8/smoke.log` (alpha.2 M0 live smoke PASS). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract.
+Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green on 0.2.9 (2026-12-07): **55 spec files / 1096 tests**, coverage statements/lines **93.36 %**, branches **87.18–87.21 %**, functions **89.89 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/release-0.2.9-check.log` (EXIT 0). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract. `verify-generation 0.2.3-alpha.4` PASS on the same tree (`.scratch/exec/release-0.2.9-verify-gen.log`, EXIT 0; the scratch copy now includes `scripts/` for the gate specs' `.d.mts` imports) and `verify-workflow-action-pins` PASS (`.scratch/exec/release-0.2.9-pins.log`, EXIT 0); the alpha.4 live smoke PASSED (`.scratch/exec/release-0.2.9-smoke3.log`; M1 `R3-live-capture: not-captured` is the known headless limit); the real-browser pass remains a pre-tag maintainer gate.
 
 **Deleted by this line:** `src/server.ts`, `src/transport.ts`, `src/server-context.ts`, `src/tools.ts` (the plugin's own connection layer) and `src/client/nav-icon.ts` (the retired DOM patch). The host half no longer owns a transport, a definition builder or a resource-provider registrar of its own.
 
 ### (a) API signatures and runtime assumptions
 
-1. **Cordis fiber/inject semantics are load-bearing** (measured on cordis 4.0.2; the pinned **4.2.0-alpha.1** keeps this recipe green):
+1. **Cordis fiber/inject semantics are load-bearing** (measured on cordis 4.0.2; the pinned **4.2.0-alpha.3** keeps this recipe green):
    a plugin function body does NOT run until every `inject` entry resolves
    (`ctx.plugin` stays pending), and service property reads are resolved per
    context through the context's *fiber parent chain*: a read of
@@ -348,7 +362,7 @@ Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, bu
    `static inject = ['systemPrompt']` and its constructor calls
    `ctx.systemPrompt.tools(...)` unconditionally — the real
    `@deepseek-ai/dsh-system-prompt` must be mounted first (a devDependency,
-   pinned to the `0.2.3-alpha.2` generation at HEAD). On `0.2.3-alpha.2` the
+   pinned to the `0.2.3-alpha.4` generation at HEAD). On `0.2.3-alpha.4` the
    system-prompt plugin ALSO injects `sessionProjections`, so
    `@deepseek-ai/dsh-session-projection` must be mounted before it or the fiber
    stays PENDING and every downstream factory ctx is `undefined` — see (b).
@@ -372,11 +386,11 @@ Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, bu
    agent scope ctx). `get(name, scopeKey?)` takes the scope key object
    (identity-compared) — the live Agent is its own key; omitted = global view.
 5. **Dev-tree consistency**: every `@deepseek-ai/*` devDependency is pinned to
-   the one resolved generation — `0.2.3-alpha.2` at HEAD, with cordis
-   `4.2.0-alpha.1` (the peer range is `~4.2.0-alpha.1`),
-   `@deepseek-ai/cordis-plugin-loader` `1.2.0-alpha.1` (the
+   the one resolved generation — `0.2.3-alpha.4` at HEAD, with cordis
+   `4.2.0-alpha.3` (the peer range is `~4.2.0-alpha.3`),
+   `@deepseek-ai/cordis-plugin-loader` `1.2.0-alpha.3` (the
    `loader/volatile-update` Events merge) and schemastery
-   `~3.20.0-alpha.1` — so a plain `npm install`/`npm ci` resolves the tree with
+   `~3.20.0-alpha.3` — so a plain `npm install`/`npm ci` resolves the tree with
    no peer relaxation and no union range (the 0.2.2-line
    `^3.18.4 || ~3.18.6-alpha.2` union existed only to bridge the old lines and
    is gone with the single-line window). Pinning the umbrella's own version
@@ -472,7 +486,7 @@ ctx.tools.get('mcp__files__read_file')         // ALWAYS undefined (global never
   are live references, malformed input is refused, the entry id is pinned, and
   the entry-wiring cases (volatile-update reconcile, auto-page suppression,
   route mount) hold. The full profile-patch → volatile-commit → reconcile path
-  is exercised by the M0 smoke on a real 0.2.3-alpha.2 anchor.
+  is exercised by the M0 smoke on a real 0.2.3-alpha.4 anchor.
 
 Typecheck note: `tsc -p tsconfig.json` compiles the whole `src/` tree — the
 browser half under `src/client/` must stay error-free for the shared gate, and
@@ -546,17 +560,19 @@ behaviour-change ledger and the deferred register.
    while the agent is still live (`agents.get(id) === agent`); capture
    notifications are contained and never throw into an upstream registration
    path.
-9. **One declared peer line: dsh 0.2.3-alpha.2.** The compile anchor, every
+9. **One declared peer line: dsh 0.2.3-alpha.4.** The compile anchor, every
    `@deepseek-ai/dsh-*` devDependency and the CI guard pin that ONE generation
-   (cordis 4.2.0-alpha.1, `cordis-plugin-loader` 1.2.0-alpha.1, schemastery
-   ~3.20.0-alpha.1); the peer range is the single line `^0.2.3-alpha.2` (cordis
-   `~4.2.0-alpha.1`) and the live smoke runs one anchor of that line. The
+   (cordis 4.2.0-alpha.3, `cordis-plugin-loader` 1.2.0-alpha.3, schemastery
+   ~3.20.0-alpha.3); the peer range is the single line `^0.2.3-alpha.4` (cordis
+   `~4.2.0-alpha.3`) and the live smoke runs one anchor of that line. The
    multi-line window (0.2.0/0.2.1/0.2.2) is closed: **0.2.5 is frozen as the
    last release of the old line**, and this tree carries no compatibility shims
-   for older generations. Measured on 2026-12-04: `npm run check` green
-   (46 files / 947 tests, coverage thresholds, packed artifact + determinism),
-   `verify-generation 0.2.3-alpha.2` PASS with NO `--pin` (the dev pin IS the
-   generation under test) and the alpha.2 M0 live smoke PASS. The mounted
+   for older generations. Measured on 2026-12-07 on the 0.2.9 tree:
+   `npm run check` green (55 files / 1096 tests, coverage thresholds, packed
+   artifact + determinism) and `verify-generation 0.2.3-alpha.4` PASS with NO
+   `--pin` (the dev pin IS the generation under test); the alpha.4 live smoke
+   PASSED on the exact anchor (M0/M1; M1 `R3-live-capture: not-captured` is the
+   known headless limit). The mounted
    client layer is still the v2 SDK, owned by the official instance: this
    plugin imports no SDK itself and keeps `@modelcontextprotocol/server` and
    `zod` as test-fixture-only devDependencies (its only runtime dependency is
@@ -582,7 +598,7 @@ behaviour-change ledger and the deferred register.
      `SessionProjectionRegistry` → `SystemPrompt` → `ToolRuntime` → the factory
      ctx; `tests/host/agents.spec.ts` and `tests/host/applier-admission.spec.ts`
      use it. The new devDep is
-     `@deepseek-ai/dsh-session-projection@0.2.3-alpha.2`.
+     `@deepseek-ai/dsh-session-projection@0.2.3-alpha.4`.
    - **Official manager.** The Web profile still mounts
      `@deepseek-ai/dsh-mcp-manager` on this line, and it still maps no
      Workspace, so the two planes coexist. A same-name configuration is now
@@ -611,10 +627,9 @@ behaviour-change ledger and the deferred register.
     transport close semantics now (including the 2.0 client's `mode: 'auto'`
     era negotiation, which spawns a disposable sibling process per stdio
     connect and reaps it before the caller's transport starts — visible in the
-    smoke transcripts). The plugin's own guard is the `McpCloseResult` merge:
-    an unconfirmed instance/owner teardown reports `failed{cleanup}`, keeps a
-    removed row as a `configured:false` orphan row, and blocks remounting until
-    the plugin/Host restarts (D6).
+    smoke transcripts). The plugin's own guard is the `McpCloseResult` merge
+    (`failed{cleanup}`, `configured:false` orphan row, remount blocked; recovery:
+    §5(h) I5) (D6).
 12. **Two optional consumers, captured then replayed per agent.** The mounted
     instance contributes a literal `mcp:<serverName>` system-prompt section at
     the centrally allocated `MCP_SERVERS` order, and an `mcpResources`
@@ -638,13 +653,13 @@ behaviour-change ledger and the deferred register.
   its pieces are (settings spec resolves the Config schema and the live-field
   contract; `upstream-mount-gate` drives production modules end to end over the
   stdio fixture; the agents/applier specs drive the real gate). The M0/M1 smoke
-  (a real 0.2.3-alpha.2 anchor instance) remains the true end-to-end gate, and
+  (a real 0.2.3-alpha.4 anchor instance) remains the true end-to-end gate, and
   M0 exercises the settings write → volatile commit → reconcile → connect path
   through the real settings RPC.
 - `dsh-system-prompt` is a devDependency because the host suites mount the
   real service; the old cross-line matrix once added `dsh-atomic-write` /
   `dsh-home-paths` and required `--legacy-peer-deps`. The tree now pins the
-  whole `@deepseek-ai/*` set to `0.2.3-alpha.2` and the flag is gone.
+  whole `@deepseek-ai/*` set to `0.2.3-alpha.4` and the flag is gone.
   `dsh-settings-file` was dropped with the 0.1.7 move.
 - `tests/fixture/{mcp-fixture-server,oauth-auth-server}.mjs` child processes
   rely on repo `node_modules` resolution (spawned with `process.execPath` from
@@ -704,22 +719,29 @@ behaviour-change ledger and the deferred register.
   `restart`,
   `authorize`, `cancel-authorization` and `sign-out` (sign-out ordering is
   retire → disposeOwner → unmount → `deleteRecord` → mount; an unconfirmed
-  cleanup keeps the grant and reports `failed{cleanup}`). `test` runs off the
+  cleanup keeps the grant and reports `failed{cleanup}`. The sign-out bypass
+  opens only for a non-absent latch whose EVERY merged cause is `owner-budget`;
+  it is re-checked at lane start and immediately before `deleteRecord`, and the
+  unmount reuses the seat's cached stop even after `rec.instance` was cleared,
+  so a retry never deletes a grant over an unconfirmed instance close). `test`
+  runs off the
   lanes as a read-only probe (a connected generation is reported without a
   second connection; otherwise a throwaway seat-host probe); its fixed codes
   include `oauth-required`. Every action has a per-kind reply budget measured
   from handler entry (30 s default, `test` 40 s, `authorize` 35 s; hard ceiling
   40 s, below the chamber gateway's 45 s non-long-RPC window): a reply timeout
   answers `504 {code:'timeout'}` while the action itself may still run. Business failures map
-  to 400/404/409/500 (`oauth-not-configured`/`oauth-unavailable`/`oauth-busy`
-  and config/load: 409; `oauth-failed`/`oauth-cleanup`: 500).
+  to 400/404/409/500 (`oauth-not-configured`/`oauth-unavailable`/`oauth-busy`,
+  `stale` and config/load: 409; `oauth-failed`: 500; the internal
+  `oauth-cleanup` error maps to the wire `cleanup` 409 — the 500 entry is legacy
+  only and is not produced by the current mapping).
 - **Manual stop.** `manualStopped` is keyed by the definition fingerprint: a
   reconcile with an unchanged definition leaves the server off, while a changed
   definition or `connect()` clears the latch. Disconnect unmounts with the
   tools revoked immediately.
 - **Capture/cleanup guards.** A stuck generation maps to `failed`
   (`generation-stuck`); an unconfirmed teardown maps to `failed{cleanup}` and
-  blocks remounting until the plugin/Host restarts (`mergeCleanupFailure`);
+  blocks remounting (`mergeCleanup`; recovery: §5(h) I5);
   `toolList` answers `not-connected` unless the live generation is connected
   and the response carries `total` next to `truncated`; on-demand servers
   answer `mode:'catalog'` with an empty `tools` list and the offered count.
@@ -827,7 +849,7 @@ written — through the platform's own seams rather than a new channel:
   the build-generated `KNOWN_SESSION_EVENT_TYPES` set by construction), which is
   why the earlier `mcp-scope/injected` revision made the session unreadable to
   every reader. Upstream DOES expose a writer — `appendPluginRecord` (present
-  on the 0.2.2 line and the current 0.2.3-alpha.2 line; absent from 0.2.0-rc.1)
+  on the 0.2.2 line and the current 0.2.3-alpha.4 line; absent from 0.2.0-rc.1)
   — but this notice deliberately does not persist: it is a derived hint that
   needs no log entry, plugin records are best-effort across format migrations
   (the owner validates restored data, and a V3→V4 migration can re-home an
@@ -904,7 +926,7 @@ written — through the platform's own seams rather than a new channel:
 
 ### (g) Landed architecture A (0.2.6 line, extended at 0.2.7)
 
-**Status: LANDED at `0.2.6`; 0.2.7 adds the read-only official-plane ledger (Host MCP tab), long-poll status refresh and probe diagnostics; 0.2.8 adds runtime action liveness (§5(h)).** This section is the authoritative
+**Status: LANDED at `0.2.6`; 0.2.7 adds the read-only official-plane ledger (Host MCP tab), long-poll status refresh and probe diagnostics; 0.2.8 adds runtime action liveness (§5(h)); 0.2.9 fixes the post-0.2.8 lifecycle issues and hardens the release gate.** This section is the authoritative
 description of the shipped architecture; §4 and §5(c) describe its runtime
 consequences, and §5 lists the module inventory. User-facing limitations:
 `docs/acceptance.md` §"Known limitations".
@@ -944,9 +966,10 @@ and the transcript/notice lanes.
   mount/dispose helpers. The old tree's adapter use is gone.
 - `host-config.ts` — the ONLY document-row → upstream `ConfigInput` adapter:
   upstream-named fields, legacy `envKeys`/header-row/`timeoutMs` translation,
-  the `${credential:REF}` template parser/emitter, the derived OAuth
-  credential key, and the single `host.validate` call whose result
-  mount/probe/authorization reuse until the definition changes.
+  the `${credential:REF}` template parser/emitter, the row's persisted (or
+  legacy-derived) OAuth credential key with its plugin-namespace check, and the
+  single `host.validate` call whose result mount/probe/authorization reuse
+  until the definition changes.
 - `oauth-authorization.ts` — O2: credential-key helpers, token-free wire
   mapping, the owner wrapper over `host.authorization(config, changed)` and the
   registry behind `authorize`/`cancel-authorization`/`sign-out`.
@@ -980,12 +1003,18 @@ drives production modules end to end).**
 6. Status changes project onto the wire; on `connected` the seam canary
    compares the eager capture count with the instance's `toolCount` and
    degrades a mismatch to `failed{seam}`.
-7. Stop/removal: the OAuth owner is retired/disposed while the seat fiber is
-   still live, then the instance is disposed (its `McpCloseResult` merged),
-   then the seat fiber. A confirmed teardown drops the record; an unconfirmed
-   one keeps a `configured:false` orphan row and blocks remount
-   (`failed{cleanup}`) until the plugin/Host restarts. A definition change
-   remounts on a fresh seat (new epoch) and retires the previous OAuth owner.
+7. Stop/removal: user-visible stops/removals revoke the published tools FIRST,
+   then the instance is disposed (its `McpCloseResult` merged), then the
+   seat/owner retire (sign-out alone retires the owner before the instance,
+   per O2). Restarts and definition changes follow the same revoke-first rule
+   so a failed remount cannot leave a dead generation's tools visible. The record
+   status is cleared at revoke/detach, so the wire never keeps `connected` for a
+   revoked generation (a manual disconnect projects `stopped`; a restart or
+   definition change projects `unknown` until the new mount seeds `connecting`).
+   A confirmed teardown drops the record; an unconfirmed one latches
+   (`failed{cleanup}` + `configured:false` orphan row; recovery: §5(h) I5). A
+   definition change remounts on a fresh seat (new epoch) and retires the
+   previous OAuth owner.
 8. Plugin teardown: `oauth.disposeAll()` → every instance unmount + seat
    disposal → `applier.dispose()` (revokes live registrations).
 
@@ -1015,14 +1044,34 @@ seam-exempt) and never fans out from the façade.
    opens the page from the action response without polling; the grant commit
    reaches the browser as `credentials/record-updated` and the store refreshes
    silently.
-5. Grants live in the credentials domain under the derived key
-   `mcp-client/mcp-scope-<sha256(serverName)[:16]>`; the mounted instance
-   reads/refreshes/CAS/redacts them and retries itself on the update event. The
+5. Grants live in the credentials domain under the row's key (persisted for
+   new rows; legacy rows derive `mcp-client/mcp-scope-<sha256(serverName)[:16]>`);
+   an explicit `oauth.credentialKey` must stay in this plugin's
+   `mcp-client/mcp-scope-*` namespace, but that is a HOST rule: `validateDoc`
+   checks only row-level grammar, so a foreign or duplicate key leaves the
+   document editable. Mount/probe/reconcile project `failed{config}` (OAuth
+   actions answer `config`) and the foreign record is never read or deleted by
+   the plugin; the editor detects it on load in EDIT mode only (an Add mints),
+   shows the fixed migration notice and re-derives the key on save. The mounted
+   instance reads/refreshes/CAS/redacts them and retries itself on the update
+   event. The
    plugin never reads a grant and only ever DELETES the record on sign-out.
 6. `sign-out` = retire → disposeOwner (bounded, cleanup-confirmed) → unmount →
-   `deleteRecord` → mount; an unconfirmed cleanup keeps the grant, reports
-   `oauth-cleanup` and retains `failed{cleanup}`. The wire carries only the
-   frozen attempt view + five reason enums; upstream text never crosses it.
+   `deleteRecord` → mount; an unconfirmed cleanup keeps the grant, answers the
+   fixed cleanup 409 (the internal `oauth-cleanup` error maps to wire `cleanup`)
+   and retains `failed{cleanup}`. A new `authorize` is refused
+   while an owner disposal is unconfirmed. The quarantine bypass opens only for
+   a non-absent latch whose EVERY merged cause is `owner-budget`; it is
+   re-checked when the lane job starts and again immediately before
+   `deleteRecord`, and the unmount reuses the seat's cached stop even after
+   `rec.instance` was cleared, so a retry cannot delete the grant over an
+   unconfirmed instance close. Any other latch (instance/upstream-unconfirmed,
+   absent row or a mixed cause) answers the fixed cleanup 409 and keeps the
+   grant. Known residual of the intentional recovery channel: after the grant is
+   deleted, a still-live owner/instance's late refresh may re-create the record;
+   the next sign-out/cleanup handles it. The wire
+   carries only the frozen attempt view + five reason enums; upstream text never
+   crosses it.
 7. Availability: `authorization` + `webServer` must be mounted (else the fixed
    `oauth-unavailable` code). OAuth requires HTTPS or loopback HTTP and a
    browser that can reach `webServer.getOrigin()`.
@@ -1040,14 +1089,15 @@ seam-exempt) and never fans out from the façade.
   `failure` enum: `timeout`, `cleanup`, `rejected`, `failed`).
 - Actions (7): `connect`, `disconnect`, `restart`, `test`, `authorize`,
   `cancel-authorization`, `sign-out`; action failure codes: `bad-request`,
-  `not-found`, `not-connected`, `disabled`, `conflict`, `cleanup`,
-  `load`, `config`, the six `oauth-*` codes, `timeout` (the route reply
-  deadline, HTTP 504) and `internal`.
+  `not-found`, `not-connected`, `disabled`, `conflict`, `stale` (a retried/queued/joined
+  action whose bound definition changed; HTTP 409, retry with a NEW action id),
+  `cleanup`, `load`, `config`, the six `oauth-*` codes, `timeout` (the route
+  reply deadline, HTTP 504) and `internal`.
 - Additive evolution (0.2.x): optional fields only, `v` unchanged. Added
   `actionId`/`outcome` on results, `lastAction`/`actions` on server rows,
-  `chain` on the full view, and the `timeout` action code. An old end ignores
-  unknown fields; the browser validates every optional field before it can
-  reach a render path.
+  `chain` on the full view, and the `timeout`/`stale` action codes. An old end
+  ignores unknown fields; the browser validates every optional field before it
+  can reach a render path.
 - Tool list: mode `definitions|catalog`; an entry has no `rawName` field at
   all — it carries `publicName` + the capped description, and the raw MCP name
   only ever goes to the server; `total` >= `tools.length` when truncated;
@@ -1090,8 +1140,7 @@ seam-exempt) and never fans out from the façade.
 9. A gate flip no longer replays context sections (no replacement/retirement
    noise); only an epoch change replays them.
 10. An unconfirmed instance/owner teardown reports `failed{cleanup}`, keeps a
-    `configured:false` orphan row and blocks remounting until the plugin/Host
-    restarts.
+    `configured:false` orphan row and blocks remounting; recovery: §5(h) I5.
 11. Status wire v2: nine phases, fixed error codes, the token-free attempt
     view and the catalog tool-list mode; seven actions replace the old
     three-verb action surface (restart/authorize/cancel-authorization/sign-out
@@ -1103,7 +1152,7 @@ seam-exempt) and never fans out from the façade.
     delegation narrowing, revocable); loaded records survive gate flips and
     same-epoch reconnects and are forgotten on a generation change.
 13. OAuth browser authorization is a NEW capability (O2, above): grants live
-    in the credentials domain under a derived key, flows run through the seat's
+    in the credentials domain under the row's credential key, flows run through the seat's
     private isolated host, and the plugin only deletes grants.
 14. The browser half owns the official `settings.section.icon` seat (the
     `nav-icon.ts` DOM patch is retired), renders the OAuth panel
@@ -1151,7 +1200,7 @@ editor fields (unknown keys pass schemastery and the normalizer keeps the known
 ones for hand-edited documents; the import strips + warns only); mixed
 env/header template values (command/args/cwd/url templates and bare token refs
 are supported, mixed values reject + warn); retained `configured:false`
-rows beyond the cleanup guard (restart only); an official-plane panel beyond the
+rows beyond the cleanup guard (Host process restart only); an official-plane panel beyond the
 read-only Host tab (official fleet actions and a full management surface);
 `watch()` push streaming (0.2.7 uses a 25 s long-poll on the existing status
 route; no event stream); OAuth request/authorization budget / fast-poll / grant
@@ -1167,7 +1216,7 @@ Non-functional divergences are sync work, not positioning cuts.
 `docs/acceptance.md` §Known limitations): the same-name hard conflict; OAuth's
 callback must be directly reachable by the browser (`webServer.getOrigin()`),
 OAuth exists only
-on the declared `0.2.3-alpha.2` line and only in compositions that mount
+on the declared `0.2.3-alpha.4` line and only in compositions that mount
 `authorization`+`webServer`; on-demand catalog text may name tools a
 subagent's `toolFilter` excludes (eager fan-out is filtered and `admit()`
 refuses the load, but the catalog is upstream-formatted); the template support
@@ -1187,10 +1236,16 @@ can only delay others within the running jobs' seam caps); (I4) an HTTP result n
 execution — a received action is reconstructable in-process from `actionId`,
 `lastAction`/`actions` and `chain`, and `unknown` is a legal terminal outcome;
 (I5) an unconfirmed teardown quarantines that row (`failed{cleanup}`) and is
-never remounted in place (recovery is a plugin/Host restart); (I6) every view
+never remounted in place: a budget-cause latch is released only when the
+definition changed AND every abandoned seam proves quiescent, while an
+upstream-unconfirmed close or an absent-row latch is terminal until the Host
+PROCESS restarts (a plugin fiber reload does not clear the module-level store; a
+full module re-import loses it, which is not a supported recovery); (I6) every view
 pending terminates in settle, fixed failure, timeout+unknown or unmount; (I7)
 `actionId` is bound to (server, action, definition fingerprint) and joins or
-replays within the bounded journal (at-most-once per process window);
+replays within the bounded journal; a changed fingerprint is the additive
+`stale` 409 whose retry needs a NEW id, and a mutating second execution is
+outside the at-most-once window (the client never auto-retries);
 (I8) fixed `received/queued/started/settled/failed/abandoned` events and the
 `chain` projection make a field report one grep away from a verdict.
 
@@ -1204,8 +1259,8 @@ gateway's 45 s non-long-RPC window. On timeout the route answers
 in-flight teardown is never cancelled); the losing promise is contained.
 `request.signal` reports caller-gone and never cancels a non-cancellable
 action. `actionId` is an optional client-minted opaque key
-(`[A-Za-z0-9-]{1,64}`); an out-of-grammar key is a 400 and never reaches the
-manager.
+(`[A-Za-z0-9-]{1,64}`); an out-of-grammar key, or one using the RESERVED `host-`
+prefix, is a fixed `400 bad-request` and never reaches the manager.
 
 **Scheduler.** Every mutating verb runs as a job on its server's serial lane;
 settings changes are coalesced per server (latest-wins intents; the job
@@ -1216,29 +1271,59 @@ the route reply deadline caps the HTTP wait, so a slot held by a wedged job
 never becomes a permanent pending reply). A job carries an id and an abandoned flag; every seam
 await is bounded by its own seam cap and the work returns after each seam so
 the lane advances (waiting for a global slot is bounded by the running jobs'
-own seam caps). Seam budgets: mount `clamp(startupTimeoutMs, 5 s, 60 s)`;
-instance/seat/owner teardown `clamp(closeTimeoutMs + 2 s, 5 s, 60 s)`;
+own seam caps). Seam budgets are SNAPSHOTTED per generation: the seat budgets
+(mount/seat/owner) are derived once when the seat is created from the definition
+that creates it, and the instance teardown budget once at mount; a later row
+edit/removal never re-derives them from the live document. Values: mount
+`clamp(startupTimeoutMs, 5 s, 60 s)`; instance/seat/owner teardown
+`clamp(closeTimeoutMs + 2 s, 5 s, 60 s)`;
 `owner.cancel` 10 s (hard 30 s); `deleteRecord` 10 s (hard 30 s);
 `authorizeStart` 30 s (hard 60 s); probe drain 2 s (hard 5 s); plugin dispose
-60 s. A teardown that breaches its budget converges to `failed{cleanup}` and a
-process-level latch keyed by (serverName, definition fingerprint) prevents a
-later plugin generation from remounting it; a fast upstream
-`closeConfirmed:false` keeps the existing per-record latch. Identity/epoch guards
+60 s. A teardown that breaches its budget converges to `failed{cleanup}`. ONE
+process-wide cleanup store records the fingerprint of the generation being torn
+down, a diagnostic cause and a quiescence promise; a changed definition may
+release a budget-cause latch only after every abandoned seam confirmed its
+cleanup (bounded wait), while an absent-row latch (the row was removed before a
+generation fingerprint was known) and any upstream `closeConfirmed:false` stay
+terminal until the Host PROCESS restarts. A wake that lands on an already-queued
+reconcile intent is remembered (`wanted`) and re-enqueued once after that intent
+settles or is abandoned; a wake dropped by the queue deadline or a lane-capacity
+rejection is retried with bounded backoff (3 attempts, 50/100/200 ms). The
+cleanup-store fingerprint is the mounted definition first, then the definition
+that CREATED the current seat (pending/transient seats), then the live row only
+as a last resort for a never-bound lease, so a pending-seat budget latch names
+its true generation. `beginMount` re-checks the
+latch after it drops a stale seat (that teardown may itself have just recorded
+one), and the duplicate-key check runs again on every reconcile pass and on
+`test`/probe, so a row mounted before another row started sharing its record is
+revoked instead of serving the shared grant. That reconcile revoke drops the
+INSTANCE only: a seat/owner still present without an instance is left to the
+later sign-out/cleanup path (known boundary). The duplicate guard reads the LIVE
+row, so a document change between that read and the actual mount can mount once
+with the old key; the next reconcile (or a Host restart) re-checks — a
+low-frequency TOCTOU boundary. Identity/epoch guards
 (not just job continuations) drop late record writes; a late seat/mount is
 reaped and never attached. Test/probe takes a read lease on a live seat (the
 lifecycle job aborts it and drains for 2 s) and a disabled/never-mounted row's
 transient seat is created and recycled under the same per-server mutex — the
 `test before enabling` capability stays, and one serverName can never own two
-live seats.
+live seats. A manual disconnect detaches the record status BEFORE the probe
+drain/teardown, so the wire reads `stopped` during the drain (never `unknown`).
 
 **Action journal.** `runAction` records `received` (route), `queued`, `started`,
 `settled`/`failed`, `joined`, `replayed`, `abandoned` and `slow`; terminal
 entries live in a bounded journal (cap 8 per server, TTL 10 min). The id is
 bound to (server, action, definition fingerprint); a repeat joins a queued/
 running action, a terminal repeat replays its result (`outcome:'replayed'`), a
-different action reusing the id is `409 conflict`, and an evicted/unknown id is
-treated as new (the journal is in-process; the line promises at-most-once per
-process window, never exactly-once). `runtimeStatus()` projects `chain` (full
+DIFFERENT server/action reusing the id is `409 conflict`, and an evicted/unknown
+id is treated as new. A changed definition fingerprint is the additive `stale`
+409 — for a joined/queued job and for a retried/settled id — so the caller
+retries with a NEW action id instead of executing under the new definition;
+OAuth actions preserve the code rather than laundering it into `oauth-failed`. A
+mutating action's second execution under a new id is NOT covered by the
+at-most-once window, and the client never auto-retries (a mutating retry asks for
+confirmation). The journal is in-process; the line promises at-most-once per
+process window, never exactly-once. `runtimeStatus()` projects `chain` (full
 view only: queued/running/oldest queued age/blocked), `lastAction` on every
 row, and the bounded `actions` ring only on `?server=`. `RuntimeActionResult`
 echoes `actionId`/`outcome`; a caller-gone action keeps `abandonedAt` (a route
@@ -1248,7 +1333,8 @@ terminal state).
 **Wire additive rules.** `v:1` stays; new fields are optional and old ends
 ignore them. Added: `RuntimeActionRequest.actionId`, `RuntimeActionResult`
 `actionId`/`outcome`, `ServerRuntimeView.lastAction`/`actions` (cap 8),
-`RuntimeStatusView.chain`, and the `timeout` action failure code (HTTP 504).
+`RuntimeStatusView.chain`, and the `timeout` (HTTP 504) / `stale` (HTTP 409)
+action failure codes.
 `RuntimeActionView` carries only fixed enums/numbers/ids: id, action, state
 (`queued|running|settled|failed`), phase/code, timestamps, duration,
 `abandonedAt` — never upstream text. The browser store validates every
@@ -1265,8 +1351,12 @@ status 15 s, `?wait` 35 s, tools 20 s, discovery 8 s (all injectable). A
 timeout is an unknown outcome, never a failure: the notice says the result may
 still be running, mutating actions ask for confirmation before a retry,
 read-only ones retry directly, and no automatic retry exists. HTTP 504 (our
-envelope or the gateway's `upstream_timeout`) is classified as unknown. A
-timeout triggers one status reconcile: an exact `actionId` in
+envelope or the gateway's `upstream_timeout`) is classified as unknown. An
+ANSWERED request with no plugin envelope is unknown for 5xx, 2xx and 408 (the
+upstream may still be processing), while 429 and the other 4xx no-envelope
+answers are deterministic refusals. A
+timeout triggers one status reconcile on the control/oauth lanes (test/tools/
+refresh retry directly): an exact `actionId` in
 `lastAction`/`actions` moves the session to `reconciled` (host completed/
 failed); a running `chain` marks `hostState:'running'` without claiming a
 terminal state; an old host without the additive fields degrades to a relative
@@ -1293,12 +1383,18 @@ response was lost on the transport (the status journal can still reconcile it).
 
 **Limits this line carries.** A request whose body never finishes is buffered
 by the transport before the plugin route (outside this plugin's control). The
-process-level cleanup latch is module state: it survives a plugin reload but not
-a Host restart; a changed definition releases a latch that came from a seam
-budget, while a latch from a real unconfirmed teardown stays terminal. A
+process-level cleanup store is module state: a plugin fiber reload keeps it, a
+Host PROCESS restart clears it, and a full module re-import (a new module
+instance) starts empty and therefore LOSES every latch — an unsafe state, not a
+supported recovery. A changed definition releases a budget-cause latch ONLY
+once the abandoned instance/seat prove quiescence; every upstream-unconfirmed
+close and every absent-row latch stays terminal until the Host process restarts
+(a late budget-cause confirmation triggers a reconcile). A
 disposer hanging inside a third-party fiber is not bounded by the manager's
-dispose cap; HMR may still need a Host restart. `failed{cleanup}` remains
-terminal for the process; a late-confirmed teardown only logs. The
+dispose cap; HMR may still need a Host restart. `failed{cleanup}` stays latched
+until the applicable release above — a Host process restart for an
+upstream-unconfirmed close or an absent row, a changed definition plus quiescence
+for a budget cause — and never by a blind teardown retry. The
 settings-document write queue is a separate client path (not covered by action
 sessions) but each write is budgeted (30 s, no cancellation of the underlying
 RPC): a timed-out host mutation returns `save-failed` with `uncertain:true`,
@@ -1454,7 +1550,12 @@ migration first (`.scratch/verify/alpha3/report.md`).
   status route for one entry, merges it and publishes once; a failure rejects
   to the calling detail and leaves the snapshot untouched. A failed FULL
   refresh keeps the last good views (stale-while-revalidate) and the section
-  shows a compact stale banner with a retry instead of blanking the list.
+  shows a compact stale banner with a visible Retry instead of blanking the
+  list — including the EMPTY document and the Host tab, where no per-server row
+  exists to hang a notice on. The banner's Retry (and a per-server Refresh) is a
+  NON-silent pass, so it re-arms the dead-base cache and issues a real request;
+  background polling stays silent and never re-arms it. The tools disclosure's
+  Retry likewise re-probes dead bases (`retryBases`).
 - **Removal and credential clearing are explicit.** Remove opens a dialog that
   names the server, its enabled-workspace count and the orphaned credential
   refs the controller will clear; clear-credential names every server sharing
@@ -1479,17 +1580,18 @@ migration first (`.scratch/verify/alpha3/report.md`).
 | `src/client/views/server-detail.tsx` | overview status/actions (Connect/Disconnect/Restart/Test/Refresh), Authorization section (attempt view, reasons, Authorize/Cancel/Sign out), scope switches, tools (eager table or on-demand catalog), configuration/credentials, availability, danger zone |
 | `src/client/views/workspace-list.tsx` | workspace list with enabled-server counts |
 | `src/client/views/workspace-detail.tsx` | one workspace's server switches + one-mutation batch |
-| `src/client/views/server-editor.tsx` | independent Add/Edit view: import quick start, grouped fields, advanced disclosure (startup/close/tool-call timeouts, tool loading, OAuth http-only clientId/scope), sticky footer, submitted validation, draft persistence |
+| `src/client/views/server-editor.tsx` | independent Add/Edit view: import quick start, grouped fields, advanced disclosure (startup/close/tool-call timeouts, tool loading, OAuth http-only clientId/scope), sticky footer, submitted validation, draft persistence; the OAuth block carries the hidden credential key (mint on add, derive-by-name on a legacy edit) and shows the fixed migration notice in EDIT mode only when a stored key belongs to another namespace; a non-empty fresh row key always wins over a persisted draft key |
 | `src/client/components/ui.tsx` | local Switch/status pill/notice/empty state/section/tabs/modal/confirm primitives |
 | `src/client/hooks/use-write-queue.ts` | section-level serial UI write queue (ordering/pending state; the controller tail survives mounts) |
-| `src/client/draft.ts` | pure staged-draft model (validation, import prefill, wire materialization) |
+| `src/client/draft.ts` | pure staged-draft model (validation, import prefill, wire materialization); stages the stable credential key (mint/derive/migration marker) and writes NO `oauth` block when OAuth is off |
+| `src/client/credential-key.ts` | stable OAuth record keys: mint a new key, derive the legacy key from the row's persisted server name (same `mcp-client/mcp-scope-*` namespace/grammar as the host; WebCrypto-unavailable degrades) |
 | `src/client/view-model.ts` | pure runtime-status, credential-sharing, scope and time helpers |
 | `src/client/import.ts` | tolerant JSON import with multi-server candidate selection and one shared scanner (`parseMcpSnippet` is the single-server derivation) (`mcpServers` / VS Code `servers` / opencode `mcp`, flat and array shapes → draft; tolerant of a brace-less or torn section (with or without the `mcp` wrapper, dangling separators/closers included), comments, trailing commas, fences and prose; candidates are tried until one resolves a server, so an example snippet above the real config cannot shadow it; discovery is iterative and bounded, so a deeply nested paste cannot throw; `env` takes a map or a `{name,value}` list; secrets land write-only) |
-| `src/client/runtime.ts` | wire-v2 runtime store over the three host routes: status/action/tool-list reads (`refresh`/`act`/`test`/`tools`), `authorize`/`cancelAuthorization`/`signOut`, the catalog marker and the silent `credentials/record-updated` refresh; pending-action state lives in the detail view (§6) |
+| `src/client/runtime.ts` | wire-v2 runtime store over the three host routes: status/action/tool-list reads (`refresh`/`act`/`test`/`tools`), `authorize`/`cancelAuthorization`/`signOut`, the catalog marker and the silent `credentials/record-updated` refresh; a visible Retry/Refresh and a `tools` read re-arm the dead-base cache (`retryBases`), background polling does not; pending-action state lives in the detail view (§6) |
 | `src/client/styles.ts` | style seat: the plugin's stylesheet, its class-name map, and the `data-plugin-css` tag mount (§9) |
 | `src/client/workspaces.ts` | minimal workspace-row narrowing (typed items) |
 | `src/client/tool-card/{names,icon,row,view,register}.ts(x)` | transcript lane: MCP tool identity from the session's request header (including the on-demand loader marker and lossy-name detection), the keyed tool view and its registration lifecycle, plus the official icon-seat glyph (§6, §5(f), §9.4) |
-| `tests/client/{controller,locales,styles,section-render,section-editor,section-repaint,tool-card,tool-register,import,runtime,runtime-host,host-list,injection,injection-row,draft,view-model,apply,polling,runtime-liveness,section-liveness,icon-asset}.spec.ts(x)` | browser-half vitest suites (21 files; the section suites cover list/detail/workspaces/editor, document-status transitions, optimistic rollback, queue ordering, draft restore, focus, the OAuth/catalog wire-v2 views, the read-only Host ledger and the real browser-entry registration incl. the icon seat) |
+| `tests/client/{controller,locales,styles,section-render,section-editor,section-repaint,tool-card,tool-register,import,runtime,runtime-host,host-list,injection,injection-row,draft,view-model,apply,polling,runtime-liveness,section-liveness,icon-asset,credential-key,outcome-classification,session-message}.spec.ts(x)` | browser-half vitest suites (24 files; the section suites cover list/detail/workspaces/editor, document-status transitions, optimistic rollback, queue ordering, draft restore, focus, the OAuth/catalog wire-v2 views, the read-only Host ledger and the real browser-entry registration incl. the icon seat) |
 | `tests/acceptance/{store,host-route,section}.acceptance.spec.ts(x)` | component/route acceptance suites; `host-route` keeps only the real-manager projection (the route matrix is in `routes.spec.ts`), and copy/style invariants live in their owner suites (`locales.spec.ts` / `styles.spec.tsx`) |
 | `src/client/injection.ts` (contract) + `tests/client/injection.spec.ts` | see §5(f) for the notice and §6 for the lane |
 
@@ -1814,7 +1916,7 @@ tag exist?" check has two failure modes that matter here:
 
 Mirroring the primitive CSS rather than importing it also keeps the plugin
 working on the single declared peer line
-(`^0.2.3-alpha.2`; cordis `~4.2.0-alpha.1`) without a
+(`^0.2.3-alpha.4`; cordis `~4.2.0-alpha.3`) without a
 compile-time dependency on the primitives' JS API — the geometry is copied from
 the pinned generation, which §9.3 pins property by property.
 

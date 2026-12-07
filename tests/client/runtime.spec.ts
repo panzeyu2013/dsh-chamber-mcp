@@ -302,14 +302,77 @@ describe('runtime store refresh', () => {
     // the fallback root worked, and the dead prefix is remembered.
     expect(calls).toEqual(['/api/i/dead' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
     calls.length = 0
+    // An explicit (non-silent) refresh re-arms the dead-base cache, so the stale
+    // notice's Retry issues a real request instead of zero.
     await store.refresh()
-    expect(calls).toEqual([RUNTIME_STATUS_PATH])
+    expect(calls).toEqual(['/api/i/dead' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
 
     store.resetBases()
     calls.length = 0
     await store.refresh()
     expect(calls).toEqual(['/api/i/dead' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
     expect(store.getSnapshot().phase).toBe('ready')
+  })
+
+  it('preserves an unknown/future host action code in the projection', async () => {
+    const store = createRuntimeStore({
+      fetchLike: async () =>
+        json({
+          ok: true,
+          value: {
+            v: 1,
+            at: 1,
+            servers: [
+              {
+                ...view('srv', 'failed'),
+                lastAction: { id: 'act-1', action: 'restart', state: 'failed', code: 'future-code' },
+              },
+            ],
+          },
+        }),
+    })
+    await store.refresh()
+    // Additive evolution: the browser keeps an unknown code as an open string
+    // (all copy paths degrade it) instead of asserting the closed wire union.
+    expect(store.getSnapshot().servers.srv?.lastAction?.code).toBe('future-code')
+    store.dispose()
+  })
+
+  it('skips a dead base on a silent per-server pass and re-probes on an explicit one', async () => {
+    let statusGets = 0
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        if (String(input).startsWith(RUNTIME_STATUS_PATH)) statusGets += 1
+        return new Response('not mounted', { status: 404, headers: { 'content-type': 'text/html' } })
+      },
+    })
+    await store.refresh({ silent: true })
+    expect(statusGets).toBe(1)
+    // Background polling stays cheap: the remembered-dead base suppresses the
+    // status request (the failure is local, with no network request at all).
+    await store.refresh({ silent: true, server: 'srv' }).catch(() => {})
+    expect(statusGets).toBe(1)
+    // A user-initiated refresh re-arms the dead-base cache: a real request.
+    await store.refresh({ silent: false, server: 'srv' }).catch(() => {})
+    expect(statusGets).toBe(2)
+    store.dispose()
+  })
+
+  it('re-arms the dead-base cache for the user-visible tools retry (read-only GET)', async () => {
+    let toolGets = 0
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        if (String(input).startsWith(RUNTIME_TOOLS_PATH)) toolGets += 1
+        return new Response('not mounted', { status: 404, headers: { 'content-type': 'text/html' } })
+      },
+    })
+    await store.refresh({ silent: true })
+    // The only deployment base is remembered dead by the quiet pass...
+    await store.tools('srv').catch(() => {})
+    // ...yet the tools disclosure's Retry must issue a real GET: a GET has no
+    // side effect, so re-arming once is safe (a silent refresh stays cheap).
+    expect(toolGets).toBe(1)
+    store.dispose()
   })
 
   it('accepts a long prefixed instance id (the shell mints up to 72 characters)', async () => {
@@ -890,8 +953,9 @@ describe('runtime store: deployment base path', () => {
     expect(calls).toEqual(['/api/i/local' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
     expect(store.getSnapshot().phase).toBe('ready')
     calls.length = 0
+    // An explicit refresh re-probes the unmounted prefix once, then falls back.
     await store.refresh()
-    expect(calls).toEqual([RUNTIME_STATUS_PATH])
+    expect(calls).toEqual(['/api/i/local' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
   })
 
   it('answers from the prefixed base without a fallback request when it works', async () => {
@@ -1049,8 +1113,9 @@ it('takes the prefix from the serving location when no global is published', asy
     await store.refresh()
     expect(calls).toEqual(['/api/i/dead' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
     calls.length = 0
+    // A non-envelope 404 is re-probed once by an explicit refresh (safe recovery).
     await store.refresh()
-    expect(calls).toEqual([RUNTIME_STATUS_PATH])
+    expect(calls).toEqual(['/api/i/dead' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
   })
 
   it('takes the NEWEST matching prefix when the timeline carries several instances', () => {
@@ -1125,10 +1190,13 @@ it('takes the prefix from the serving location when no global is published', asy
     ])
     expect(store.getSnapshot().phase).toBe('ready')
     expect(store.getSnapshot().servers.a?.name).toBe('a')
-    // The remembered root base answers directly afterwards.
+    // An explicit per-server refresh re-probes the unmounted prefix first.
     calls.length = 0
     await store.refresh({ server: 'a' })
-    expect(calls).toEqual([RUNTIME_STATUS_PATH + '?server=a'])
+    expect(calls).toEqual([
+      '/api/i/local' + RUNTIME_STATUS_PATH + '?server=a',
+      RUNTIME_STATUS_PATH + '?server=a',
+    ])
   })
 })
 

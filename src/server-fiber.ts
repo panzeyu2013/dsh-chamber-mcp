@@ -38,6 +38,7 @@ import type { SystemPrompt as SystemPromptService } from '@deepseek-ai/dsh-syste
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type {
   Config,
+  McpCloseResult,
   McpOAuthAuthorization,
   McpOAuthConfig,
   McpProbeOptions,
@@ -119,8 +120,10 @@ export interface ServerSeat {
   ): McpOAuthAuthorization
   /** One-shot probe through the seat host (never touches the mounted instance). */
   probe(config: Config, options?: McpProbeOptions): Promise<McpProbeResult>
-  /** Dispose the mounted instance and the seat fiber (all effects/host/façades). */
-  disposeSeat(): Promise<void>
+  /** Dispose the mounted instance (idempotent); returns its closure result. */
+  stopInstance(): Promise<McpCloseResult | undefined>
+  /** Dispose any remaining instance and the seat fiber; returns the instance closure. */
+  disposeSeat(): Promise<McpCloseResult | undefined>
   /** Whether the seat fiber is still live. */
   readonly alive: boolean
 }
@@ -241,9 +244,19 @@ const seatPlugin = {
     }
 
     let instance: McpServerInstance | undefined
+    /** Last instance disposal (idempotent until the next mount). */
+    let instanceDisposal: Promise<McpCloseResult | undefined> | undefined
     let disposed = false
     /** One idempotent seat teardown (a late reaper may call it again). */
-    let disposal: Promise<void> | undefined
+    let disposal: Promise<McpCloseResult | undefined> | undefined
+    /** Dispose the mounted instance once; idempotent until the next mount. */
+    const stopInstanceInternal = (): Promise<McpCloseResult | undefined> => {
+      const current = instance
+      if (current === undefined) return instanceDisposal ?? Promise.resolve(undefined)
+      instance = undefined
+      instanceDisposal = disposeServerInstance(current)
+      return instanceDisposal
+    }
 
     const seat: ServerSeat = {
       serverName: deps.serverName,
@@ -252,6 +265,7 @@ const seatPlugin = {
         if (disposed) throw new Error('mcp-scope: the seat is disposed')
         const mounted = mountServerInstance(host, config)
         instance = mounted
+        instanceDisposal = undefined
         return mounted
       },
       capture: () => facades.snapshot(),
@@ -262,13 +276,12 @@ const seatPlugin = {
       probe(config, options) {
         return host.probe(config, options)
       },
+      stopInstance: stopInstanceInternal,
       async disposeSeat() {
         if (disposal !== undefined) return disposal
         disposed = true
-        disposal = (async (): Promise<void> => {
-          const current = instance
-          instance = undefined
-          const leftover = await disposeServerInstance(current)
+        disposal = (async (): Promise<McpCloseResult | undefined> => {
+          const leftover = await stopInstanceInternal()
           if (leftover !== undefined && (!leftover.closeConfirmed || leftover.cleanupError !== undefined)) {
             deps.logger.warn(
               'mcp-scope(' + deps.serverName + '): instance disposal during seat teardown was not confirmed',
@@ -283,6 +296,7 @@ const seatPlugin = {
           // manager wraps this promise in its seat budget, but a cordis fiber
           // unload awaits each disposer itself. Recorded as a known limitation.
           await ctx.fiber.dispose()
+          return leftover
         })()
         return disposal
       },

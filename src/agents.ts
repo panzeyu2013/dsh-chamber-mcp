@@ -403,6 +403,19 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
     }
   }
 
+  /** Dispose a detached generation's replayed context fibers (idempotent). */
+  function disposeDetachedContext(entry: AgentEntry, serverName: string, previous: { context?: { dispose(): Promise<void> | void } } | undefined): void {
+    const context = previous?.context
+    if (context === undefined) return
+    try {
+      void Promise.resolve(context.dispose()).catch((error: unknown) => {
+        logger.warn(label + ': detached context disposer for ' + serverName + ' on ' + entry.agent.id + ' failed: ' + fmtError(error))
+      })
+    } catch (error) {
+      logger.warn(label + ': detached context disposer for ' + serverName + ' on ' + entry.agent.id + ' threw: ' + fmtError(error))
+    }
+  }
+
   /** Revoke one server generation from one agent, per the given facet mode. */
   function revokeApplied(entry: AgentEntry, serverName: string, reason: string, mode: RevokeMode): void {
     const applied = entry.applied.get(serverName)
@@ -624,7 +637,12 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
     }
     const defs = admittedDefs(entry, state.capture)
     const tools = applyTools(entry, serverName, defs)
-    if (tools === undefined) return
+    if (tools === undefined) {
+      // The previous generation is no longer bookkept (revokeApplied removed it);
+      // its replayed context fibers must not leak into the agent scope.
+      disposeDetachedContext(entry, serverName, previous)
+      return
+    }
     // Publish the context LAST (through THIS agent's ctx), once per epoch.
     let context = previous?.context
     if (context === undefined || context.epoch !== state.epoch) {
@@ -638,6 +656,7 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
             // partial rollback best effort
           }
         }
+        disposeDetachedContext(entry, serverName, previous)
         logger.error(
           label + ': context registration failed for agent ' + entry.agent.id + ' server "' + serverName +
             '", no tools registered: ' + fmtError(error),

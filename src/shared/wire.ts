@@ -310,7 +310,10 @@ export interface RuntimeActionRequest {
    * Optional client-minted opaque idempotency key (`[A-Za-z0-9-]{1,64}`). The
    * host binds it to (server, action, definition fingerprint) and joins/replays
    * the same action instead of executing it twice (at-most-once per process
-   * within the bounded journal). Additive: an old host ignores it.
+   * within the bounded journal). Additive: an old host ignores it. The `host-`
+   * prefix is RESERVED for host-minted ids: a client-supplied `host-` id is a
+   * fixed 400. A queued/retried/joined action whose bound definition changed
+   * answers the additive 409 `stale` code (retry with a fresh id).
    */
   readonly actionId?: string
 }
@@ -361,7 +364,9 @@ export interface RuntimeChainView {
 /**
  * Fixed business failure codes of a runtime action. The route layer maps them
  * to HTTP statuses; the browser never parses the accompanying message beyond
- * a host-fixed fallback.
+ * a host-fixed fallback. `stale` is the ADDITIVE code of a queued action whose
+ * bound definition changed before it ran (retry with a fresh action id; it is
+ * deliberately not the same-name `conflict`).
  */
 export type RuntimeActionErrorCode =
   | 'bad-request'
@@ -369,6 +374,7 @@ export type RuntimeActionErrorCode =
   | 'not-connected'
   | 'disabled'
   | 'conflict'
+  | 'stale'
   | 'cleanup'
   | 'load'
   | 'config'
@@ -380,3 +386,63 @@ export type RuntimeActionErrorCode =
   | 'oauth-cleanup'
   | 'timeout'
   | 'internal'
+
+/**
+ * Closed-enumeration tables for the phase / attempt / reason / kind / state
+ * vocabularies. Every member of those unions has an entry here, so adding one
+ * without updating its table is a compile error (the browser validates with
+ * `Object.keys(...)`). Runtime ERROR codes are deliberately NOT table-driven:
+ * the wire keeps them as a closed union for the host, while an unknown code
+ * degrades to a generic action-failure copy in the browser.
+ */
+export const RUNTIME_PHASES = {
+  connected: true,
+  connecting: true,
+  reconnecting: true,
+  'waiting-credentials': true,
+  'waiting-authorization': true,
+  failed: true,
+  stopped: true,
+  disabled: true,
+  unknown: true,
+} satisfies Record<RuntimePhase, true>
+
+export const RUNTIME_AUTHORIZATION_PHASES = {
+  starting: true,
+  'waiting-browser': true,
+  exchanging: true,
+  committing: true,
+  authorized: true,
+  cancelled: true,
+  failed: true,
+} satisfies Record<RuntimeAuthorizationPhase, true>
+
+export const RUNTIME_AUTHORIZATION_REASONS = {
+  missing: true,
+  expired: true,
+  binding: true,
+  rejected: true,
+  scope: true,
+} satisfies Record<RuntimeAuthorizationReason, true>
+
+export const RUNTIME_ACTION_KINDS = {
+  connect: true,
+  disconnect: true,
+  restart: true,
+  test: true,
+  authorize: true,
+  'cancel-authorization': true,
+  'sign-out': true,
+} satisfies Record<RuntimeActionKind, true>
+
+export const RUNTIME_ACTION_STATES = {
+  queued: true,
+  running: true,
+  settled: true,
+  failed: true,
+} satisfies Record<RuntimeActionState, true>
+
+export const RUNTIME_CHAIN_JOB_KINDS = {
+  action: true,
+  reconcile: true,
+} satisfies Record<RuntimeChainJobView['kind'], true>

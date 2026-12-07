@@ -35,6 +35,17 @@ const TOOL_NAME_MAX = 200
 const TOOL_DESCRIPTION_MAX = 500
 
 /**
+ * Fixed seam code carried by a RuntimeActionError-like throw, or undefined when
+ * the failure is prose-only. ONE whitelist shared by the activation and test
+ * classifiers (a new fixed code cannot be added to one and miss the other).
+ */
+function fixedSeamCode(error: unknown): 'cleanup' | 'timeout' | 'conflict' | 'load' | undefined {
+  const code = (error as { code?: unknown } | null | undefined)?.code
+  if (code === 'cleanup' || code === 'timeout' || code === 'conflict' || code === 'load') return code
+  return undefined
+}
+
+/**
  * Classify a seat/instance activation failure into a fixed wire code. Display
  * only: the upstream text stays host-side (classified, never forwarded).
  *
@@ -45,6 +56,10 @@ export function classifyActivationFailure(error: unknown): RuntimeErrorCode {
   if (error instanceof HostConfigError) return 'config'
   if (error instanceof SeamMismatchError) return 'seam'
   if (error instanceof InvalidCredentialValueError) return 'invalid-credential'
+  // A RuntimeActionError carries the fixed identity already: a cleanup/timeout/
+  // conflict from a seat or owner seam must not be re-classified from prose.
+  const fixed = fixedSeamCode(error)
+  if (fixed !== undefined) return fixed
   const text = safeErrorText(error)
   if (/already in use by another mcp-client instance/i.test(text)) return 'conflict'
   if (/cleanup is incomplete/i.test(text)) return 'cleanup'
@@ -79,6 +94,8 @@ export function classifyStatusError(text: string): RuntimeErrorCode {
  */
 export function classifyTestFailure(error: unknown): RuntimeTestCode {
   if (error instanceof HostConfigError) return 'config'
+  const fixed = fixedSeamCode(error)
+  if (fixed !== undefined) return fixed
   return 'internal'
 }
 
@@ -135,18 +152,6 @@ export function lastDefinitionOf(defs: readonly ServerDef[], serverName: string)
     if (def.serverName === serverName) found = def
   }
   return found
-}
-
-/**
- * Index document rows by serverName with the same last-wins rule.
- *
- * @param defs - the document's server rows.
- * @returns serverName → winning row.
- */
-export function definitionsByName(defs: readonly ServerDef[]): Map<string, ServerDef> {
-  const byName = new Map<string, ServerDef>()
-  for (const def of defs) byName.set(def.serverName, def)
-  return byName
 }
 
 /**
@@ -244,13 +249,15 @@ export function projectStatus(input: StatusProjectionInput): ServerRuntimeView {
   if (record.cleanupFailure) {
     return { ...base, phase: 'failed', error: { code: 'cleanup' } }
   }
-  if (input.manualStopped) return { ...base, phase: 'stopped' }
+  // A fixed failure/seam outranks the manual-stop latch (v2 §3.4): a row that
+  // could not mount is a failure, not a clean stop.
   if (record.loadError !== undefined) {
     return { ...base, phase: 'failed', error: { code: record.loadError } }
   }
   if (record.seam !== undefined) {
     return { ...base, phase: 'failed', toolCount: record.seam.reported, error: { code: 'seam' } }
   }
+  if (input.manualStopped) return { ...base, phase: 'stopped' }
   const status = record.status
   if (status === undefined) return { ...base, phase: 'unknown' }
   // The base already carries every phase-independent field (including the

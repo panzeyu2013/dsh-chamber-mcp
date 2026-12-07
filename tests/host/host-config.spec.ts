@@ -120,12 +120,12 @@ describe('host config: document -> upstream mapping', () => {
 
   it('keeps an explicit OAuth credential key and its budgets', () => {
     const input = toUpstreamConfigInput(
-      http({ oauth: { credentialKey: 'mcp-client/explicit', requestTimeoutMs: 1_234, authorizationTimeoutMs: 5_678 } }),
+      http({ oauth: { credentialKey: 'mcp-client/mcp-scope-explicit', requestTimeoutMs: 1_234, authorizationTimeoutMs: 5_678 } }),
       refs(),
     )
     if (input.transport !== 'streamable-http') throw new Error('expected an http input')
     expect(input.oauth).toEqual({
-      credentialKey: 'mcp-client/explicit',
+      credentialKey: 'mcp-client/mcp-scope-explicit',
       requestTimeoutMs: 1_234,
       authorizationTimeoutMs: 5_678,
     })
@@ -317,6 +317,11 @@ describe('host config: document -> upstream mapping', () => {
     ))).toBe('unsupported-oauth')
     expect(codeOf(() => toUpstreamConfigInput(http({ oauth: { credentialKey: 'not-a-key' } }), refs()))).toBe('invalid-config')
     expect(codeOf(() => toUpstreamConfigInput(http({ oauth: { credentialKey: 'mcp-client/Bad' } }), refs()))).toBe('invalid-config')
+    // Grammar-valid but another plugin's record: refused by the namespace gate
+    // exactly like validateDoc/the editor (the 0.2.8 upgrade boundary).
+    expect(codeOf(() => toUpstreamConfigInput(http({ oauth: { credentialKey: 'mcp-client/other' } }), refs()))).toBe(
+      'invalid-config',
+    )
   })
 
   it('preserves unknown reconnect keys for validateDoc and lets the host refuse them', () => {

@@ -7,7 +7,7 @@
  * - the phase vocabulary is fixed, so the status pill renders `statusKeyOf`
  *   (an unknown phase is impossible at compile time);
  * - a failure carries a fixed `code` only — never upstream text — so the notice
- *   localizes with `runtimeErrorKey` and falls back to one generic sentence;
+ *   localizes with `runtimeCodeText` and falls back to one generic sentence;
  * - the authorization attempt view is token-free: this view renders its phase
  *   and the (copyable) authorization URL, nothing else.
  */
@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import { credentialRefsIn, type McpScopeDoc, type ServerDef } from '../../shared/model.js'
 import type {
+  RuntimeServerView,
   RuntimeActionSessionView,
   RuntimeAuthorizationView,
   RuntimeErrorView,
@@ -24,7 +25,6 @@ import type {
   RuntimeSnapshot,
   RuntimeTestResult,
   ServerActionSessions,
-  ServerRuntimeView,
   ToolListView,
 } from '../runtime.js'
 import type { SectionT } from '../section.js'
@@ -35,7 +35,7 @@ import {
   authorizationReasonKey,
   clockOf,
   isAuthorizationActive,
-  runtimeErrorKey,
+  runtimeCodeText,
   serversUsingRef,
   statusKeyOf,
   statusToneOf,
@@ -49,7 +49,7 @@ export interface ServerDetailProps {
   writable: boolean
   workspaces: readonly WorkspaceItem[]
   workspaceStatus: WorkspaceListStatus
-  runtime?: ServerRuntimeView
+  runtime?: RuntimeServerView
   runtimePhase: RuntimeSnapshot['phase']
   allowValue: boolean
   allowPending: boolean
@@ -159,8 +159,7 @@ function jsonOf(server: ServerDef): string {
 
 /** Localized text of one fixed failure code (never upstream prose). */
 function errorTextOf(t: SectionT, error: RuntimeErrorView): string {
-  const key = runtimeErrorKey(error.code)
-  return key !== undefined ? t(key) : t('runtime.error')
+  return runtimeCodeText(t, error.code, 'runtime.error')
 }
 
 /** Action row: connect/disconnect, test, restart, refresh status. */
@@ -241,7 +240,7 @@ function ActionRow(props: {
 
 /** Meaningful OAuth status of one server view. */
 function authorizationStatusKey(
-  runtime: ServerRuntimeView | undefined,
+  runtime: RuntimeServerView | undefined,
   attempt: RuntimeAuthorizationView | undefined,
 ): 'auth.status.disconnected' | 'auth.status.waiting' | 'auth.status.authorizing' | 'auth.status.connected' | 'auth.status.rejected' {
   // An ACTIVE attempt outranks the waiting phase: the waiting pill describes
@@ -260,7 +259,7 @@ function authorizationStatusKey(
  */
 function AuthorizationSection(props: {
   t: SectionT
-  runtime?: ServerRuntimeView
+  runtime?: RuntimeServerView
   writable: boolean
   fallbackUrl?: string
   pending: boolean
@@ -375,7 +374,7 @@ function AuthorizationSection(props: {
 function ToolsSection(props: {
   t: SectionT
   server: ServerDef
-  runtime?: ServerRuntimeView
+  runtime?: RuntimeServerView
   /** Client-local tools lane session (pending/failure derive from the store). */
   session?: RuntimeActionSessionView
   onProbe(): void
@@ -387,15 +386,9 @@ function ToolsSection(props: {
   const [syncedAt, setSyncedAt] = useState<number | undefined>(undefined)
   const [query, setQuery] = useState('')
   const loading = props.session?.state === 'sent'
-  const failureKey =
-    props.session !== undefined && props.session.state === 'failed' && props.session.code !== undefined
-      ? runtimeErrorKey(props.session.code)
-      : undefined
   const failureText =
     props.session !== undefined && props.session.state === 'failed'
-      ? failureKey !== undefined
-        ? t(failureKey)
-        : t('runtime.error')
+      ? runtimeCodeText(t, props.session.code, 'runtime.actionFailed')
       : props.session !== undefined && props.session.state === 'timed-out'
         ? t('runtime.outcomeUnknown')
         : undefined
@@ -693,20 +686,15 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
   const oauthPending = props.sessions.oauth?.state === 'sent'
   // The Test lane's retry belongs to this view (it owns the probe options and
   // renders the probe result); the section renders the control/oauth notices.
-  const testSessionKey =
-    testSession !== undefined && testSession.state === 'failed' && testSession.code !== undefined
-      ? runtimeErrorKey(testSession.code)
-      : undefined
   const testSessionNotice =
     testSession === undefined || (testSession.state !== 'failed' && testSession.state !== 'timed-out')
       ? null
       : {
           timedOut: testSession.state === 'timed-out',
-          message: testSession.state === 'timed-out'
-            ? t('runtime.outcomeUnknown')
-            : testSessionKey !== undefined
-              ? t(testSessionKey)
-              : t('runtime.error'),
+          message:
+            testSession.state === 'timed-out'
+              ? t('runtime.outcomeUnknown')
+              : runtimeCodeText(t, testSession.code, 'runtime.actionFailed'),
         }
   // The optimistic availability value drives the rest of the page too: a
   // pending "disable everywhere" must disable the workspace switches at once.
@@ -759,9 +747,8 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
       const result = await props.onTest(probe)
       if (!mounted.current) return
       if (!result.ok) {
-        const key = result.code !== undefined ? runtimeErrorKey(result.code) : undefined
         setRuntimeFailure({
-          message: key !== undefined ? t(key) : t('server.testFailed'),
+          message: runtimeCodeText(t, result.code, 'server.testFailed'),
           retry: () => void runTest(probe),
         })
       } else {

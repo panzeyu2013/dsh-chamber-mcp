@@ -245,7 +245,10 @@ describe('acceptance completeness: user-visible capabilities', () => {
     buttonWith(detail, text('runtime.refresh')).click()
     await flush()
     const added = mounted.calls.refresh.slice(before)
-    expect(added).toEqual([{ silent: true, server: SERVER }])
+    // A user-visible per-server Refresh is NOT silent: only a non-silent pass
+    // re-arms the dead-base cache (the scope assertion here is "that server
+    // only", the silence is an implementation detail of background polling).
+    expect(added).toEqual([{ silent: false, server: SERVER }])
   })
 
   it('[completeness] disconnect and test are wired to the runtime actions', async () => {
@@ -366,19 +369,27 @@ describe('acceptance completeness: user-visible capabilities', () => {
     await flush()
     const added = mounted.calls.refresh.slice(before)
     expect(added.length).toBe(1)
-    expect(added[0]).toEqual({ silent: undefined, server: undefined })
+    // The visible Retry is non-silent by design: it re-arms the dead-base cache
+    // (a silent pass would reuse the all-dead memory and issue zero requests).
+    expect(added[0]).toEqual({ silent: false, server: undefined })
   })
 
 
-  it('[completeness] an unavailable runtime with no cached views shows no stale banner', async () => {
+  it('[completeness] an unavailable runtime with no cached views still offers the stale Retry', async () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
       runtime: { phase: 'unavailable', servers: {} },
     })
     await flush()
-    expect(mounted.text()).not.toContain(text('runtime.stale'))
+    // No per-server row exists to hang a notice on, so the failed SNAPSHOT is the
+    // visible recovery entry (empty document / Host tab included).
+    expect(mounted.text()).toContain(text('runtime.stale'))
     expect(mounted.text()).toContain(text('status.unavailable'))
+    const before = mounted.calls.refresh.length
+    buttonWith(mounted.host, text('action.retry')).click()
+    await flush()
+    expect(mounted.calls.refresh.slice(before)).toEqual([{ silent: false, server: undefined }])
   })
 
   it('[completeness] runtime status unavailable still leaves Test reachable', async () => {

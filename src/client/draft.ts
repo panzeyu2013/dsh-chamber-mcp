@@ -37,6 +37,7 @@ import {
   type ServerKnobDef,
   type ToolLoading,
 } from '../shared/model.js'
+import { PLUGIN_CREDENTIAL_KEY_PATTERN } from '../shared/defaults.js'
 import type { SettingsKey } from './locales.js'
 import type { ServerSaveInput } from './controller.js'
 import type { ImportedServer } from './import.js'
@@ -89,6 +90,15 @@ export interface AddDraft {
   oauthEnabled: boolean
   oauthClientId: string
   oauthScope: string
+  /** Stable per-row credential-record key (empty = legacy derive-by-name). */
+  credentialKey: string
+  /**
+   * True when the saved row named a credential key OUTSIDE this plugin's
+   * namespace: the load dropped it and saving re-derives/mints a plugin key (the
+   * old grant is never read, so the row needs re-authorization). Detection only;
+   * the editor turns it into the fixed visible notice.
+   */
+  credentialKeyMigrated: boolean
 }
 
 const EMPTY_RECONNECT: DraftReconnect = {
@@ -118,6 +128,8 @@ export const EMPTY_DRAFT: AddDraft = {
   oauthEnabled: false,
   oauthClientId: '',
   oauthScope: '',
+  credentialKey: '',
+  credentialKeyMigrated: false,
 }
 
 /**
@@ -125,7 +137,7 @@ export const EMPTY_DRAFT: AddDraft = {
  * The document normalizer reads an EMPTY oauth object as "absent", so enabling
  * OAuth without a clientId/scope needs one non-empty field. The upstream
  * request budget default is used: the mounted host resolves the same 10 s value
- * whether the field is present or omitted (0.2.3-alpha.2 OAuthSchema).
+ * whether the field is present or omitted (0.2.3-alpha.4 OAuthSchema).
  */
 const OAUTH_ENABLE_SENTINEL_MS = 10_000
 
@@ -219,6 +231,8 @@ export function draftFromImport(current: AddDraft, server: ImportedServer): AddD
       oauthEnabled: false,
       oauthClientId: '',
       oauthScope: '',
+      credentialKey: '',
+      credentialKeyMigrated: false,
     }
   }
   return {
@@ -232,6 +246,8 @@ export function draftFromImport(current: AddDraft, server: ImportedServer): AddD
     oauthEnabled: server.oauth !== undefined,
     oauthClientId: server.oauth?.clientId ?? '',
     oauthScope: server.oauth?.scope ?? '',
+    credentialKey: '',
+    credentialKeyMigrated: false,
   }
 }
 
@@ -271,6 +287,8 @@ export function draftFromServer(server: ServerDef, disabled = false): AddDraft {
       oauthEnabled: false,
       oauthClientId: '',
       oauthScope: '',
+      credentialKey: '',
+      credentialKeyMigrated: false,
     }
   }
   // The document row type accepts the legacy {name,ref} rows and the upstream
@@ -283,6 +301,13 @@ export function draftFromServer(server: ServerDef, disabled = false): AddDraft {
         ref: tokenRefOf(value) ?? headerRefOf(name),
         value: '',
       }))
+  // A saved key OUTSIDE this plugin's namespace could name another consumer's
+  // record (the host refuses such a row), so the edit draft drops it and marks
+  // the migration: saving writes a plugin-namespace key, which means the old
+  // grant is not read and the row needs re-authorization. Load-time detection
+  // only — this function never writes.
+  const storedKey = server.oauth?.credentialKey ?? ''
+  const credentialKeyMigrated = storedKey !== '' && !PLUGIN_CREDENTIAL_KEY_PATTERN.test(storedKey)
   return {
     ...common,
     command: '',
@@ -294,6 +319,8 @@ export function draftFromServer(server: ServerDef, disabled = false): AddDraft {
     oauthEnabled: server.oauth !== undefined,
     oauthClientId: server.oauth?.clientId ?? '',
     oauthScope: server.oauth?.scope ?? '',
+    credentialKey: credentialKeyMigrated ? '' : storedKey,
+    credentialKeyMigrated,
   }
 }
 
@@ -583,14 +610,21 @@ function reconnectConfigOf(reconnect: DraftReconnect): ReconnectConfig | undefin
   return out
 }
 
-/** OAuth block of one materialized row (never carries a credentialKey: the host derives it). */
+/**
+ * OAuth block of one materialized row (persists the stable key when staged).
+ * OFF writes NO block: the document cannot carry a key without one, so such a
+ * save loses the key (reopening needs re-authorization) while the editor keeps
+ * it in memory for a same-session off→on.
+ */
 function oauthConfigOf(draft: AddDraft): OAuthServerDef | undefined {
   if (draft.transport !== 'streamable-http' || !draft.oauthEnabled) return undefined
   const clientId = draft.oauthClientId.trim()
   const scope = draft.oauthScope.trim()
-  const oauth: { clientId?: string; scope?: string } = {}
+  const key = draft.credentialKey.trim()
+  const oauth: { clientId?: string; scope?: string; credentialKey?: string } = {}
   if (clientId !== '') oauth.clientId = clientId
   if (scope !== '') oauth.scope = scope
+  if (key !== '' && PLUGIN_CREDENTIAL_KEY_PATTERN.test(key)) oauth.credentialKey = key
   if (Object.keys(oauth).length === 0) return { requestTimeoutMs: OAUTH_ENABLE_SENTINEL_MS }
   return oauth as OAuthServerDef
 }

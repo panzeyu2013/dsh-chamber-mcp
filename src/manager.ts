@@ -20,7 +20,7 @@
  * - **Guards**: a same-name server on the official manager plane is a fixed
  *   `failed{conflict}` (pre-check + mount-race classification), and an
  *   unconfirmed instance cleanup blocks remounting (`failed{cleanup}`) until the
- *   plugin/Host restarts (D6).
+ *   Host process restarts — not a plugin fiber reload (D6).
  * - **Actions**: connect / disconnect / restart / test / authorize /
  *   cancel-authorization / sign-out (runtime actions are serialized on the
  *   target server's scheduler lane so a settings commit can never race a restart into
@@ -62,14 +62,13 @@ import type {
   McpServerInstance,
 } from '@deepseek-ai/dsh-mcp-client'
 import type {} from '@deepseek-ai/dsh-workspace'
-import { RECONNECT_DEFAULTS, SERVER_DEFAULTS } from './shared/defaults.js'
+import { PLUGIN_CREDENTIAL_KEY_PATTERN, RECONNECT_DEFAULTS, SERVER_DEFAULTS } from './shared/defaults.js'
 import { safeErrorText, sanitizeLogText, type HostLogger } from './log.js'
 import {
   capToolList,
   classifyActivationFailure,
   classifyProbeFailure,
   classifyTestFailure,
-  definitionsByName,
   lastDefinitionOf,
   projectStatus,
   type StatusProjectionRecord,
@@ -98,6 +97,7 @@ import {
   OAUTH_ACTION_MESSAGES,
   OAuthActionError,
   createOAuthRegistry,
+  effectiveCredentialKey,
   oauthDefinitionOf,
   type OAuthLifecyclePort,
   type OAuthRegistry,
@@ -123,9 +123,10 @@ const WORKSPACE_DOMAIN_NAME = 'workspace'
 
 /**
  * Per-seam budgets and scheduler knobs of the host half (milliseconds). Every
- * default is derived from the live definition (upstream startup/close budgets)
- * and clamped to the hard ceilings of {@link DEFAULT_BUDGETS}; tests inject tiny
- * values to turn the fault-injection matrix into a fast permanent suite.
+ * production defaults are snapshotted per generation: the seat budgets
+ * (mount/seat/owner) when the seat is created and the instance teardown budget
+ * at mount, clamped to the hard ceilings; a later document edit never rewrites
+ * them. Tests inject tiny values to keep the fault-injection matrix fast.
  */
 export interface ManagerBudgets {
   /** Seat creation (upstream import + seat fiber activation). */
@@ -292,16 +293,92 @@ const ACTION_LOG_PREFIX = 'mcp-scope(action): '
 /** Scannable name of the chain-health message prefix. */
 const CHAIN_LOG_PREFIX = 'mcp-scope(chain): '
 
+/** Cause of one unconfirmed teardown (diagnostic only; release is quiescence-gated). */
+type CleanupCause =
+  | 'upstream-unconfirmed'
+  | 'teardown-budget'
+  | 'seat-budget'
+  | 'owner-budget'
+  | 'plugin-dispose'
+
 /**
- * Process-wide cleanup-unknown latch: serverName -> definition fingerprint
- * (I5/D6). Once a teardown seam could not be confirmed, remounting the SAME
- * definition risks a second live host/instance on resources that were never
- * proven gone. The latch survives a plugin fiber reload on the same module
- * instance (a settings page reload / HMR fiber restart); a full module
- * re-import cannot be covered by module state — recorded as a known limitation,
- * never claimed as fixed.
+ * Worst-first ranking used for the diagnostic `cause` of one server's merged
+ * latch. It is LOG identity only; the recovery gate is {@link CleanupEntry.ownerRecovery}.
  */
-const PROCESS_CLEANUP_LATCH = new Map<string, string>()
+const CLEANUP_CAUSE_RANK: Readonly<Record<CleanupCause, number>> = {
+  'upstream-unconfirmed': 4,
+  'plugin-dispose': 3,
+  'owner-budget': 2,
+  'seat-budget': 1,
+  'teardown-budget': 0,
+}
+
+/** One process-wide cleanup latch entry (single source; no record copy). */
+interface CleanupEntry {
+  /** Fingerprint of the generation whose teardown was abandoned (empty for an absent row). */
+  readonly fingerprint: string
+  /**
+   * The document row was already gone when the latch was recorded. Absent-row
+   * latches have no fingerprint to compare against, so they are terminal.
+   */
+  readonly absentRow: boolean
+  /** Worst cause observed (log identity; recovery permission is ownerRecovery). */
+  readonly cause: CleanupCause
+  /**
+   * True only while EVERY cause ever merged into this entry is `owner-budget`
+   * and the row is not absent. This is the sign-out quarantine bypass gate: a
+   * mixed latch (owner + instance/seat/teardown) never deletes the grant.
+   */
+  readonly ownerRecovery: boolean
+  /** Resolves true only when EVERY abandoned seam confirmed its cleanup. */
+  readonly quiescent: Promise<boolean>
+  warned?: boolean
+}
+
+/**
+ * Process-wide cleanup-unknown store: serverName -> latch entry (I5/D6).
+ *
+ * One unconfirmed teardown blocks remounting that name until the Host process
+ * restarts. A definition change can release it ONLY after the abandoned seams
+ * report quiescence (proved cleanup), never merely because the row changed.
+ * The map survives a plugin fiber reload on the same module instance; a full
+ * module re-import cannot be covered by module state — recorded as a known
+ * limitation, never claimed as fixed. One application root per process is a
+ * documented premise (see `activeRoots` in src/index.ts).
+ */
+const PROCESS_CLEANUP = new Map<string, CleanupEntry>()
+
+/** Bounded wait at mount time for an abandoned teardown to prove quiescence. */
+const CLEANUP_RELEASE_WAIT_MS = 250
+
+/**
+ * Bounded re-enqueue schedule of one coalesced reconcile intent that was
+ * abandoned at the queue deadline or rejected at lane capacity. A wake that
+ * cannot be delivered by the coalescing pass must not be lost.
+ */
+const RECONCILE_RETRY_DELAYS_MS = [50, 100, 200] as const
+
+/** Test seam: drop every latch between suites that reuse server names. */
+export function resetCleanupLatchesForTests(): void {
+  PROCESS_CLEANUP.clear()
+}
+
+/**
+ * Test seam: seed an ABSENT-ROW latch (no generation identity) with proven
+ * quiescence. After SF6 every transient/pending seat records a creation
+ * fingerprint, so production reaches this state only for a never-bound lease
+ * whose row disappeared; the never-release gate is pinned here directly.
+ */
+export function seedAbsentRowCleanupForTests(serverName: string): void {
+  PROCESS_CLEANUP.set(serverName, {
+    fingerprint: '',
+    absentRow: true,
+    cause: 'seat-budget',
+    ownerRecovery: false,
+    quiescent: Promise.resolve(true),
+    warned: true,
+  })
+}
 
 /**
  * Bounded wait of the authorize action for the attempt to reach
@@ -331,6 +408,36 @@ export class RuntimeActionError extends Error {
   }
 }
 
+/** Seat-generation budgets, derived once from the definition that created the seat. */
+interface SeatBudgets {
+  readonly mountMs: number
+  readonly seatDisposeMs: number
+  readonly ownerDisposeMs: number
+  readonly probeDrainMs: number
+}
+
+/**
+ * Pure seat-budget derivation (exported for the regression suite). One
+ * derivation per seat generation; a later document edit must not change it.
+ */
+export function deriveSeatBudgets(def: ServerDef | undefined, overrides: ManagerBudgets = {}): SeatBudgets {
+  const close = def?.closeTimeoutMs ?? SERVER_DEFAULTS.closeTimeoutMs
+  const clamp = (value: number): number => Math.min(SEAM_HARD_CAP_MS, Math.max(MOUNT_MIN_MS, Math.round(value)))
+  return {
+    mountMs: Math.max(1, overrides.mountMs ?? clamp(def?.startupTimeoutMs ?? SERVER_DEFAULTS.startupTimeoutMs)),
+    seatDisposeMs: Math.max(1, overrides.seatDisposeMs ?? clamp(close + 2_000)),
+    ownerDisposeMs: Math.max(1, overrides.oauthOwnerDisposeMs ?? clamp(close + 2_000)),
+    probeDrainMs: Math.min(PROBE_DRAIN_HARD_CAP_MS, Math.max(1, overrides.probeDrainMs ?? PROBE_DRAIN_DEFAULT_MS)),
+  }
+}
+
+/** Pure mount-generation teardown budget (exported for the regression suite). */
+export function deriveInstBudget(def: ServerDef | undefined, overrides: ManagerBudgets = {}): number {
+  const close = def?.closeTimeoutMs ?? SERVER_DEFAULTS.closeTimeoutMs
+  const clamped = Math.min(SEAM_HARD_CAP_MS, Math.max(MOUNT_MIN_MS, Math.round(close + 2_000)))
+  return Math.max(1, overrides.teardownMs ?? clamped)
+}
+
 /** One tracked server's seat, instance and lifecycle bookkeeping. */
 interface ServerRecord {
   readonly serverName: string
@@ -343,6 +450,14 @@ interface ServerRecord {
   seatRef?: ServerSeat
   /** Fingerprint of the definition the current seat was created for. */
   seatFingerprint?: string
+  /**
+   * Fingerprint of the definition that CREATED the current seat (pending or
+   * live). Unlike {@link seatFingerprint} (bound only after a mount/provision),
+   * this is recorded before the seat fiber exists, so a pending-seat/transient
+   * teardown latch can name its TRUE generation instead of re-reading the live
+   * document.
+   */
+  seatCreationFingerprint?: string
   instance?: McpServerInstance
   handle?: McpConnectionStatusHandle
   detachStatus?: () => void
@@ -360,14 +475,6 @@ interface ServerRecord {
   captureCount: number
   truncated: boolean
   syncedAt?: number
-  cleanupFailure?: McpCloseResult
-  cleanupWarned?: boolean
-  /**
-   * Definition fingerprint the record's cleanup latch was materialised from the
-   * PROCESS latch for. A definition change releases such a latch (new
-   * resources); a latch from a real unconfirmed teardown is never cleared.
-   */
-  cleanupFromProcess?: string
   loadError?: RuntimeErrorCode
   seam?: { captured: number; reported: number }
   /** Instance is being torn down: late capture/status notifications must be ignored. */
@@ -376,13 +483,17 @@ interface ServerRecord {
    * The current instance finished activation and its status observer is
    * attached. Capture publications are held until then so a restart cannot
    * publish a half-registered generation (sections registered before the tool
-   * sync) and revoke the previous generation prematurely.
+   * sync) or expose tools the instance cannot back.
    */
   attached: boolean
   /** In-flight probes: controller -> promise (aborted and drained on unmount). */
   probes: Map<AbortController, Promise<unknown>>
   /** A capture publish is already queued for this record. */
   publishQueued?: boolean
+  /** Seat-generation budgets, snapshotted when the seat is created (I2). */
+  seatBudgets?: SeatBudgets
+  /** Mount-generation teardown budget, snapshotted when the instance is mounted. */
+  instBudgetMs?: number
 }
 
 /**
@@ -408,6 +519,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   const seatTeardowns = new Map<string, Promise<void>>()
   /** Coalesced reconcile intents (latest-wins: the job re-reads the document). */
   const reconcileQueued = new Set<string>()
+  /** A wake landed while an intent was already queued (re-arm after it settles/abandons). */
+  const reconcileWanted = new Set<string>()
+  /** Per-server bounded reconcile retry: attempts since the last started pass + at most one timer. */
+  const reconcileRetry = new Map<string, { attempt: number; timer?: ReturnType<typeof setTimeout> }>()
   /** In-process action journal: actionId -> bounded progress record. */
   const journal = new Map<string, JournalEntry>()
   /** Newest-first per-server action ring (cap 8) behind the status projection. */
@@ -571,6 +686,8 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     readonly kind: 'action' | 'reconcile'
     readonly action?: RuntimeActionKind
     readonly actionId?: string
+    /** Sign-out recovery channel: the lane's pre-run cleanup guard is skipped. */
+    readonly allowQuarantined?: boolean
   }
 
   /** One queued/running scheduler job (the wire chain projection's source). */
@@ -644,40 +761,47 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     void work.then(() => undefined, () => undefined)
   }
 
-  /** Clamp one derived budget into the seam contract's [min,max] window. */
-  function clampBudget(value: number, min: number, max: number): number {
-    if (!Number.isFinite(value)) return min
-    return Math.min(max, Math.max(min, Math.round(value)))
+  /**
+   * Seat-generation budgets, derived ONCE from the definition that creates the
+   * seat (I2). A later row edit/removal must never change these: the resources
+   * were created with the old startup/close budgets.
+   */
+  function seatBudgetsOf(def: ServerDef | undefined): SeatBudgets {
+    return deriveSeatBudgets(def, budgets)
   }
 
-  /** Upstream startup budget of the live definition (mount seam). */
-  function startupOf(serverName: string): number {
-    return liveDefinition(serverName)?.startupTimeoutMs ?? SERVER_DEFAULTS.startupTimeoutMs
+  /** Mount-generation teardown budget, derived ONCE from the mounted definition. */
+  function instBudgetOf(def: ServerDef | undefined): number {
+    return deriveInstBudget(def, budgets)
   }
 
-  /** Upstream transport-closure budget of the live definition (teardown seams). */
-  function closeOf(serverName: string): number {
-    return liveDefinition(serverName)?.closeTimeoutMs ?? SERVER_DEFAULTS.closeTimeoutMs
+  /** Seat budgets of one tracked record, or a definition fallback. */
+  function seatBudgetsFor(serverName: string): SeatBudgets {
+    const rec = records.get(serverName)
+    if (rec?.seatBudgets !== undefined) return rec.seatBudgets
+    return seatBudgetsOf(liveDefinition(serverName))
   }
 
-  /** Budget of one seat creation (upstream import + seat fiber activation). */
+  /** Seat-creation budget (upstream import + seat fiber activation). */
   function mountBudget(serverName: string): number {
-    return Math.max(1, budgets.mountMs ?? clampBudget(startupOf(serverName), MOUNT_MIN_MS, SEAM_HARD_CAP_MS))
+    return seatBudgetsFor(serverName).mountMs
   }
 
-  /** Budget of one mounted-instance teardown (closeTimeoutMs + 2 s, clamped). */
+  /** Mounted-instance teardown budget (snapshot first, live definition fallback). */
   function teardownBudget(serverName: string): number {
-    return Math.max(1, budgets.teardownMs ?? clampBudget(closeOf(serverName) + 2_000, MOUNT_MIN_MS, SEAM_HARD_CAP_MS))
+    const rec = records.get(serverName)
+    if (rec?.instBudgetMs !== undefined) return rec.instBudgetMs
+    return instBudgetOf(liveDefinition(serverName))
   }
 
-  /** Budget of one seat-fiber teardown (cordis disposers are awaited upstream). */
+  /** Seat-fiber teardown budget (snapshot first). */
   function seatDisposeBudget(serverName: string): number {
-    return Math.max(1, budgets.seatDisposeMs ?? clampBudget(closeOf(serverName) + 2_000, MOUNT_MIN_MS, SEAM_HARD_CAP_MS))
+    return seatBudgetsFor(serverName).seatDisposeMs
   }
 
-  /** Budget of one OAuth owner teardown. */
+  /** OAuth owner teardown budget (snapshot first). */
   function ownerDisposeBudget(serverName: string): number {
-    return Math.max(1, budgets.oauthOwnerDisposeMs ?? clampBudget(closeOf(serverName) + 2_000, MOUNT_MIN_MS, SEAM_HARD_CAP_MS))
+    return seatBudgetsFor(serverName).ownerDisposeMs
   }
 
   /** Budget of `owner.start` inside the authorize lane job. */
@@ -700,9 +824,9 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     return Math.min(PROBE_DRAIN_HARD_CAP_MS, Math.max(1, budgets.probeDrainMs ?? PROBE_DRAIN_DEFAULT_MS))
   }
 
-  /** Budget of one manual probe wait (probe timeout + close + margin, capped). */
-  function probeWaitBudget(serverName: string, probeTimeoutMs: number): number {
-    return Math.max(1, Math.min(SEAM_HARD_CAP_MS, probeTimeoutMs + closeOf(serverName) + 5_000))
+  /** Budget of one manual probe wait (probe timeout + the definition close + margin). */
+  function probeWaitBudget(closeTimeoutMs: number, probeTimeoutMs: number): number {
+    return Math.max(1, Math.min(SEAM_HARD_CAP_MS, probeTimeoutMs + closeTimeoutMs + 5_000))
   }
 
   /** The lane of one server (created lazily; FIFO). */
@@ -791,7 +915,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   function enqueueLane<T>(serverName: string, meta: JobMeta, work: () => Promise<T>): Promise<T> {
     if (disposed) return Promise.reject(new RuntimeActionError('internal', 'the manager is disposed'))
     const lane = laneOf(serverName)
-    if (lane.queued >= laneCapacity) {
+    // A reconcile intent is coalesced (at most ONE queued per server) and must
+    // never be refused by the ACTION capacity: that rejection would drop a late
+    // quiescence wake on the floor.
+    if (meta.kind !== 'reconcile' && lane.queued >= laneCapacity) {
       return Promise.reject(new RuntimeActionError('conflict', 'the server action queue is full'))
     }
     const job: ChainJob = {
@@ -839,8 +966,11 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         // rejects its still-queued actions with the fixed cleanup code instead
         // of executing a lifecycle step against quarantined resources. This
         // check stays BEFORE the slot is acquired so no throw can leak a slot.
-        const queuedFor = records.get(serverName)
-        if (queuedFor !== undefined && queuedFor.cleanupFailure !== undefined) {
+        // The allowQuarantined flag is only the OWNER-budget recovery switch and
+        // is re-evaluated HERE: a latch recorded while the sign-out waited on the
+        // lane must still close the bypass (request-time evaluation is stale).
+        const bypass = meta.allowQuarantined === true && ownerRecoveryOf(serverName)
+        if (cleanupBlocked(serverName) && !bypass) {
           leaveQueue()
           throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
         }
@@ -867,6 +997,21 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       slowTimer.unref?.()
       logActionEvent(job, 'started', 'waitMs=' + String(job.startedAt - job.enqueuedAt))
       try {
+        // Journal binding honesty: the action was enqueued for the definition
+        // that was live at request time. Running it under a different live
+        // definition would make a later same-id retry join the wrong binding.
+        if (meta.kind === 'action' && job.actionId !== undefined) {
+          const entry = journal.get(job.actionId)
+          if (entry !== undefined) {
+            const live = liveDefinition(serverName)
+            const fp = live === undefined ? '' : fingerprintDefinition(live)
+            if (entry.defFingerprint !== fp) {
+              // Additive fixed code: the UI must not read "same-name server already
+              // running" for a definition change, and 409 is retryable with a new id.
+              throw new RuntimeActionError('stale', 'the definition changed while the action was queued')
+            }
+          }
+        }
         const value = await work()
         logActionEvent(
           job,
@@ -909,10 +1054,31 @@ export function createManager(options: ManagerOptions): ManagerHandle {
 
   /** Enqueue one coalesced reconcile intent (latest-wins: the job re-reads the doc). */
   function enqueueReconcileIntent(serverName: string): void {
-    if (disposed || reconcileQueued.has(serverName)) return
+    if (disposed) return
+    if (reconcileQueued.has(serverName)) {
+      // A late quiescence confirmation must not be swallowed by a queued intent
+      // that is later abandoned at the queue deadline: remember the wake and
+      // re-arm once that intent leaves the queue.
+      reconcileWanted.add(serverName)
+      return
+    }
     reconcileQueued.add(serverName)
+    /** Re-arm ONE follow-up pass when a wake landed after this intent started. */
+    const rearm = (): void => {
+      if (disposed) {
+        reconcileWanted.delete(serverName)
+        return
+      }
+      if (!reconcileWanted.delete(serverName)) return
+      enqueueReconcileIntent(serverName)
+    }
     void enqueueLane(serverName, { kind: 'reconcile' }, async () => {
       reconcileQueued.delete(serverName)
+      // The wake that enqueued this pass is consumed by it; only a later wake
+      // sets the flag again for the re-arm.
+      reconcileWanted.delete(serverName)
+      // The pass actually started: zero the bounded retry budget.
+      clearReconcileRetry(serverName)
       pendingReconciles += 1
       try {
         if (!disposed) await reconcileServer(serverName)
@@ -921,10 +1087,51 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         // Old semantics: one applier membership re-judge after the pass settles.
         if (pendingReconciles === 0) safeApplierReconcile()
       }
-    }).catch((error: unknown) => {
+    }).then(rearm, (error: unknown) => {
       reconcileQueued.delete(serverName)
       reportContained(error)
+      rearm()
+      const code = error instanceof RuntimeActionError ? error.code : undefined
+      if (code === 'conflict' || code === 'timeout') scheduleReconcileRetry(serverName)
     })
+  }
+
+  /** Drop one pending bounded retry (its pass started, or the manager is disposing). */
+  function clearReconcileRetry(serverName: string): void {
+    const entry = reconcileRetry.get(serverName)
+    if (entry?.timer !== undefined) clearTimeout(entry.timer)
+    reconcileRetry.delete(serverName)
+  }
+
+  /**
+   * Re-enqueue a dropped reconcile wake within a bounded budget. The queue
+   * deadline can abandon an intent that never ran, and the lane capacity can
+   * reject it before it is queued: in both cases the coalesced wake would be
+   * lost unless it is retried later (50/100/200 ms, unref'd, max three).
+   */
+  function scheduleReconcileRetry(serverName: string): void {
+    const entry = reconcileRetry.get(serverName)
+    if (disposed || entry?.timer !== undefined) return
+    const attempt = entry?.attempt ?? 0
+    if (attempt >= RECONCILE_RETRY_DELAYS_MS.length) {
+      reconcileRetry.delete(serverName)
+      logger.warn('mcp-scope(' + serverName + '): a reconcile wake was abandoned after its bounded retries')
+      return
+    }
+    const next: { attempt: number; timer?: ReturnType<typeof setTimeout> } = { attempt: attempt + 1 }
+    const timer = setTimeout(() => {
+      // Keep the attempt budget across the fired timer; only a STARTED pass
+      // (clearReconcileRetry) resets it. One timer per server, ever.
+      if (reconcileRetry.get(serverName) === next) reconcileRetry.set(serverName, { attempt: next.attempt })
+      if (disposed) {
+        reconcileRetry.delete(serverName)
+        return
+      }
+      enqueueReconcileIntent(serverName)
+    }, RECONCILE_RETRY_DELAYS_MS[attempt])
+    timer.unref?.()
+    next.timer = timer
+    reconcileRetry.set(serverName, next)
   }
 
   // --- Action journal --------------------------------------------------------
@@ -1112,60 +1319,220 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     }
   }
 
-  /** Merge one cleanup result into the record; false when cleanup is unconfirmed. */
-  function mergeCleanupFailure(rec: ServerRecord, result: McpCloseResult | undefined): boolean {
-    if (result === undefined) return rec.cleanupFailure === undefined
-    const confirmed = result.closeConfirmed && result.cleanupError === undefined
-    if (confirmed) return rec.cleanupFailure === undefined
-    const previous = rec.cleanupFailure
-    const closeConfirmed = result.closeConfirmed && (previous === undefined || previous.closeConfirmed)
-    const cleanupError = previous?.cleanupError ?? result.cleanupError
-    rec.cleanupFailure = { closeConfirmed, ...(cleanupError === undefined ? {} : { cleanupError }) }
-    return false
+  /** True when one close result proves cleanup (undefined = no resource). */
+  function cleanupConfirmed(result: McpCloseResult | undefined): boolean {
+    return result === undefined || (result.closeConfirmed && result.cleanupError === undefined)
   }
 
-  /** Whether the process latch still blocks the CURRENT definition of one server. */
-  function processCleanupBlocked(serverName: string): boolean {
-    const latched = PROCESS_CLEANUP_LATCH.get(serverName)
-    if (latched === undefined) return false
-    const def = liveDefinition(serverName)
-    if (def === undefined) return false
-    // A latch recorded while the row was absent (empty fingerprint) has no
-    // definition to compare: a later re-add must not mount over resources the
-    // abandoned teardown may still own. Only a Host restart clears it.
-    if (latched === '') return true
-    if (latched === fingerprintDefinition(def)) return true
-    // A changed definition names new resources: the stale latch no longer applies.
-    PROCESS_CLEANUP_LATCH.delete(serverName)
-    return false
-  }
-
-  /** Latch one server whose teardown could not be confirmed (module-level). */
-  function markProcessCleanupUnknown(serverName: string): void {
-    const def = liveDefinition(serverName)
-    PROCESS_CLEANUP_LATCH.set(serverName, def === undefined ? '' : fingerprintDefinition(def))
+  /** Whether the single store currently blocks this server. */
+  function cleanupBlocked(serverName: string): boolean {
+    return PROCESS_CLEANUP.has(serverName)
   }
 
   /**
-   * Materialise the process latch onto a record. Returns true when the CURRENT
-   * definition is blocked. A definition change releases a latch that only ever
-   * came from the process map (see {@link ServerRecord.cleanupFromProcess}); a
-   * latch established by a real unconfirmed teardown stays terminal (D6).
+   * Whether the sign-out owner-budget recovery channel may pass this latch: it
+   * must exist, must not be an absent row, and EVERY merged cause must be
+   * owner-budget (one instance/seat/upstream cause closes the channel).
    */
-  function materializeProcessLatch(rec: ServerRecord): boolean {
-    if (!processCleanupBlocked(rec.serverName)) return false
-    const def = liveDefinition(rec.serverName)
-    mergeCleanupFailure(rec, { closeConfirmed: false })
-    rec.cleanupFromProcess = def === undefined ? '' : fingerprintDefinition(def)
-    warnCleanup(rec)
+  function ownerRecoveryOf(serverName: string): boolean {
+    return PROCESS_CLEANUP.get(serverName)?.ownerRecovery === true
+  }
+
+  /** Warn once about a latched server. */
+  function warnCleanupName(serverName: string): void {
+    const entry = PROCESS_CLEANUP.get(serverName)
+    if (entry === undefined || entry.warned === true) return
+    entry.warned = true
+    logger.warn(
+      'mcp-scope(' + serverName + '): cleanup is incomplete (cause=' + entry.cause +
+        '); the server is blocked from remounting until the Host process restarts (a budget cause may release on a changed definition + confirmed quiescence)',
+    )
+  }
+
+  /** Warn once about a record whose teardown is unconfirmed. */
+  function warnCleanup(rec: ServerRecord): void {
+    warnCleanupName(rec.serverName)
+  }
+
+  /**
+   * Fingerprint recorded for one teardown: the mounted definition first, then
+   * the definition that CREATED the current seat (pending/transient seats), then
+   * the live row (a never-bound lease only).
+   * Empty ONLY when no generation identity is known (absent row).
+   */
+  function cleanupFingerprintOf(rec: ServerRecord | undefined): string {
+    if (rec === undefined) return ''
+    if (rec.defFingerprint !== '') return rec.defFingerprint
+    if (rec.seatCreationFingerprint !== undefined) return rec.seatCreationFingerprint
+    const live = liveDefinition(rec.serverName)
+    return live === undefined ? '' : fingerprintDefinition(live)
+  }
+
+  /**
+   * Record (or merge) one unconfirmed teardown into the single process store.
+   * `quiescent` resolves true only when the abandoned seams proved cleanup. An
+   * empty fingerprint is an ABSENT-ROW latch (no generation to compare against),
+   * never a "generation unknown" budget latch.
+   */
+  function recordCleanup(
+    serverName: string,
+    fingerprint: string,
+    cause: CleanupCause,
+    quiescent: Promise<boolean>,
+  ): void {
+    const existing = PROCESS_CLEANUP.get(serverName)
+    const settled = quiescent.catch((): boolean => false)
+    if (existing === undefined) {
+      PROCESS_CLEANUP.set(serverName, {
+        fingerprint,
+        absentRow: fingerprint === '',
+        cause,
+        // An absent-row latch can never recover: there is no owner-budget row.
+        ownerRecovery: cause === 'owner-budget' && fingerprint !== '',
+        quiescent: settled,
+      })
+      warnCleanupName(serverName)
+      void settled.then((confirmed) => {
+        if (confirmed && !disposed) enqueueReconcileIntent(serverName)
+      })
+      return
+    }
+    const worst = CLEANUP_CAUSE_RANK[cause] > CLEANUP_CAUSE_RANK[existing.cause] ? cause : existing.cause
+    const merged: CleanupEntry = {
+      fingerprint: existing.fingerprint === '' || fingerprint === '' ? '' : existing.fingerprint,
+      absentRow: existing.absentRow || fingerprint === '',
+      cause: worst,
+      // ANY non-owner cause (and any absent row) closes the recovery channel for
+      // the whole merged latch, no matter which single cause wins the ranking.
+      ownerRecovery: existing.ownerRecovery && cause === 'owner-budget' && fingerprint !== '',
+      ...(existing.warned === undefined ? {} : { warned: existing.warned }),
+      quiescent: Promise.all([existing.quiescent, settled]).then((all) => all.every(Boolean)),
+    }
+    PROCESS_CLEANUP.set(serverName, merged)
+    void merged.quiescent.then((confirmed) => {
+      if (confirmed && !disposed) enqueueReconcileIntent(serverName)
+    })
+  }
+
+  /** Merge one close result into the store; false when cleanup is unconfirmed. */
+  function mergeCleanup(
+    rec: ServerRecord,
+    result: McpCloseResult | undefined,
+    cause: CleanupCause,
+    fingerprint = cleanupFingerprintOf(rec),
+  ): boolean {
+    if (cleanupConfirmed(result)) return !cleanupBlocked(rec.serverName)
+    recordCleanup(rec.serverName, fingerprint, cause, Promise.resolve(false))
+    return false
+  }
+
+  /**
+   * Await one teardown seam or its budget. An expired seam records a latch with
+   * a quiescence promise derived from the still-running work; a completed but
+   * unconfirmed seam records `upstream-unconfirmed`.
+   */
+  async function teardownSeam<T>(
+    serverName: string,
+    fingerprint: string,
+    cause: CleanupCause,
+    work: Promise<T>,
+    budgetMs: number,
+    confirmed: (value: T) => boolean,
+  ): Promise<boolean> {
+    let outcome: T | typeof BUDGET_EXPIRED
+    try {
+      outcome = await withBudget(work, budgetMs)
+    } catch {
+      // A throwing teardown is as unconfirmed as a hung one.
+      recordCleanup(serverName, fingerprint, 'upstream-unconfirmed', Promise.resolve(false))
+      logger.warn('mcp-scope(' + serverName + '): the teardown threw; the cleanup stays latched')
+      return false
+    }
+    if (outcome === BUDGET_EXPIRED) {
+      contain(work)
+      recordCleanup(serverName, fingerprint, cause, work.then(confirmed, (): boolean => false))
+      logger.warn('mcp-scope(' + serverName + '): ' + cause + ' exceeded its budget; the teardown stays latched')
+      return false
+    }
+    if (!confirmed(outcome)) {
+      recordCleanup(serverName, fingerprint, 'upstream-unconfirmed', Promise.resolve(false))
+      logger.warn('mcp-scope(' + serverName + '): the teardown did not confirm its cleanup')
+      return false
+    }
     return true
   }
 
-  /** Warn once about a record whose teardown is unconfirmed (D6 guard row). */
-  function warnCleanup(rec: ServerRecord): void {
-    if (rec.cleanupWarned === true) return
-    rec.cleanupWarned = true
-    logger.warn('mcp-scope(' + rec.serverName + '): cleanup is incomplete; the server is blocked from remounting until the plugin or Host restarts')
+  /** Back-compat wrapper: one unconfirmed close result is an upstream-cause latch. */
+  function mergeCleanupFailure(rec: ServerRecord, result: McpCloseResult | undefined): boolean {
+    return mergeCleanup(rec, result, 'upstream-unconfirmed')
+  }
+
+  /**
+   * Budget an OFF-LANE disposal (late reaper, activation failure, orphan probe
+   * seat): a breach records the same cleanup cause/quiescence as a lane seam,
+   * so no teardown seam is unbounded any more.
+   */
+  function disposeOffLane<T>(
+    serverName: string,
+    fingerprint: string,
+    cause: CleanupCause,
+    work: Promise<T>,
+    budgetMs: number,
+    confirmed: (value: T) => boolean,
+    stillOwns: () => boolean = () => true,
+  ): void {
+    // A detached close may settle long after its generation is gone: only the
+    // generation that still owns the record may turn it into a process latch
+    // (H4). A stale result is logged and dropped, never merged into a remount.
+    const latch = (entryCause: CleanupCause, quiescent: Promise<boolean>): void => {
+      if (!stillOwns()) {
+        logger.warn('mcp-scope(' + serverName + '): a detached teardown settled after a newer generation; result ignored')
+        return
+      }
+      recordCleanup(serverName, fingerprint, entryCause, quiescent)
+    }
+    void withBudget(work, budgetMs).then((outcome) => {
+      if (outcome === BUDGET_EXPIRED) {
+        contain(work)
+        latch(cause, work.then(confirmed, (): boolean => false))
+        logger.warn('mcp-scope(' + serverName + '): ' + cause + ' exceeded its budget (off-lane teardown)')
+      } else if (!confirmed(outcome)) {
+        latch('upstream-unconfirmed', Promise.resolve(false))
+      }
+    }, () => {
+      latch('upstream-unconfirmed', Promise.resolve(false))
+    })
+  }
+
+  /**
+   * Release a stale latch after a definition change, only when every abandoned
+   * seam proved quiescence within the bounded wait. Never releases an absent-row
+   * latch or the same definition (terminal until a Host process restart).
+   */
+  async function releaseCleanupIfQuiescent(serverName: string, nextFingerprint: string): Promise<boolean> {
+    const entry = PROCESS_CLEANUP.get(serverName)
+    if (entry === undefined) return true
+    // recordCleanup/merge keep `absentRow === (fingerprint === '')`, so the
+    // named flag covers the empty-fingerprint clause too.
+    if (nextFingerprint === '' || entry.absentRow || entry.fingerprint === nextFingerprint) {
+      return false
+    }
+    const outcome = await withBudget(entry.quiescent.catch((): boolean => false), CLEANUP_RELEASE_WAIT_MS)
+    // A new off-lane latch may have replaced the entry while we waited: only the
+    // entry we actually proved quiescent may be released.
+    if (PROCESS_CLEANUP.get(serverName) !== entry) return false
+    if (outcome !== true) {
+      // A late confirmation must wake the reconcile pass: no timer exists, and
+      // another plugin generation must not be required to retry the release.
+      void entry.quiescent.then((confirmed) => {
+        if (confirmed && !disposed) enqueueReconcileIntent(serverName)
+      }).catch(() => undefined)
+      warnCleanupName(serverName)
+      return false
+    }
+    PROCESS_CLEANUP.delete(serverName)
+    logger.info('mcp-scope(' + serverName + '): the abandoned teardown is confirmed; the cleanup latch is released')
+    return true
   }
 
   /** Current tool-loading mode of a record (resolved config first). */
@@ -1195,9 +1562,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
    * recorded) and a pending seat teardown is awaited first (H2b: no second live
    * seat/host for one serverName).
    */
-  async function ensureSeat(rec: ServerRecord): Promise<ServerSeat> {
+  async function ensureSeat(rec: ServerRecord, def: ServerDef): Promise<ServerSeat> {
     const name = rec.serverName
-    const budgetMs = mountBudget(name)
+    const genBudgets = seatBudgetsOf(def)
+    const budgetMs = genBudgets.mountMs
     const pendingTeardown = seatTeardowns.get(name)
     if (pendingTeardown !== undefined) {
       const settled = await withBudget(pendingTeardown, budgetMs)
@@ -1205,14 +1573,16 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         throw new RuntimeActionError('cleanup', 'the previous seat teardown did not settle before the host budget')
       }
     }
-    if (rec.cleanupFailure !== undefined) {
+    if (cleanupBlocked(name)) {
       warnCleanup(rec)
       throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
     }
-    if (processCleanupBlocked(name)) {
-      if (materializeProcessLatch(rec)) throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
+    if (rec.seatRef !== undefined && rec.seatRef.alive) {
+      // A reused seat keeps ITS generation budgets (a test/probe on a live seat
+      // must not rewrite the budgets of the generation that owns it).
+      rec.seatBudgets ??= genBudgets
+      return rec.seatRef
     }
-    if (rec.seatRef !== undefined && rec.seatRef.alive) return rec.seatRef
     if (rec.seat !== undefined) {
       const pending = rec.seat
       const outcome = await withBudget(pending.then((seat) => seat, () => undefined), budgetMs)
@@ -1222,6 +1592,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       const seat = outcome
       if (seat !== undefined && seat.alive) {
         rec.seatRef = seat
+        rec.seatBudgets ??= genBudgets
         return seat
       }
       // The failed promise is dropped so the next action retries, but only if
@@ -1232,12 +1603,17 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       }
     }
     if (disposed) throw new Error('mcp-scope: the manager is disposed')
+    rec.seatBudgets = genBudgets
     // Single-flight the WHOLE creation: two callers (a probe lease and a lane
     // mount) must never create two seat fibers for one serverName. The promise
     // is installed synchronously before the first await; a caller that arrives
     // later joins it through the `rec.seat` branch above.
     let creation: Promise<ServerSeat> | undefined = rec.seat as Promise<ServerSeat> | undefined
     if (creation === undefined) {
+      // Record the definition that CREATES this seat BEFORE the fiber exists: a
+      // pending-seat teardown latch must name its true generation, never a
+      // definition edit that landed while the seat was in flight.
+      rec.seatCreationFingerprint = fingerprintDefinition(def)
       creation = (async (): Promise<ServerSeat> => {
         const upstreamPending = (options.upstream ?? loadUpstreamMcpClient)()
         const loaded = await withBudget(upstreamPending, budgetMs)
@@ -1265,9 +1641,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
             agentOf: (scope) => agentOf(scope),
             admit: (agent, definition) => applier.admit(agent, definition),
             isApplied: (agent, serverName) => applier.isApplied(agent, serverName),
-            ...(liveDefinition(name)?.maxSyncTools === undefined
-              ? {}
-              : { maxSyncTools: liveDefinition(name)!.maxSyncTools }),
+            ...(def.maxSyncTools === undefined ? {} : { maxSyncTools: def.maxSyncTools }),
           },
         }
         const factory = options.seatFactory ?? createServerSeat
@@ -1288,7 +1662,17 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         if (rec.seat === creation) rec.seat = undefined
         if (rec.instance !== undefined || !seat.alive) return
         logger.warn('mcp-scope(' + name + '): a late seat settled after its mount budget and is being reaped')
-        void seat.disposeSeat().catch(() => undefined)
+        disposeOffLane(
+          name,
+          fingerprintDefinition(def),
+          'seat-budget',
+          seat.disposeSeat(),
+          genBudgets.seatDisposeMs,
+          cleanupConfirmed,
+          // Fail-open for a removed row: its record is gone, so a later re-add
+          // must not inherit a latch from a seat it never owned.
+          () => records.get(name) === rec && rec.seatRef !== seat,
+        )
       }, () => {
         if (rec.seat === creation) rec.seat = undefined
       }))
@@ -1315,9 +1699,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   /**
    * Dispose the current seat (all capture/instance/host effects die with its
    * fiber). Every seam is bounded (probe drain, OAuth owner, pending seat, seat
-   * fiber); an unconfirmed seam converts to the per-server cleanup latch
-   * (failed{cleanup}) and the late settlement is only logged (I5: no automatic
-   * recovery). Concurrent calls coalesce on ONE teardown promise (H2b).
+   * fiber); an unconfirmed seam records the cleanup store (failed{cleanup}) with
+   * its quiescence promise, and the reconcile pass may release a budget-cause
+   * latch only once that promise confirms. Concurrent calls coalesce on ONE
+   * teardown promise (H2b).
    */
   async function dropSeat(rec: ServerRecord): Promise<void> {
     const name = rec.serverName
@@ -1338,6 +1723,12 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   /** The actual seat teardown (caller owns the per-server coalescing promise). */
   async function dropSeatInternal(rec: ServerRecord): Promise<void> {
     const name = rec.serverName
+    /**
+     * Fingerprint of the generation being torn down: the mounted definition,
+     * else the definition that CREATED the seat (the live row is a last resort
+     * for a never-bound lease).
+     */
+    const genFingerprint = cleanupFingerprintOf(rec)
     // Detach the seat BEFORE awaiting anything. A settings write can enable the
     // row while disposeOwner is pending; if rec.seatRef stayed set, beginMount
     // would reuse this seat and the later dispose would kill the fresh mount
@@ -1351,7 +1742,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const pendingProbes = [...rec.probes.values()]
     for (const controller of [...rec.probes.keys()]) controller.abort()
     rec.probes.clear()
-    const drained = await withBudget(Promise.allSettled(pendingProbes).then(() => undefined), probeDrainBudget())
+    const drained = await withBudget(
+      Promise.allSettled(pendingProbes).then(() => undefined),
+      rec.seatBudgets?.probeDrainMs ?? probeDrainBudget(),
+    )
     if (drained === BUDGET_EXPIRED) {
       // Bounded drain: a probe that ignores its abort must not wedge the teardown.
       contain(Promise.allSettled(pendingProbes))
@@ -1362,45 +1756,52 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     // live, otherwise its effect disposers abort the attempt but lose the
     // bounded cleanup result the lifecycle owes the manager.
     try {
-      const ownerPending = oauth.disposeOwner(name)
-      const ownerOutcome = await withBudget(ownerPending, ownerDisposeBudget(name))
-      if (ownerOutcome === BUDGET_EXPIRED) {
-        contain(ownerPending)
-        mergeCleanupFailure(rec, { closeConfirmed: false })
-        markProcessCleanupUnknown(name)
+      // The registry owns the owner-teardown budget and hands back the REAL
+      // quiescence of an abandoned dispose (a late confirmation may release it).
+      const ownerDisposal = await oauth.disposeOwner(name)
+      if (ownerDisposal.result !== undefined && !cleanupConfirmed(ownerDisposal.result)) {
+        recordCleanup(name, genFingerprint, 'owner-budget', ownerDisposal.quiescence)
         warnCleanup(rec)
-        logger.warn('mcp-scope(' + name + '): the OAuth owner cleanup exceeded its budget during seat teardown')
-      } else if (ownerOutcome !== undefined && (!ownerOutcome.closeConfirmed || ownerOutcome.cleanupError !== undefined)) {
-        mergeCleanupFailure(rec, ownerOutcome)
-        warnCleanup(rec)
+        logger.warn('mcp-scope(' + name + '): the OAuth owner cleanup was not confirmed during seat teardown')
       }
     } catch (error) {
+      recordCleanup(name, genFingerprint, 'owner-budget', Promise.resolve(false))
+      warnCleanup(rec)
       logger.warn('mcp-scope(' + name + '): the OAuth owner could not be disposed: ' + safeErrorText(error))
     }
     let target = seat
     if (target === undefined && pendingSeat !== undefined) {
       const outcome = await withBudget(pendingSeat.catch((): undefined => undefined), mountBudget(name))
       if (outcome === BUDGET_EXPIRED) {
-        mergeCleanupFailure(rec, { closeConfirmed: false })
-        markProcessCleanupUnknown(name)
+        recordCleanup(name, genFingerprint, 'seat-budget', Promise.resolve(false))
         warnCleanup(rec)
         logger.warn('mcp-scope(' + name + '): a pending seat did not settle before its teardown budget')
         return
       }
       target = outcome
     }
-    if (target === undefined) return
-    const seatPending = target.disposeSeat()
-    const seatOutcome = await withBudget(seatPending, seatDisposeBudget(name))
-    if (seatOutcome === BUDGET_EXPIRED) {
-      contain(seatPending)
-      mergeCleanupFailure(rec, { closeConfirmed: false })
-      markProcessCleanupUnknown(name)
+    if (target === undefined) {
+      rec.seatCreationFingerprint = undefined
+      return
+    }
+    const seatClean = await teardownSeam(
+      name,
+      genFingerprint,
+      'seat-budget',
+      target.disposeSeat(),
+      seatDisposeBudget(name),
+      cleanupConfirmed,
+    )
+    if (!seatClean) {
       warnCleanup(rec)
-      logger.warn('mcp-scope(' + name + '): the seat fiber teardown exceeded its budget; the server is quarantined')
+      logger.warn('mcp-scope(' + name + '): the seat fiber teardown did not confirm cleanup; the server is quarantined')
     } else {
-      // A throwing seat teardown was already contained by the promise above.
-      contain(seatPending)
+      // The seat is fully gone: its creation identity must not outlive it.
+      rec.seatCreationFingerprint = undefined
+      if (!cleanupBlocked(name)) {
+        rec.seatBudgets = undefined
+        rec.instBudgetMs = undefined
+      }
     }
   }
 
@@ -1410,17 +1811,49 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   }
 
   /**
-   * Shared D6 cleanup guard of every action: the record latch OR the process
-   * latch (materialised onto the record) blocks with the fixed 409 cleanup code.
-   * Never mounts, never retries: only a plugin/Host restart or a changed
-   * definition releases it (I5).
+   * Shared D6 cleanup guard of every action: the ONE process-wide cleanup store
+   * blocks with the fixed 409 cleanup code. It is released by the reconcile pass
+   * only after quiescence + a changed definition (or by a Host process restart).
    */
   function cleanupGuard(serverName: string): void {
-    if (records.get(serverName)?.cleanupFailure === undefined && !processCleanupBlocked(serverName)) return
-    const target = records.get(serverName) ?? ensureRecord(serverName)
-    if (target.cleanupFailure === undefined) materializeProcessLatch(target)
-    warnCleanup(target)
+    if (!cleanupBlocked(serverName)) return
+    warnCleanupName(serverName)
     throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
+  }
+
+  /**
+   * The duplicate OAuth credential-key guard (host read path). Two rows sharing
+   * one persisted/inherited record would cross-sign-out each other's grant, so
+   * the mount/authorize boundary refuses the configuration instead of trusting
+   * the editor-only `validateDoc` check. True when another row's EFFECTIVE key
+   * resolves to the same credential record.
+   */
+  function hasDuplicateCredentialKey(serverName: string): boolean {
+    const def = oauthDefinitionOf(liveDefinition(serverName))
+    if (def === undefined) return false
+    let key: string
+    try {
+      key = String(effectiveCredentialKey(def))
+    } catch {
+      // A malformed explicit key is the adapter's own fixed refusal.
+      return false
+    }
+    for (const other of options.getDoc().servers) {
+      if (other.serverName === serverName || other.transport !== 'streamable-http') continue
+      const otherDef = oauthDefinitionOf(other)
+      if (otherDef === undefined) continue
+      // Compare the EFFECTIVE key, not just the explicit one: an explicit key
+      // equal to another row's derived key shares the same record too.
+      let otherKey: string
+      try {
+        otherKey = String(effectiveCredentialKey(otherDef))
+      } catch {
+        // A malformed row is refused by the adapter on its own mount.
+        continue
+      }
+      if (otherKey === key) return true
+    }
+    return false
   }
 
   /**
@@ -1428,14 +1861,37 @@ export function createManager(options: ManagerOptions): ManagerHandle {
    * OAuth actions validate against the DOCUMENT (not a runtime record): a
    * globally disabled or never-mounted server must still be authorizable.
    */
-  function requireOAuthDefinition(serverName: string): StreamableHttpServerDef {
+  function requireOAuthDefinition(
+    serverName: string,
+    guard: { allowQuarantined?: boolean } = {},
+  ): StreamableHttpServerDef {
     const def = liveDefinition(serverName)
     if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
     const oauthDef = oauthDefinitionOf(def)
     if (oauthDef === undefined) {
       throw new RuntimeActionError('oauth-not-configured', OAUTH_ACTION_MESSAGES['oauth-not-configured'])
     }
-    cleanupGuard(serverName)
+    // A foreign-namespace credential key can never address this plugin's record:
+    // refuse it as a configuration business failure on every OAuth action instead
+    // of letting the seat host report a generic activation/unavailable failure.
+    const explicitKey = oauthDef.oauth.credentialKey
+    if (explicitKey !== undefined && !PLUGIN_CREDENTIAL_KEY_PATTERN.test(explicitKey)) {
+      throw new RuntimeActionError('config', 'oauth.credentialKey must match ' + String(PLUGIN_CREDENTIAL_KEY_PATTERN))
+    }
+    if (hasDuplicateCredentialKey(serverName)) {
+      throw new RuntimeActionError('config', 'duplicate oauth.credentialKey')
+    }
+    // The quarantine bypass is the OWNER-budget recovery channel only. An
+    // instance/upstream-unconfirmed or absent-row latch keeps the grant and
+    // answers the fixed cleanup 409: deleting the grant while a live abandoned
+    // generation may still refresh/commit could recreate the record.
+    const ownerRecovery = guard.allowQuarantined === true && ownerRecoveryOf(serverName)
+    if (!ownerRecovery) {
+      if (guard.allowQuarantined === true && cleanupBlocked(serverName)) {
+        logger.warn('mcp-scope(' + serverName + '): the sign-out quarantine bypass is refused (cause=' + PROCESS_CLEANUP.get(serverName)?.cause + ')')
+      }
+      cleanupGuard(serverName)
+    }
     return oauthDef
   }
 
@@ -1473,9 +1929,15 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const fingerprint = fingerprintDefinition(def)
     if (rec.seatRef !== undefined && rec.seatFingerprint !== undefined && rec.seatFingerprint !== fingerprint) {
       // A changed definition replaces the seat (which retires its OAuth owner).
+      // A live instance must be stopped through the ONE stop path first: the seat
+      // owns it, but its close result must reach the cleanup store (S1).
+      if (rec.instance !== undefined) {
+        const clean = await unmount(rec)
+        if (!clean) throw new RuntimeActionError('cleanup', CLEANUP_MESSAGE)
+      }
       await dropSeat(rec)
     }
-    const seat = await ensureSeat(rec)
+    const seat = await ensureSeat(rec, def)
     resolveClientConfig(rec, def, seat)
     rec.seatFingerprint = fingerprint
     return seat
@@ -1516,7 +1978,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const def = liveDefinition(serverName)
     if (def === undefined || isServerDisabled(doc, serverName) || manualStopped.has(serverName)) return
     const rec = records.get(serverName)
-    if (rec === undefined || rec.cleanupFailure !== undefined || rec.instance !== undefined) return
+    if (rec === undefined || cleanupBlocked(rec.serverName) || rec.instance !== undefined) return
     await beginMount(rec, def)
   }
 
@@ -1640,18 +2102,29 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       logger.warn('mcp-scope(' + rec.serverName + '): capture reset after activation failure failed: ' + safeErrorText(resetError))
     }
     logger.error('mcp-scope(' + rec.serverName + '): server activation failed (' + rec.loadError + '): ' + safeErrorText(error))
-    void instance.dispose().then(
+    const failureFp = cleanupFingerprintOf(rec)
+    // MF-5: route the disposal through the seat's ONE stop channel so the seat
+    // clears its internal instance slot and caches this disposal. Disposing the
+    // instance directly here left the slot armed, and a later dropSeat disposed
+    // the SAME instance twice (the second call returns the still-open closure
+    // cell = a false unconfirmed cleanup).
+    const seat = rec.seatRef
+    disposeOffLane(
+      rec.serverName,
+      failureFp,
+      'teardown-budget',
+      seat !== undefined ? seat.stopInstance() : disposeServerInstance(instance),
+      teardownBudget(rec.serverName),
       (result) => {
-        // H4: the ready continuation must NOT wait behind a busy lane/chain —
-        // the merge is synchronous record bookkeeping, but a remounted record
-        // (new epoch or a live instance) must never absorb the stale result.
-        if (disposed || rec.retired || rec.epoch !== failureEpoch || rec.instance !== undefined) return
-        mergeCleanupFailure(rec, result)
-        notifyStatusWaiters()
+        // H4: never merge a detached activation's result into a remounted record.
+        if (!disposed && !rec.retired && rec.epoch === failureEpoch && rec.instance === undefined) {
+          // The unconfirmed-close latch is already recorded by disposeOffLane's
+          // `latch`; only the projection wake belongs to this callback.
+          notifyStatusWaiters()
+        }
+        return cleanupConfirmed(result)
       },
-      (disposeError: unknown) => {
-        logger.warn('mcp-scope(' + rec.serverName + '): instance disposal after activation failure failed: ' + safeErrorText(disposeError))
-      },
+      () => !disposed && !rec.retired && rec.epoch === failureEpoch && rec.instance === undefined,
     )
   }
 
@@ -1677,24 +2150,35 @@ export function createManager(options: ManagerOptions): ManagerHandle {
    */
   async function beginMount(rec: ServerRecord, def: ServerDef): Promise<void> {
     if (disposed) return
-    if (rec.cleanupFailure !== undefined) {
-      warnCleanup(rec)
-      return
-    }
-    if (processCleanupBlocked(rec.serverName)) {
-      // A previous plugin generation could not confirm this server's teardown:
-      // never mount the same definition again (I5); a changed definition clears
-      // the stale latch inside processCleanupBlocked.
-      materializeProcessLatch(rec)
+    if (hasDuplicateCredentialKey(rec.serverName)) {
+      // Host read path fail-closed: the row addresses a credential record that
+      // another row also names (cross-sign-out risk); never mount it.
+      rec.loadError = 'config'
+      logger.error('mcp-scope(' + rec.serverName + '): duplicate oauth.credentialKey; the configuration is refused')
       return
     }
     const fp = fingerprintDefinition(def)
+    if (cleanupBlocked(rec.serverName)) {
+      // An unconfirmed teardown blocks the name. A CHANGED definition may release
+      // it only after every abandoned seam proved quiescence (bounded wait).
+      if (!(await releaseCleanupIfQuiescent(rec.serverName, fp))) {
+        warnCleanup(rec)
+        return
+      }
+    }
     if (rec.seatRef !== undefined && rec.seatFingerprint !== undefined && rec.seatFingerprint !== fp) {
       await dropSeat(rec)
+      // The seat teardown itself can record an owner/seat-budget latch AFTER the
+      // gate above was evaluated: mounting now would put a fresh generation on
+      // top of an unconfirmed close (two live resources for one name).
+      if (cleanupBlocked(rec.serverName)) {
+        warnCleanup(rec)
+        return
+      }
     }
     let seat: ServerSeat
     try {
-      seat = await ensureSeat(rec)
+      seat = await ensureSeat(rec, def)
     } catch (error) {
       rec.loadError = classifyActivationFailure(error)
       logger.error('mcp-scope(' + rec.serverName + '): the server seat failed to activate: ' + safeErrorText(error))
@@ -1722,8 +2206,8 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     rec.defFingerprint = fp
     rec.loadError = undefined
     rec.seam = undefined
-    rec.cleanupWarned = undefined
     rec.epoch = nextEpoch(rec.serverName)
+    rec.instBudgetMs = instBudgetOf(def)
     let instance: McpServerInstance
     try {
       instance = seat.mount(config)
@@ -1741,77 +2225,92 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   }
 
   /**
-   * Stop one instance and revoke (optionally) its published generation.
-   * Idempotent and total: it never throws, merges cleanup failures, and returns
-   * whether cleanup is confirmed (unconfirmed blocks remounting until restart).
+   * Stop one instance and revoke its published generation. Idempotent and total:
+   * it never throws and records an unconfirmed seam in the one cleanup store.
+   * Returns whether THIS teardown confirmed its cleanup; callers that also need
+   * "the name is not latched" consult the store (a pre-existing latch must not
+   * make sign-out believe its own instance teardown failed).
    */
-  async function unmount(rec: ServerRecord, revokeFirst: boolean): Promise<boolean> {
+  async function unmount(rec: ServerRecord): Promise<boolean> {
     rec.retired = true
     rec.attached = false
+    // Revoke FIRST: a user-visible stop must withdraw the tools before the slow
+    // transport teardown starts (fail closed, and matches the design contract).
+    try {
+      applier.removeServer(rec.serverName)
+    } catch (error) {
+      logger.error('mcp-scope(' + rec.serverName + '): could not revoke the server: ' + safeErrorText(error))
+    }
+    // Withdraw the projected phase together with the tools. The revoke-first
+    // window can last a whole teardown budget: the row must never keep claiming
+    // the revoked generation is `connected`. A manual stop then projects
+    // `stopped` (its latch is set inside the lane before this call); a restart /
+    // definition change projects `unknown` until the fresh mount seeds
+    // `connecting`.
+    rec.detachStatus?.()
+    rec.detachStatus = undefined
+    rec.status = undefined
+    rec.handle = undefined
+    // Capture and detach the instance BEFORE the bounded probe drain: the
+    // manual-stop projection requires instance===undefined && status===undefined,
+    // so a manual disconnect must read `stopped` during the drain, not `unknown`.
+    const seat = rec.seatRef
+    const instance = rec.instance
+    rec.instance = undefined
+    notifyStatusWaiters()
     const pendingProbes = [...rec.probes.values()]
     for (const controller of [...rec.probes.keys()]) controller.abort()
     rec.probes.clear()
     // Drain before disposing the seat/host the probe uses (upstream allSettled).
     // Bounded (H3): a probe that ignores its abort must not wedge the teardown;
     // the late result is discarded (the caller's test already returned timeout).
-    const drained = await withBudget(Promise.allSettled(pendingProbes).then(() => undefined), probeDrainBudget())
+    const drained = await withBudget(
+      Promise.allSettled(pendingProbes).then(() => undefined),
+      rec.seatBudgets?.probeDrainMs ?? probeDrainBudget(),
+    )
     if (drained === BUDGET_EXPIRED) {
       contain(Promise.allSettled(pendingProbes))
       logger.warn('mcp-scope(' + rec.serverName + '): the probe drain exceeded its budget; continuing the teardown')
     }
-    rec.detachStatus?.()
-    rec.detachStatus = undefined
-    const instance = rec.instance
-    rec.instance = undefined
-    rec.handle = undefined
     // Bounded instance teardown (upstream closeTimeoutMs is only the connection
     // cleanup; its outer fiber disposal is unbounded). An expired budget is an
     // unconfirmed cleanup -> per-server quarantine (I5), never a silent continue.
-    const disposal = disposeServerInstance(instance)
-    const disposalOutcome = await withBudget(disposal, teardownBudget(rec.serverName))
-    if (disposalOutcome === BUDGET_EXPIRED) {
-      contain(disposal.then((result) => {
-        if (result !== undefined && result.closeConfirmed && result.cleanupError === undefined) {
-          // Late confirmation is only logged: no auto-recovery out of quarantine.
-          logger.warn('mcp-scope(' + rec.serverName + '): the instance teardown confirmed after its budget; the cleanup latch is retained')
-        }
-      }))
-      mergeCleanupFailure(rec, { closeConfirmed: false })
-      markProcessCleanupUnknown(rec.serverName)
-      warnCleanup(rec)
-    } else {
-      mergeCleanupFailure(rec, disposalOutcome)
-    }
+    // Prefer the seat's cached/pending disposal whenever the seat still exists:
+    // `rec.instance` may already be cleared by an earlier budgeted teardown, and
+    // answering `disposeServerInstance(undefined)` would claim a clean close
+    // while the real one is still in flight (sign-out would then delete a grant
+    // a live abandoned generation may still refresh).
+    const disposal = seat !== undefined ? seat.stopInstance() : disposeServerInstance(instance)
+    const clean = await teardownSeam(
+      rec.serverName,
+      cleanupFingerprintOf(rec),
+      'teardown-budget',
+      disposal,
+      teardownBudget(rec.serverName),
+      cleanupConfirmed,
+    )
+    if (!clean) warnCleanup(rec)
     try {
       rec.seatRef?.resetCapture()
     } catch (error) {
       logger.warn('mcp-scope(' + rec.serverName + '): capture reset during stop failed: ' + safeErrorText(error))
     }
-    rec.status = undefined
     rec.publishedVersion = undefined
     rec.captureCount = 0
     notifyStatusWaiters()
     rec.truncated = false
     rec.syncedAt = undefined
     rec.seam = undefined
-    if (revokeFirst) {
-      try {
-        applier.removeServer(rec.serverName)
-      } catch (error) {
-        logger.error('mcp-scope(' + rec.serverName + '): could not revoke the server: ' + safeErrorText(error))
-      }
-    }
     if (instance !== undefined) logger.info('mcp-scope(' + rec.serverName + '): server stopped')
-    return rec.cleanupFailure === undefined
+    return clean
   }
 
   /** Unmount then mount the live definition (manual restart / definition change). */
   async function remount(rec: ServerRecord): Promise<void> {
-    const clean = await unmount(rec, false)
-    if (!clean) {
-      warnCleanup(rec)
-      return
-    }
+    // Definition changes / restarts revoke FIRST too: if the new mount fails,
+    // the model must not keep calling tools of a generation that is gone.
+    const clean = await unmount(rec)
+    if (!clean) return
     if (disposed) return
     const doc = options.getDoc()
     const live = doc.servers.find((entry) => entry.serverName === rec.serverName)
@@ -1857,10 +2356,8 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         probes: new Map<AbortController, Promise<unknown>>(),
       }
       records.set(serverName, rec)
-      // Re-materialise a process latch left by an earlier plugin generation so
-      // the row reports failed{cleanup} and every action answers 409 cleanup
-      // until the Host (or a changed definition) releases it.
-      materializeProcessLatch(rec)
+      // A process latch left by an earlier plugin generation is projected from
+      // the single store (failed{cleanup}); actions answer 409 until released.
     }
     return rec
   }
@@ -1884,6 +2381,13 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const def = liveDefinition(serverName)
     if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
     cleanupGuard(serverName)
+    // A probe opens the seat host and reads/refreshes the row's grant: the
+    // duplicate-key refusal must cover Test too, or a shared record stays
+    // usable through a second row even though mount/authorize refuse it.
+    if (hasDuplicateCredentialKey(serverName)) {
+      logger.warn('mcp-scope(' + serverName + '): duplicate oauth.credentialKey; the probe is refused')
+      throw new RuntimeActionError('config', 'duplicate oauth.credentialKey')
+    }
     return def
   }
 
@@ -1901,7 +2405,12 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (error instanceof RuntimeActionError) return error
     // The OAuth registry reports fixed business codes only; its cause is a
     // host-side diagnostic that never crosses the wire.
-    if (error instanceof OAuthActionError) return new RuntimeActionError(error.code, error.message)
+    if (error instanceof OAuthActionError) {
+      // `oauth-cleanup` is the registry's internal identity; on the wire it is the
+      // fixed cleanup 409 (an unconfirmed cleanup keeps the grant). Callers that
+      // need the latch/quiescence decision use the ORIGINAL error, not this code.
+      return new RuntimeActionError(error.code === 'oauth-cleanup' ? 'cleanup' : error.code, error.message)
+    }
     // Fixed wire message: the cause (host/upstream text) stays host-side.
     void error
     return new RuntimeActionError('internal', 'action failed')
@@ -1918,7 +2427,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (rec === undefined) return undefined
     return {
       maxAttempts: maxAttemptsOf(rec),
-      cleanupFailure: rec.cleanupFailure !== undefined,
+      cleanupFailure: cleanupBlocked(rec.serverName),
       loadError: rec.loadError,
       seam: rec.seam,
       status: rec.status,
@@ -1945,7 +2454,12 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       oauthConfigured,
       disabled,
       configured,
-      manualStopped: manualStopped.has(serverName),
+      // Intent alone never reports `stopped`: while an instance/status exists the
+      // row must state the real upstream phase (I1).
+      manualStopped:
+        manualStopped.has(serverName) &&
+        records.get(serverName)?.instance === undefined &&
+        records.get(serverName)?.status === undefined,
       authorization: oauthConfigured ? oauth.attemptView(serverName) : undefined,
     })
     const lastAction = lastActionViewOf(serverName)
@@ -1984,17 +2498,25 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     }
   }
 
-  /** Dispose one OAuth owner under the owner-teardown budget (late settlement logged). */
+  /**
+   * Dispose one OAuth owner (the registry owns the owner-teardown budget). An
+   * unconfirmed result is latched with the REAL quiescence and its owner-budget
+   * cause; the caller never merges it as a terminal upstream-unconfirmed close.
+   */
   async function disposeOwnerBounded(serverName: string): Promise<McpCloseResult | undefined> {
-    const pending = oauth.disposeOwner(serverName)
-    const outcome = await withBudget(pending, ownerDisposeBudget(serverName))
-    if (outcome === BUDGET_EXPIRED) {
-      contain(pending)
-      markProcessCleanupUnknown(serverName)
-      logger.warn('mcp-scope(' + serverName + '): the OAuth owner cleanup exceeded its budget during reconcile')
+    let disposal: Awaited<ReturnType<OAuthRegistry['disposeOwner']>>
+    try {
+      disposal = await oauth.disposeOwner(serverName)
+    } catch (error) {
+      recordCleanup(serverName, cleanupFingerprintOf(records.get(serverName)), 'owner-budget', Promise.resolve(false))
+      logger.warn('mcp-scope(' + serverName + '): the OAuth owner could not be disposed during reconcile: ' + safeErrorText(error))
       return { closeConfirmed: false }
     }
-    return outcome
+    if (disposal.result !== undefined && !cleanupConfirmed(disposal.result)) {
+      recordCleanup(serverName, cleanupFingerprintOf(records.get(serverName)), 'owner-budget', disposal.quiescence)
+      logger.warn('mcp-scope(' + serverName + '): the OAuth owner cleanup was not confirmed during reconcile')
+    }
+    return disposal.result
   }
 
   /**
@@ -2009,23 +2531,26 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const def = lastDefinitionOf(doc.servers, serverName)
     const rec = records.get(serverName)
     // 1. Removal: no live row. A cleanup-failed record is retained as an orphan
-    // guard row (D6): it must never be remounted until the plugin/Host restarts.
+    // guard row (D6): it must never be remounted until the Host process restarts
+    // (a plugin fiber reload keeps the latch).
     if (def === undefined) {
       manualStopped.delete(serverName)
       if (rec === undefined) return
-      if (rec.instance === undefined && rec.cleanupFailure !== undefined) {
+      if (rec.instance === undefined && cleanupBlocked(serverName)) {
         // The row is gone but its teardown never confirmed: retire the OAuth
         // owner now (its effects must not outlive the row) and keep the guard.
-        const cleanup = await disposeOwnerBounded(serverName)
-        if (cleanup !== undefined && (!cleanup.closeConfirmed || cleanup.cleanupError !== undefined)) {
-          mergeCleanupFailure(rec, cleanup)
-        }
+        // The owner-budget latch (with its real quiescence) is recorded inside.
+        await disposeOwnerBounded(serverName)
         warnCleanup(rec)
         return
       }
-      const clean = await unmount(rec, true)
-      if (clean) {
-        await dropSeat(rec)
+      await unmount(rec)
+      // The seat teardown can latch (owner/seat budget) AFTER the instance
+      // teardown looked clean. Re-check the store after BOTH steps: only a name
+      // that is still clean may drop its record, otherwise it stays as a
+      // configured:false orphan guard row.
+      await dropSeat(rec)
+      if (!cleanupBlocked(serverName)) {
         if (records.get(serverName) === rec) records.delete(serverName)
       } else {
         warnCleanup(rec)
@@ -2038,7 +2563,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (isServerDisabled(doc, serverName)) {
       manualStopped.delete(serverName)
       if (rec === undefined) return
-      if (rec.instance !== undefined || rec.status !== undefined) await unmount(rec, true)
+      if (rec.instance !== undefined || rec.status !== undefined) await unmount(rec)
       const disabledOAuth = oauthDefinitionOf(def)
       if (disabledOAuth === undefined) {
         // H2: the definition switched to stdio (or dropped its OAuth block):
@@ -2059,24 +2584,25 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     // 3. Enabled row: latch, cleanup guard, definition change, mount.
     const fp = fingerprintDefinition(def)
     if (latchBlocks(serverName, fp)) return
-    if (
-      rec !== undefined &&
-      rec.cleanupFromProcess !== undefined &&
-      rec.cleanupFromProcess !== fp
-    ) {
-      // The latch came only from the process map for the PREVIOUS definition;
-      // the changed definition names new resources, so the guard is released
-      // (a latch established by a real teardown has no provenance and stays).
-      rec.cleanupFailure = undefined
-      rec.cleanupFromProcess = undefined
-      rec.cleanupWarned = undefined
-    }
-    if (rec !== undefined && rec.cleanupFailure !== undefined) {
-      warnCleanup(rec)
+    if (cleanupBlocked(serverName) && !(await releaseCleanupIfQuiescent(serverName, fp))) {
+      // Keep a guard row so the status projection can report failed{cleanup}
+      // even when this manager generation never mounted the server.
+      if (records.get(serverName) === undefined) ensureRecord(serverName)
+      warnCleanupName(serverName)
       return
     }
-    if (rec !== undefined && processCleanupBlocked(serverName)) {
-      materializeProcessLatch(rec)
+    // Duplicate effective credential keys are a host read-path failure: a row
+    // mounted before another row started sharing its record must stop serving
+    // that shared grant. Re-check on EVERY pass (the document can be edited
+    // out-of-band while the generation stays live).
+    if (
+      rec !== undefined &&
+      (rec.instance !== undefined || rec.seatRef !== undefined) &&
+      hasDuplicateCredentialKey(serverName)
+    ) {
+      if (rec.instance !== undefined) await unmount(rec)
+      rec.loadError = 'config'
+      logger.warn('mcp-scope(' + serverName + '): duplicate oauth.credentialKey; the mounted generation is revoked')
       return
     }
     if (rec === undefined) {
@@ -2220,17 +2746,28 @@ export function createManager(options: ManagerOptions): ManagerHandle {
    * touches records, seats or hosts itself.
    */
   const oauthLifecycle: OAuthLifecyclePort = {
-    exclusive<T>(serverName: string, work: () => Promise<T>): Promise<T> {
+    exclusive<T>(
+      serverName: string,
+      work: () => Promise<T>,
+      options?: { allowQuarantined?: boolean },
+    ): Promise<T> {
       const ambient = ambientAction
       return enqueueLane(serverName, {
         kind: 'action',
         action: ambient?.action ?? 'sign-out',
         ...(ambient?.journalId === undefined ? {} : { actionId: ambient.journalId }),
+        ...(options?.allowQuarantined === true ? { allowQuarantined: true } : {}),
       }, work)
     },
     fingerprint(serverName: string): string | undefined {
       const def = liveDefinition(serverName)
       return def === undefined ? undefined : fingerprintDefinition(def)
+    },
+    recoveryAllowed(serverName: string): boolean {
+      // No latch is always fine; any latch is fine only through the all-owner
+      // recovery channel. Re-evaluated before the grant deletion, not only at
+      // the action entry.
+      return !cleanupBlocked(serverName) || ownerRecoveryOf(serverName)
     },
     wantsInstance(serverName: string): boolean {
       const doc = options.getDoc()
@@ -2241,8 +2778,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     async unmount(serverName: string): Promise<boolean> {
       const rec = records.get(serverName)
       if (rec === undefined) return true
-      const clean = await unmount(rec, true)
-      if (!clean) warnCleanup(rec)
+      const clean = await unmount(rec)
       return clean
     },
     mount(serverName: string): void {
@@ -2296,22 +2832,23 @@ export function createManager(options: ManagerOptions): ManagerHandle {
 
     async connect(serverName: string): Promise<RuntimeActionResult> {
       assertActionable(serverName)
-      manualStopped.delete(serverName)
       try {
         await enqueueLane(serverName, actionJobMeta('connect'), async () => {
           if (disposed) return
+          // Intent is applied INSIDE the lane: a refused/abandoned job leaves no
+          // state behind (I5), and a queued disconnect cannot be overwritten early.
+          manualStopped.delete(serverName)
           const rec = ensureRecord(serverName)
           const status = rec.status
           const running = rec.instance !== undefined && (status === undefined || status.state !== 'failed') && rec.loadError === undefined
           if (running) return
           if (rec.instance !== undefined) {
-            const clean = await unmount(rec, false)
-            if (!clean) {
-              warnCleanup(rec)
-              return
-            }
+            // A failed instance is a stop-like path: withdraw its capture first
+            // so a failed re-mount cannot leave stale tools visible.
+            const clean = await unmount(rec)
+            if (!clean) return
           }
-          if (disposed || manualStopped.has(serverName)) return // a racing disconnect won
+          if (disposed) return
           const doc = options.getDoc()
           const def = doc.servers.find((entry) => entry.serverName === serverName)
           if (def === undefined || isServerDisabled(doc, serverName)) return
@@ -2324,15 +2861,18 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     },
 
     async disconnect(serverName: string): Promise<RuntimeActionResult> {
-      const def = assertActionable(serverName)
-      manualStopped.set(serverName, fingerprintDefinition(def))
+      assertActionable(serverName)
       try {
         await enqueueLane(serverName, actionJobMeta('disconnect'), async () => {
           if (disposed) return
+          // Latch only once the stop job actually starts: a queue rejection or
+          // queue-deadline abandonment must not report a false `stopped`.
+          const live = liveDefinition(serverName)
+          if (live === undefined) return
+          manualStopped.set(serverName, fingerprintDefinition(live))
           const rec = records.get(serverName)
           if (rec === undefined) return
-          const clean = await unmount(rec, true)
-          if (!clean) warnCleanup(rec)
+          await unmount(rec)
         })
       } catch (error) {
         throw asActionError(error)
@@ -2342,20 +2882,18 @@ export function createManager(options: ManagerOptions): ManagerHandle {
 
     async restart(serverName: string): Promise<RuntimeActionResult> {
       assertActionable(serverName)
-      manualStopped.delete(serverName)
       try {
         await enqueueLane(serverName, actionJobMeta('restart'), async () => {
           if (disposed) return
+          manualStopped.delete(serverName)
           const doc = options.getDoc()
           const live = doc.servers.find((entry) => entry.serverName === serverName)
           if (live === undefined || isServerDisabled(doc, serverName)) return
           const rec = ensureRecord(serverName)
-          if (rec.cleanupFailure !== undefined) {
+          if (cleanupBlocked(serverName)) {
+            // A latch is released by the reconcile pass after quiescence; a
+            // manual restart never bypasses assertActionable's cleanup guard.
             warnCleanup(rec)
-            return
-          }
-          if (processCleanupBlocked(serverName)) {
-            materializeProcessLatch(rec)
             return
           }
           await remount(rec)
@@ -2402,12 +2940,21 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       let seat: ServerSeat
       let config: McpClientConfig
       try {
-        seat = await ensureSeat(rec)
+        seat = await ensureSeat(rec, def)
         // The record may have been removed while the seat was starting (test is
         // not serialized on the lane): never leak a seat for a name the
         // manager no longer tracks.
         if (records.get(serverName) !== rec) {
-          void seat.disposeSeat().catch(() => undefined)
+          disposeOffLane(
+            serverName,
+            fingerprintDefinition(def),
+            'seat-budget',
+            seat.disposeSeat(),
+            rec.seatBudgets?.seatDisposeMs ?? seatDisposeBudget(serverName),
+            cleanupConfirmed,
+            // Same fail-open rule: a re-added name is a new record.
+            () => records.get(serverName) === rec && rec.seatRef !== seat,
+          )
           return { ok: false, stage: 'connect', code: 'internal' }
         }
         config = resolveClientConfig(rec, def, seat)
@@ -2428,6 +2975,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         (disabled || manualStopped.has(serverName)) &&
         !(def.transport === 'streamable-http' && def.oauth !== undefined)
       let result: McpProbeResult
+      let temporarySeatClean = true
       try {
         const probePromise = seat.probe(config, {
           timeoutMs: probe?.timeoutMs ?? TEST_PROBE_TIMEOUT_MS,
@@ -2439,7 +2987,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         // B1 seam budget around the probe: the upstream probe timeout is not a
         // hard bound (a wedged transport or a host that ignores abort stays
         // pending), so the caller's wait is bounded here too.
-        const probeOutcome = await withBudget(probePromise, probeWaitBudget(serverName, probe?.timeoutMs ?? TEST_PROBE_TIMEOUT_MS))
+        const probeOutcome = await withBudget(
+          probePromise,
+          probeWaitBudget(def.closeTimeoutMs ?? SERVER_DEFAULTS.closeTimeoutMs, probe?.timeoutMs ?? TEST_PROBE_TIMEOUT_MS),
+        )
         if (probeOutcome === BUDGET_EXPIRED) {
           controller.abort()
           contain(probePromise)
@@ -2467,10 +3018,13 @@ export function createManager(options: ManagerOptions): ManagerHandle {
             } catch (error) {
               logger.warn('mcp-scope(' + serverName + '): temporary probe seat cleanup failed: ' + safeErrorText(error))
             }
+            // An unconfirmed temporary-seat teardown must fail the test: the row
+            // is quarantined and the wire cannot claim a clean probe.
+            if (cleanupBlocked(serverName)) temporarySeatClean = false
           }
         }
       }
-      const clean = result.closeConfirmed && result.cleanupError === undefined
+      const clean = temporarySeatClean && result.closeConfirmed && result.cleanupError === undefined
       if (!clean) {
         mergeCleanupFailure(rec, result)
         warnCleanup(rec)
@@ -2539,7 +3093,24 @@ export function createManager(options: ManagerOptions): ManagerHandle {
           return outcome
         })
       } catch (error) {
-        throw asActionError(error)
+        const failure = asActionError(error)
+        // An unconfirmed owner replacement is a lifecycle failure, not a plain
+        // retryable refusal: latch it so the next authorize cannot start a
+        // second owner over the still-live one (I4 / S4).
+        const oauthError = error instanceof OAuthActionError ? error : undefined
+        if (oauthError?.code === 'oauth-cleanup') {
+          const rec = ensureRecord(serverName)
+          const quiescence = oauthError.quiescence
+          if (quiescence !== undefined) {
+            // The registry's abandoned owner cleanup: keep the REAL quiescence and
+            // the owner-budget cause so a late confirmation can release it.
+            recordCleanup(serverName, cleanupFingerprintOf(rec), 'owner-budget', quiescence)
+          } else {
+            mergeCleanupFailure(rec, { closeConfirmed: false })
+          }
+          warnCleanup(rec)
+        }
+        throw failure
       }
       // Bounded wait OUTSIDE the chain: the browser opens the page from the
       // action response, and a slow authorization server must never block a
@@ -2567,7 +3138,11 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     },
 
     async signOut(serverName: string): Promise<RuntimeActionResult> {
-      requireOAuthDefinition(serverName)
+      // Sign-out is the explicit OWNER-budget recovery channel: with an
+      // owner-budget latch it may still delete the grant/record (the registry
+      // passes the same flag to its exclusive job). Any other latch keeps the
+      // fixed cleanup 409 through requireOAuthDefinition.
+      requireOAuthDefinition(serverName, { allowQuarantined: true })
       try {
         // The registry owns the exclusive section (a job on THIS server's lane)
         // AND the remount scheduling; a second enqueue here would deadlock.
@@ -2579,14 +3154,24 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         }
       } catch (error) {
         const failure = asActionError(error)
-        if (failure.code === 'oauth-cleanup') {
+        const oauthError = error instanceof OAuthActionError ? error : undefined
+        if (oauthError?.code === 'oauth-cleanup') {
           // Grant kept, remount blocked: retain the unconfirmed cleanup so the
-          // row reports failed{cleanup} until the plugin/Host restarts (D6).
-          const rec = records.get(serverName)
-          if (rec !== undefined) {
+          // row reports failed{cleanup} until the Host process restarts — not a
+          // plugin fiber reload (D6).
+          const rec = ensureRecord(serverName)
+          const quiescence = oauthError.quiescence
+          if (quiescence !== undefined) {
+            recordCleanup(serverName, cleanupFingerprintOf(rec), 'owner-budget', quiescence)
+          } else if (!cleanupBlocked(serverName)) {
+            // Only an UNLATCHED store gets the synthetic terminal close. When a
+            // seam already latched (e.g. the instance unmount recorded
+            // teardown-budget + its REAL quiescence), merging a
+            // `resolved(false)` upstream-unconfirmed entry would turn a
+            // recoverable budget cause into a Host-restart terminal one.
             mergeCleanupFailure(rec, { closeConfirmed: false })
-            warnCleanup(rec)
           }
+          warnCleanup(rec)
         }
         throw failure
       }
@@ -2604,15 +3189,15 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       const existing = journal.get(actionId)
       if (existing !== undefined) {
         // I7: the id is bound to (server, action, definition fingerprint). A
-        // different binding is a fixed conflict; the same LIVE action is joined
-        // (one execution, both waiters see its result); a terminal entry is
-        // replayed without executing anything again.
-        if (
-          existing.serverName !== request.server ||
-          existing.action !== request.action ||
-          existing.defFingerprint !== defFingerprint
-        ) {
+        // different server/action is a fixed conflict; a definition change is
+        // the additive `stale` 409 (the action must be retried with a fresh id);
+        // the same LIVE action is joined (one execution, both waiters see its
+        // result); a terminal entry is replayed without executing again.
+        if (existing.serverName !== request.server || existing.action !== request.action) {
           throw new RuntimeActionError('conflict', 'actionId is already bound to a different action')
+        }
+        if (existing.defFingerprint !== defFingerprint) {
+          throw new RuntimeActionError('stale', 'the definition changed; retry with a new action id')
         }
         if (existing.state === 'queued' || existing.state === 'running') {
           logger.info(ACTION_LOG_PREFIX + 'event=joined action=' + request.action + ' server=' + request.server + ' id=' + actionId)
@@ -2710,13 +3295,37 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         clearInterval(blockedTimer)
         blockedTimer = undefined
       }
+      // Drop every pending bounded reconcile retry: a late wake must not enqueue
+      // work into a disposed manager.
+      for (const entry of reconcileRetry.values()) {
+        if (entry.timer !== undefined) clearTimeout(entry.timer)
+      }
+      reconcileRetry.clear()
       const startedAt = now()
       logger.info(
         'mcp-scope(dispose): event=start queued=' + String(queuedJobs.size) + ' running=' + String(runningJobs.size),
       )
       // B3/H5b: the whole plugin teardown is capped. Cordis awaits this method
       // during fiber unload, so an unbounded await here hangs profile reload/HMR.
+      const pending: Array<{ name: string; fingerprint: string; done: Promise<boolean>; start: () => void }> = []
       const teardown = (async (): Promise<void> => {
+        // Build the per-record stop tasks BEFORE waiting on lanes: the plugin
+        // cap can expire while a lane is still running, and the abandoned
+        // teardown must still be latched with its quiescence promise.
+        for (const rec of [...records.values()]) {
+          const fingerprint = cleanupFingerprintOf(rec)
+          let start!: () => void
+          const started = new Promise<void>((resolve) => { start = resolve })
+          const done = started.then(async (): Promise<boolean> => {
+            // Quiescence of THIS stop task: remaining unconfirmed seams record
+            // their own latch (and merge into this name), so completing the
+            // stop calls is the plugin-dispose quiescence signal.
+            await unmount(rec)
+            await dropSeat(rec)
+            return true
+          }).then((ok) => ok, (): boolean => false)
+          pending.push({ name: rec.serverName, fingerprint, done, start })
+        }
         // Let every lane settle first. Queued jobs observe `disposed` and return
         // without touching records; a RUNNING job continues to its own seam
         // budgets (that is exactly what this plugin-level cap covers).
@@ -2729,26 +3338,19 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         } catch (error) {
           logger.warn('mcp-scope: OAuth authorization owners failed to dispose: ' + safeErrorText(error))
         }
-        const pending: Promise<void>[] = []
-        for (const rec of [...records.values()]) {
-          pending.push((async () => {
-            await unmount(rec, true)
-            await dropSeat(rec)
-          })().catch(() => {}))
-        }
-        await Promise.allSettled(pending)
+        for (const entry of pending) entry.start()
+        await Promise.allSettled(pending.map((entry) => entry.done))
       })()
       const outcome = await withBudget(teardown, pluginDisposeMs)
       if (outcome === BUDGET_EXPIRED) {
         contain(teardown)
         // The abandoned teardown may still own a live instance/seat — or have
         // reached dropSeat, which clears instance/seatRef BEFORE awaiting the
-        // seat fiber. Latch EVERY tracked record (not only the ones that still
-        // look live), or a new plugin generation could mount the same
-        // serverName over a teardown that is still running. Host restart (or a
-        // definition change) clears a latched fingerprint.
-        for (const rec of records.values()) {
-          markProcessCleanupUnknown(rec.serverName)
+        // seat fiber. Latch EVERY tracked record with the quiescence of its own
+        // abandoned stop, so a later generation can release it only once the
+        // resources are proven gone.
+        for (const entry of pending) {
+          recordCleanup(entry.name, entry.fingerprint, 'plugin-dispose', entry.done)
         }
         logger.warn(
           'mcp-scope(dispose): event=abandoned durationMs=' + String(now() - startedAt) + ' budgetMs=' + String(pluginDisposeMs),

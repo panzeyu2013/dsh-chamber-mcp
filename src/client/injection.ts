@@ -343,6 +343,11 @@ export function catalogSectionsOfPrompt(text: unknown): CatalogSection[] {
     }
     const names = new Set<string>()
     cursor += 1
+    // The renderer joins its THREE blocks (heading, sentence, entry list)
+    // with a blank line, so exactly one blank gap before the first entry is
+    // normal. Blanks INSIDE the list are not: they end the section, so a
+    // neighbouring `- ` block can never be absorbed.
+    while (cursor < lines.length && (lines[cursor] as string).trim() === '') cursor += 1
     while (cursor < lines.length) {
       const entry = (lines[cursor] as string).trim()
       if (!entry.startsWith('- ')) break

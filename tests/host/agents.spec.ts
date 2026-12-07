@@ -89,7 +89,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       expect(h.ctx.tools.get(TOOL_A)).toBeUndefined()
       expect(h.ctx.tools.get(TOOL_B)).toBeUndefined()
       // A scope with no key (unscoped read) must not see them either.
-      expect(h.ctx.tools.schemas().some((s) => s.name === TOOL_A)).toBe(false)
+      expect(h.ctx.tools.getAll().some((s) => s.name === TOOL_A)).toBe(false)
     } finally {
       h.cleanup()
     }
@@ -477,6 +477,33 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       h.cleanup()
     }
   })
+
+  it('disposes the detached previous context when a same-epoch tool generation rolls back', async () => {
+    const h = await mountAgentHarness()
+    try {
+      const resources = new RecordingResources(h.ctx)
+      const wsA = await h.addWorkspace('a')
+      h.overrides = { [wsA.id]: { files: true } }
+      const agentA = h.spawnAgent('agent-a', wsA.path)
+      h.createAgent(agentA)
+      h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]]), 1))
+      await settle()
+      expect(resources.registered).toHaveLength(1)
+      expect(resources.unloaded).toEqual([])
+      // A foreign registration makes the whole next same-epoch generation fail:
+      // the generation-mode revoke KEEPS the previous context, so the detached
+      // cleanup path must unload it (otherwise the replayed fibers leak).
+      const tools = agentA.ctx.get('tools') as ToolRuntime
+      tools.register(def(TOOL_B, 'foreign'))
+      h.push(SERVER, 2, new Map([[TOOL_A, def(TOOL_A)], [TOOL_B, def(TOOL_B)]]))
+      await settle()
+      expect(resources.unloaded).toEqual([SERVER])
+      expect(h.ctx.tools.get(TOOL_A, agentA)).toBeUndefined()
+      expect(h.lines.some((line) => line.level === 'error' && line.message.includes('tool registration failed'))).toBe(true)
+    } finally {
+      h.cleanup()
+    }
+  }, 30_000)
 
   it('adopts delegation children: the workspace MCP tools reach a subagent (listener + boot scan)', async () => {
     const h = await mountAgentHarness()

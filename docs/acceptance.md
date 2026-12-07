@@ -4,7 +4,7 @@ Source: the locked MVP requirements, extended on 2026-09-14 by the
 runtime-visibility / configuration-completeness line (0.0.3); re-based on 0.1.0
 by the default flip (**R2/R3**: MCP is OFF until a workspace enables the pair)
 and the UI review that followed (E7); re-based again on 0.2.6 by the single-line
-generation move to dsh **0.2.3-alpha.2** and the architecture-A landing
+generation move to dsh **0.2.3-alpha.4** and the architecture-A landing
 (connection layer retired into the official `McpClientHost` instance), and on
 0.2.7 by the read-only official-plane ledger/long-poll/probe diagnostics
 (E14–E15; §Known limitations), and on 0.2.8 by runtime action liveness (client
@@ -18,7 +18,7 @@ evidence location.
 |---|---|---|---|
 | R1 | Settings → MCP section with server rows + add/edit/remove forms; management is UI-native (the settings document stays hand-editable by design) | jsdom render/flow tests of the real components + `scripts/verify-client-artifact.mjs`; an unscripted real-session pass happened in the 0.1.0 UI review (the maintainer drove the panel in the desktop app), but a scripted click-through harness is still open | tests/client/section-render.spec.tsx, scripts/verify-client-artifact.mjs, docs/design.md §9 |
 | R2 | **Default OFF (0.1.0, supersedes the original):** after add, the server is configured but effective NOWHERE until a workspace explicitly enables it | unit (evaluation fn) + E2E two workspaces | tests/host/agents.spec.ts, tests/host/model.spec.ts |
-| R3 | Explicit per-workspace ENABLE; a workspace without the enable record has the server's tools excluded from its session's model-visible tool set (injection gate, not mere exec denial) | E2E: session tool listing per workspace (remote-mux capture) | `npm run test:smoke` — historical: **`R3-live-capture: PASS`** on the 0.1.5-rc.2 chamber anchor with the 0.1.0 tarball (the enabled workspace's turn carries `mcp__fixture__echo` / `mcp__fixture__env_report`; the disabled one carries none), `not-captured` on every headless anchor measured since (no turn starts without a UI surface claim; see §Known limitations); the current line runs one 0.2.3-alpha.2 anchor. Unit/integration: tests/host/agents.spec.ts |
+| R3 | Explicit per-workspace ENABLE; a workspace without the enable record has the server's tools excluded from its session's model-visible tool set (injection gate, not mere exec denial) | E2E: session tool listing per workspace (remote-mux capture) | `npm run test:smoke` — historical: **`R3-live-capture: PASS`** on the 0.1.5-rc.2 chamber anchor with the 0.1.0 tarball (the enabled workspace's turn carries `mcp__fixture__echo` / `mcp__fixture__env_report`; the disabled one carries none), `not-captured` on every headless anchor measured since (no turn starts without a UI surface claim; see §Known limitations); the current line runs one 0.2.3-alpha.4 anchor. Unit/integration: tests/host/agents.spec.ts |
 | R4 | Distribution: ordinary third-party dsh plugin, user-installed per dsh; chamber not seeded, not bundled, zero code involvement | install test on scratch instance; chamber untouched | `npm run test:smoke` (M0) |
 
 ## Extended (0.0.3 — supersedes the original cuts C3–C5; 0.2.6 adds E12–E13, 0.2.7 adds E14–E15)
@@ -28,7 +28,7 @@ evidence location.
 | E1 | Global enable switch: `disabled: { [serverName]: true }` (own-property presence = off); a disabled server is never mounted, its tools are revoked everywhere, and re-enabling starts it fresh (an http+OAuth row provisions its seat/host lazily when the authorize action runs, so authorization still works while disabled without paying the seat cost up front). ONE atomic path op per toggle; per-workspace toggles never touch the map. The UI exposes it only under detail **Availability**, never as an ambiguous list-row switch. | shared-model unit tests + manager reconcile tests + controller regression tests + detail render tests | tests/host/model.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/client/controller.spec.ts, tests/client/section-render.spec.tsx |
 | E2 | Document-level connection/tool budgets: `toolCallTimeoutMs` (legacy `timeoutMs` read-compat alias) applies to each call/resource request, plus `startupTimeoutMs` and `closeTimeoutMs`; absent = the upstream defaults (60 s / 30 s / 5 s). The mounted host validates the resolved values | shared-model/validator tests + the document→upstream adapter tests + the definition contract suite | tests/host/model.spec.ts, tests/host/config-parity.spec.ts, tests/host/host-config.spec.ts, tests/tools.spec.ts |
 | E3 | Runtime status over the Connection carrier: `GET /api/mcp-scope.status` returns the versioned bounded view (phase, configured, attempts/maxAttempts, retry, timestamps, tool count, token-free authorization attempt view, fixed host-generated error code — never remote text) for every document server; `?server=` projects one entry | route envelope tests + wire-projection tests + manager view tests incl. a raw-text-never-crosses assertion | tests/host/routes.spec.ts, tests/host/status-mapping.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/oauth-authorization.spec.ts |
-| E4 | Manual connect/disconnect/restart: disconnect is a first-class `stopped` state that revokes tools and survives unrelated settings commits; Connect or Restart (or a definition change) clears the latch; reconnect-budget exhaustion reads `failed` | manager lifecycle tests + detail render tests | tests/host/upstream-lifecycle.spec.ts, tests/client/section-render.spec.tsx |
+| E4 | Manual connect/disconnect/restart: disconnect is a first-class `stopped` state that revokes tools and survives unrelated settings commits — including while the pre-teardown probe drain still runs (the status is detached before the drain, so the wire reads `stopped`, never `unknown`); Connect or Restart (or a definition change) clears the latch; reconnect-budget exhaustion reads `failed` | manager lifecycle tests + detail render tests | tests/host/upstream-lifecycle.spec.ts, tests/host/lifecycle-regressions.spec.ts, tests/host/manager-liveness.spec.ts, tests/client/section-render.spec.tsx |
 | E5 | Test connection: throwaway probe through the seat's private host when down; read-only live report when connected (no second process/connection); an OAuth-required refusal surfaces as the fixed `oauth-required` code | seat/probe tests + manager read-only test + route code mapping | tests/host/server-seat.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/routes.spec.ts |
 | E6 | Tool identity on demand: `GET /api/mcp-scope.tools?server=NAME`, capped (200 entries, name 200 / description 500) with the true `total`, never schema bodies; unsynced/down → `not-connected`; an on-demand server answers `mode:'catalog'` with an empty entry list and the offered count; the entry carries `publicName` only (the raw MCP name is never on the wire) | route tests + status/tool-list projection tests + pure `capToolList` bounds test | tests/host/routes.spec.ts, tests/host/status-mapping.spec.ts |
 | E7 | Configuration completeness: independent Add/Edit view with import-first quick start, per-server startup/close/tool-call timeouts, tool-loading mode, OAuth fields (http only), unsaved-changes guard, clipboard paste (command / `.env` / header lines), multi-server JSON candidate selection (tolerant JSONC read: brace-less section, comments, trailing commas, fences, wrapper keys, arrays), submitted validation summary + focus, import warning list for fields this line does not carry, show/hide secrets, advanced disclosure, non-secret draft persistence, server name/state filters and a workspace name filter | pure parser/draft tests, controller action tests, editor render/flow tests | tests/client/import.spec.ts, tests/client/draft.spec.ts, tests/client/controller.spec.ts, tests/client/section-editor.spec.tsx, tests/client/section-render.spec.tsx |
@@ -37,8 +37,8 @@ evidence location.
 | E10 | Optimistic, serialized writes: scope/allow toggles show their new value before the write settles, roll back on failure, persist an inline error with Retry, and can be undone (a bulk Undo restores each row's pre-batch value — mixed sets included — in ONE revision-fenced mutation, never as two half-atomic writes); every document write shares one serial queue so two surfaces cannot race the revision fence | flow tests (deferred writes, rollback, queue order, unmount, cross-mount revision reuse) + acceptance optimality tests | tests/client/section-render.spec.tsx, tests/client/controller.spec.ts, tests/acceptance/section.acceptance.spec.tsx |
 | E11 | Destructive actions are specific: remove names the server, enabled-workspace count and orphaned refs; clear-credential names every server sharing the ref (the unset is global); sign-out names the stored authorization it deletes; all use a focus-trapped confirmation and reversible switches never confirm | flow tests + controller cascade tests | tests/client/section-render.spec.tsx, tests/client/controller.spec.ts |
 | E12 | **On-demand tool loading (0.2.6):** per-server `toolLoading: 'eager'` / `'on-demand'`; the mounted client lists only the loader tool (`mcp__<serverName>__load_tools`) and renders the per-server catalog; a loaded tool enters an agent scope only through the applier's admission (workspace gate + delegation `toolFilter` narrowing, revocable); loaded records survive gate flips and same-epoch reconnects, and a generation change forgets them. The UI shows the catalog count/hint, the transcript titles the loader row "Load tools", and the registered-tools notice parses the catalog with an anti-spoof loader-sentence signature | applier-admission tests + fail-closed visibility tests + production-seam gate + client tests | tests/host/applier-admission.spec.ts, tests/host/facade.spec.ts, tests/host/upstream-mount-gate.spec.ts, tests/client/section-render.spec.tsx, tests/client/tool-card.spec.tsx, tests/client/injection.spec.ts |
-| E13 | **OAuth browser authorization (0.2.6, O2):** http-only `oauth` block (refused for stdio and beside an `Authorization` header), derived credential key `mcp-client/mcp-scope-<sha256[:16]>`, the official browser flow through the seat's private isolated host (PKCE S256/DCR/`webserver/request` callback), a token-free attempt view on the wire, the authorize/cancel/sign-out actions, the grant committed in the credentials domain and refreshed by the mounted instance, and the sign-out ordering with its cleanup guard; the UI renders reason lines, Authorize/Authorize again, Cancel, confirmed Sign out and a copyable URL fallback | owner/registry/wire tests + real-host acceptance against the fake authorization server + route tests + client section tests | tests/host/oauth-authorization.spec.ts, tests/host/oauth-acceptance.spec.ts, tests/host/routes.spec.ts, tests/client/section-render.spec.tsx |
-| E14 | **Official-plane read-only ledger (0.2.7):** the full runtime status carries `host: HostFleetView` projected from the official `mcpManager.list()` (cap 200 fleet rows; `configured` flag only — upstream does not distinguish registered vs configured origins), with fixed phases/codes and no `lastError`/cleanup text/attempt id/URL; the settings section shows a read-only Host MCP tab with no test/restart/authorize controls; polling no longer gates on a non-empty document so a late official plane recovers | host projection/route/client tests + jsdom host-tab render + SECRET canary | tests/host/fleet.spec.ts, tests/host/routes.spec.ts, tests/client/host-list.spec.tsx, tests/client/runtime-host.spec.ts, tests/client/section-render.spec.tsx |
+| E13 | **OAuth browser authorization (0.2.6, O2):** http-only `oauth` block (refused for stdio and beside an `Authorization` header), persisted per-row credential key confined to the plugin namespace `mcp-client/mcp-scope-*` (legacy rows derive the same namespace; `validateDoc` checks row-level grammar only, so a document holding a foreign or duplicate key stays editable — save/migrate/remove/toggle — and the host is the fail-closed authority: mount/probe/reconcile project `failed{config}`, the three OAuth actions (authorize/sign-out/cancel-authorization) answer `config` through the same precheck, and a mounted row that starts sharing a record is revoked; the editor shows an edit-only migration notice and re-derives a plugin key on save; pinned by tests/host/oauth-authorization.spec.ts), the official browser flow through the seat's private isolated host (PKCE S256/DCR/`webserver/request` callback), a token-free attempt view on the wire, the authorize/cancel/sign-out actions, the grant committed in the credentials domain and refreshed by the mounted instance, and the sign-out ordering with its cleanup guard (the bypass opens only for a non-absent latch whose EVERY merged cause is `owner-budget`, re-checked at lane start and immediately before `deleteRecord`; the unmount reuses the cached seat stop so an unconfirmed close is never treated as clean; any other latch answers the fixed cleanup 409 and keeps the grant); the UI renders reason lines, Authorize/Authorize again, Cancel, confirmed Sign out and a copyable URL fallback | owner/registry/wire tests + real-host acceptance against the fake authorization server + route tests + key/migration client tests | tests/host/oauth-authorization.spec.ts, tests/host/oauth-acceptance.spec.ts, tests/host/routes.spec.ts, tests/host/model.spec.ts, tests/host/host-config.spec.ts, tests/client/controller.spec.ts, tests/client/credential-key.spec.ts, tests/client/section-editor.spec.tsx, tests/client/section-render.spec.tsx |
+| E14 | **Official-plane read-only ledger (0.2.7):** the full runtime status carries `host: HostFleetView` projected from the official `mcpManager.list()` (cap 200 fleet rows; `configured` flag only — upstream does not distinguish registered vs configured origins), with fixed phases/codes and no `lastError`/cleanup text/attempt id/URL; the settings section shows a read-only Host MCP tab with no test/restart/authorize controls; polling no longer gates on a non-empty document so a late official plane recovers, and a failed/unavailable pass shows the section stale banner with a non-silent Retry even when the document (and the Host tab) is empty | host projection/route/client tests + jsdom host-tab render + SECRET canary | tests/host/fleet.spec.ts, tests/host/routes.spec.ts, tests/client/host-list.spec.tsx, tests/client/runtime-host.spec.ts, tests/client/section-render.spec.tsx |
 | E15 | **Refresh and probe diagnostics (0.2.7):** full status `?wait=1..25` long-poll with `waited:true`, immediate mount/action/Host-tab paths and abort-on-immediate, 10 s fallback; `test` accepts bounded probe options; its fresh-probe path returns sanitised `durationMs`/`serverInfo` (the bare connected test returns only the live count); a globally disabled/manual-stopped row is probeable through a temporary released seat (OAuth/attempt exempt); `safeErrorText` redacts URL query/fragment, Bearer/Basic and credential assignments | route/runtime/manager tests + log redaction tests | tests/host/routes.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/log.spec.ts, tests/client/runtime-host.spec.ts |
 
 ## Cut (must NOT exist)
@@ -88,9 +88,10 @@ evidence location.
   workspace membership is re-derived per push/reconcile;
   credential values with CR/LF/NUL are rejected at the transport.
 - Storage: dsh settings domain (plugin namespace) + credentials domain
-  (write-only values; OAuth grants live there under the derived
-  `mcp-client/mcp-scope-<sha256[:16]>` key and are only ever deleted by this
-  plugin); per-instance isolation via DSH_HOME.
+  (write-only values; OAuth grants live there under the row's
+  `mcp-client/mcp-scope-*` credential key — persisted for new rows, derived
+  `mcp-client/mcp-scope-<sha256[:16]>` for legacy rows — and are only ever
+  deleted by this plugin); per-instance isolation via DSH_HOME.
 
 ## Known limitations
 
@@ -130,7 +131,7 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   projects `failed{cleanup}`, retains a `configured:false` orphan row and
   blocks remounting (pinned by `tests/host/status-mapping.spec.ts` and
   `tests/host/upstream-lifecycle.spec.ts`; user-facing copy under **Cleanup
-  guard until restart** below). The upstream attach-time close timing (~2 s on
+  guard until quiescence, else Host process restart** below). The upstream attach-time close timing (~2 s on
   stdio) and its give-up branch are upstream behaviour and are no longer
   asserted here; the legacy `toolResult` branch and the hand-rolled pagination
   guards are gone with the 1.x client, so they need no test at all.
@@ -142,7 +143,7 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   on one anchor per then-declared line (`0.2.0-rc.1`, `0.2.1-rc.5`,
   `0.2.2-rc.3`) and the `0.2.2-rc.1` baseline, so the verdict is a property of
   the headless anchor, not of the generation. The current support window is the
-  single `0.2.3-alpha.2` line, whose smoke runs one anchor of that line; the
+  single `0.2.3-alpha.4` line, whose smoke runs one anchor of that line; the
   positive live evidence on every anchor is M0's synced tool list (the
   `/api/mcp-scope.tools` route listing both fixture tools before and after a
   restart). The capture is transcript evidence either way: the driver reports
@@ -150,8 +151,8 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 - **The multi-line support window is closed as of 0.2.6.** The 0.2.0/0.2.1/
   0.2.2 generations are no longer declared or verified: **0.2.5 is frozen as the
   last release of that old line**. `0.2.6` declares exactly one peer
-  line, `^0.2.3-alpha.2`, which is also its compile anchor and dev pin (cordis
-  `~4.2.0-alpha.1`); the runtime preflight refuses an out-of-range host, so an
+  line, `^0.2.3-alpha.4`, which is also its compile anchor and dev pin (cordis
+  `~4.2.0-alpha.3`); the runtime preflight refuses an out-of-range host, so an
   old-line instance must upgrade dsh first. The 0.1.5/0.1.6 plugin generation —
   the verbatim adapter port, its parity suite and `npm run verify:low-generation`
   — was removed at 0.2.0, and 0.1.7 left the window before that. On the pinned
@@ -162,7 +163,7 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 - **The official global-plane MCP manager is a different plane; a same-name
   configuration is a hard mount error.** The Web profile mounts
   `@deepseek-ai/dsh-mcp-manager` through `dsh-web-app`'s `mcp-manager` row (the
-  0.2.3-alpha.2 composition still carries it): it manages one Host-wide fleet
+  0.2.3-alpha.4 composition still carries it): it manages one Host-wide fleet
   (Settings, `${credential:…}` templates, status/restart/probe) and registers
   each enabled server's tools in the global layer. This plugin still owns the
   per-workspace gate, and the two planes coexist — but the plugin now mounts
@@ -178,10 +179,10 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   on the exact wire name, so it still renders those official-manager calls. The
   M0 smoke boots with the official manager mounted and checks the plugin's own
   namespace/row stay healthy.
-- **`npm run test:smoke` packs `lib/`, not `src/`.** Run `npm run build` (or
-  the full `npm run check`) first, or the smoke silently exercises the PREVIOUS
-  build — a stale `lib/tools.js` once kept the static adapter import and
-  reproduced the fatal 0.1.5 failure after the fix had landed in `src/`.
+- **`npm run test:smoke` packs the current build.** `npm pack` runs the
+  `prepack` hook (`scripts/build.mjs`), so the smoke always packs a fresh
+  `lib/` from `src/`; a stale `lib/` can only be exercised by a manual pack with
+  `--ignore-scripts`.
 - Delegation children (`origin: 'subagent'`) ARE adopted: a child inherits its
   parent's cwd, so the workspace's own enablement decides, and the narrowing its
   delegator declared — the durable `subagent/descriptor` a continuable child carries
@@ -224,8 +225,22 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   (redirects are rejected). OAuth also needs the composition to mount
   `authorization` + `webServer`: a headless/partial composition answers the
   fixed `oauth-unavailable` code (the host logs one boot warning when OAuth rows
-  are configured). OAuth exists only on the declared `0.2.3-alpha.2` line — the
-  old lines have no OAuth surface and are no longer supported. The in-repo
+  are configured). OAuth exists only on the declared `0.2.3-alpha.4` line — the
+  old lines have no OAuth surface and are no longer supported. An explicit
+  `oauth.credentialKey` must stay in this plugin's namespace
+  (`mcp-client/mcp-scope-*`), but that is a HOST fail-closed rule, not a document
+  rule: `validateDoc` checks only the row-level grammar/shape, so a document that
+  still holds a foreign `mcp-client/<other>` key or two rows sharing one key stays
+  editable (save/migrate/remove/toggle) instead of locking every write behind
+  `invalid`. At mount/probe/reconcile the offending row projects
+  `failed{config}`; the OAuth actions answer `config`; a mounted row that starts
+  sharing a record is revoked; the foreign record is never read or deleted by the
+  plugin. In EDIT mode the editor recognises such a key on load, clears it and
+  shows the fixed migration notice (an Add mints a fresh key); saving that row
+  writes the derive-by-name key for the row's persisted server name
+  (`mcp-client/mcp-scope-<sha256(serverName)[:16]>`), so the next connect needs
+  one fresh authorization while the old foreign grant stays in the credentials
+  domain (unreferenced). The in-repo
   acceptance suite drives the real official flow against an in-process fake
   authorization server; the actual popup/browser callback is a manual check.
 - **On-demand tool loading outside the tool restrictions.** Loaded tools are
@@ -241,10 +256,25 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   env/header values (literal text + a token) are reject+warn on import
   (deferred), a literal `${...}` in a templated field is a configuration error
   at save time, and `expandTemplates` is DERIVED from the text (never stored).
-- **Cleanup guard until restart.** An unconfirmed instance/owner teardown
-  reports `failed{cleanup}` and blocks remounting; a removed row stays on the
-  status wire as a `configured:false` orphan row. Recovery is a plugin/Host
-  restart — this line does not retry teardown in place.
+- **Cleanup guard until quiescence, else Host process restart.** An unconfirmed
+  instance/owner teardown reports `failed{cleanup}` and blocks remounting; a
+  removed row stays on the status wire as a `configured:false` orphan row. ONE
+  process-wide store holds the latch. A budget-cause latch (a seat/owner/teardown
+  budget breach whose abandoned seams may still run) is released only when the
+  definition changed AND every abandoned seam confirmed quiescence; an
+  upstream-unconfirmed close (`closeConfirmed:false` / `cleanupError`) and an
+  absent-row latch are terminal for the process, so only a Host PROCESS restart
+  recovers them (no blind teardown retry). A plugin fiber reload keeps the
+  module-level latch; a full module re-import loses it (see the refactor
+  limitations below — an unsafe state, not a recovery). `sign-out` may bypass
+  the quarantine ONLY under an OWNER-BUDGET latch: the latch must not be an
+  absent row and EVERY merged cause must be `owner-budget`; the bypass is
+  re-checked when the lane job starts and again immediately before
+  `deleteRecord`, and the unmount reuses the seat's cached stop even after
+  `rec.instance` was cleared, so a retry cannot delete the grant over an
+  unconfirmed instance close. Any mixed/instance/upstream-unconfirmed/absent-row
+  latch answers the fixed cleanup 409 and keeps the grant; the row stays
+  `failed{cleanup}` and remount stays blocked.
 - **No settings-document downgrade promise.** Upgrading the document is
   supported; downgrading a document written by a newer plugin (removed fields,
   changed field names) is not promised or tested. Import strips the unexposed
@@ -275,7 +305,9 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   statically checked) returned **200 at 25.015 s** for a 25 s answer and
   **504 `upstream_timeout` at 45.012 s** for a 50 s answer. Our action route is
   not long-RPC either, so probe `timeoutMs` is capped at 30 s to stay inside the
-  same window. Evidence: `.scratch/research/gateway-longpoll-probe.md`.
+  same window. The probe was measured against the chamber gateway proxy on
+  2026-11-27; the original scratch log is not preserved (the numbers are pinned
+  by the long-poll tests and the browser pass).
 - **Probe options are exposed (0.2.7).** The server detail renders a
   `Test options` disclosure for bounded `timeoutMs` (≤30 s; kept inside the
   gateway's 45 s non-long-RPC header window), `maxPages` (≤512),
@@ -288,8 +320,8 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   manually stopped row provisions a seat for the explicit probe and releases it
   afterwards; OAuth rows and in-flight authorization attempts are exempt so a
   probe can never abort a browser flow.
-- **Peer range wording.** `^0.2.3-alpha.2` is semver syntax and can be satisfied by
-  later 0.2.x releases; only **0.2.3-alpha.2** is compile-verified and live-smoke
+- **Peer range wording.** `^0.2.3-alpha.4` is semver syntax and can be satisfied by
+  later 0.2.x releases; only **0.2.3-alpha.4** is compile-verified and live-smoke
   verified. The dsh runtime preflight does not reject a later 0.2.x host, so read
   "one declared line" as the supported/verified line, not an exact-version
   guard.
@@ -323,17 +355,22 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   formatting are the mounted client's; the plugin only titles the transcript row
   ("Load tools") and parses the catalog for the registered-tools notice.
 
-- **Action liveness (0.2.8, unreleased).** Every runtime action has a client budget
+- **Action liveness (0.2.8; the post-0.2.8 lifecycle fixes ship in 0.2.9).** Every runtime action has a client budget
   and a host reply budget; a reply timeout answers `504 {code:'timeout'}` while
   the action may still run (an uncancellable teardown is never aborted), and the
   browser renders it as an unknown outcome with a manual retry (never automatic;
   mutating actions confirm). Host actions run as budgeted jobs on per-server
   lanes; a teardown that breaches its budget quarantines that row
-  (`failed{cleanup}`), which still needs a plugin/Host restart. `test`/probe take
+  (`failed{cleanup}`; recovery and its limits: **Cleanup guard until quiescence,
+  else Host process restart** above). `test`/probe take
   a per-server lease, so one server never owns two live seats. Additive wire
   (`actionId`, `lastAction`/`actions`, `chain`) lets a lost response be
   reconciled; the journal is in-process (at-most-once within its cap/TTL, never
-  exactly-once). Known limits: a request whose body never finishes is buffered
+  exactly-once). A retried/queued/joined action whose bound definition changed
+  fails with the additive `stale` 409 (retry with a NEW action id; a client may
+  not mint a `host-` id), not the same-name conflict. A mutating action's second
+  execution under a new id is outside the at-most-once window, and the browser
+  never auto-retries (a mutating retry asks for confirmation). Known limits: a request whose body never finishes is buffered
   before the plugin route; a hanging third-party fiber disposer is not bounded
   by the manager cap (HMR may need a Host restart); the settings-document write
   queue is a separate client path but is write-budgeted (30 s): a timed-out
@@ -347,6 +384,78 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   no client budgets or action sessions: its pending clears only through the host
   reply deadline (a fixed 504 renders the shipped generic failure), so reload
   the page after upgrading.
+
+- **Refactor known limitations (0.2.9).** Cleanup recovery, the module-state
+  limit and the sign-out bypass: see **Cleanup guard until quiescence, else Host
+  process restart** above. `validateDoc` checks only row-level grammar/shape:
+  a document holding a foreign or duplicate `oauth.credentialKey` remains
+  editable, while the host refuses that row at mount/probe/reconcile
+  (`failed{config}`) and at the OAuth actions (`config`), and revokes a mounted
+  row that starts sharing a record. That duplicate-key reconcile revokes the
+  INSTANCE only; a seat/owner left without an instance is handled by the later
+  sign-out/cleanup path (known boundary). The duplicate guard reads the LIVE row:
+  if the document changes between reconcile's read and mount, one mount can still
+  use the old key; the next reconcile/Host restart re-checks (low-frequency TOCTOU
+  boundary). After an owner-budget sign-out deletes the grant, a still-live
+  owner/instance's late refresh may re-create the record — a known residual of
+  the intentional recovery channel (the next sign-out/cleanup handles it). A
+  sign-out that times out or goes stale while queued preserves the fixed
+  `timeout`/`stale`/`cleanup` codes at the lane boundary; only other
+  owner/transport failures (including a queue-full `conflict`) surface as
+  `oauth-failed`. The editor detects a foreign key on load
+  (edit mode only; an Add mints) and derives a plugin key on save; the old grant
+  becomes unreferenced, so one re-authorization is required. Saving with OAuth
+  OFF writes no `oauth` block: a MINTED-key row then re-derives a different key
+  on reopen and needs re-authorization, while a legacy/derive-by-name row
+  re-derives the SAME key and keeps its grant. A persisted edit draft never
+  rebinds a row: a non-empty fresh row key wins over the staged draft key.
+  Background silent polling does NOT re-arm the base cache: after a transient
+  route-missing it keeps issuing nothing until a VISIBLE Retry/Refresh
+  (`silent:false`) or the tools disclosure's retry re-arms it and issues a real
+  request.
+- **D2 (accepted known limitation).** `oauth.disposeAll()` at plugin teardown
+  discards each owner's dispose result, so an abandoned owner cleanup is not
+  folded into the per-record `plugin-dispose` quiescence; its late confirmation
+  cannot release that latch on its own.
+
+## Gate evidence (0.2.9)
+
+- `npm run check` on the fixed working tree (2026-12-07): **55 files / 1096
+  tests passed**; coverage 93.36 statements / 87.18–87.21 branches / 89.89 functions
+  / 93.36 lines; `verify:package` PASS (70 tarball entries, icon gate on the
+  comment-stripped markup); build determinism 65 files; `npm ci` clean install.
+  Evidence: `.scratch/exec/release-0.2.9-check.log` (EXIT 0) and the clean
+  install `.scratch/exec/alpha4-npm-ci.log` (EXIT 0; 280 packages).
+- `node scripts/verify-generation.mjs 0.2.3-alpha.4` PASS on the same tree
+  (28 pinned `@deepseek-ai/dsh-*` deps, no `--pin`; the scratch copy includes
+  `scripts/` so the gate specs' `.d.mts` imports resolve):
+  `.scratch/exec/release-0.2.9-verify-gen.log` (EXIT 0).
+- `node scripts/verify-workflow-action-pins.mjs` PASS
+  (`.scratch/exec/release-0.2.9-pins.log`, EXIT 0): the full-gate structural checker
+  validates every step — `run:`/`uses:` allowlisted; Full gate/refuse/publish
+  exact (run/uses/if, 40-hex pin, `tag_name: github.ref_name`); only
+  `continue-on-error: false` and `shell: bash` tolerated; non-protected steps may
+  not carry an `if:`; quoted keys, parenthesized `if:` and a single-quoted
+  `tag_name` are legal; block scalars, mixed `run:`+`uses:`, reusable-workflow
+  jobs and merge keys are rejected. Full gate/refuse/publish must be in the SAME
+  job, and run redirections may only target `.smoke/**`, `/dev/null`, or the
+  Tag/version sanity `PKG_VERSION=` `$GITHUB_ENV` append — writes to
+  scripts/src/tests/package/.github are rejected. The icon check is case-sensitive on
+  comment-stripped markup (XML-illegal/unclosed comments and markers in
+  attributes rejected) with `PLUG_PATHS` pinned to `icon.tsx`.
+- `node scripts/release-notes.mjs 0.2.9` EXIT 0 with no Unreleased warning; the
+  composed body equals `.smoke/release-notes-0.2.9.md` (Known limitations
+  included). Evidence: `.scratch/exec/release-0.2.9-notes.log`.
+- **Live smoke PASS (alpha.4).** `npm run test:smoke` with `DSH_ANCHOR_CLI` at the
+  exactly-pinned `dsh@0.2.3-alpha.4` CLI (fresh install under
+  `.scratch/anchor-0.2.3-alpha.4`; pnpm shim on PATH, `COREPACK_ENABLE_STRICT=0`,
+  cleared XDG): M0 and M1 both PASS; M1 still records
+  `R3-live-capture: not-captured` (the documented headless limitation).
+  Evidence: `.scratch/exec/release-0.2.9-smoke3.log`, transcripts
+  `.smoke/logs/{M0,M1}-raw.log`.
+- **Not re-run**: the real-browser pass; a stable tag requires a pass on this
+  tree or an explicit maintainer waiver (the last 18/18 record is the 0.2.8
+  pre-merge claim).
 
 ## Gate evidence (0.2.8)
 
@@ -368,8 +477,14 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   limitation, no UI surface claim); M0 also fails the run when the installed
   inventory row carries no SVG package-icon data URL. Evidence:
   `.scratch/exec/0.2.8/smoke.log`.
-- **Real-browser pass.** The behavioural 18/18 run was recorded on 2026-12-03
-  on the pre-merge 0.2.8 bytes (`tgz 44af3924…`, `lib/client.js 110c6c5b…`):
+- **Real-browser pass (recorded claim + waiver; not re-run on the 0.2.9 tree).**
+  The behavioural 18/18 run was recorded on 2026-12-03 on the pre-merge 0.2.8
+  branch build; the raw log survives at
+  `.scratch/browser-pass/evidence/run.log` (19 PASS lines, 0 FAIL, final
+  `VERDICT: PASS restartStatusLagMs=1038`). Its hash pair is **not** the one
+  quoted below in older drafts: `tgz 44af3924…` / `lib/client.js 110c6c5b…`
+  belong to the **0.3.0 pre-merge** build, while the released 0.2.8 bytes are
+  `tgz 662c7679…` / `lib/client.js 857ca66a…`. The run was:
   Chrome for Testing 159 / Playwright 1.65 against a scratch
   `dsh@0.2.3-alpha.2` instance — Settings → MCP renders the fixture row, Test
   reports 8 tools, a normal Restart clears the disabled button in 57 ms and the
@@ -379,13 +494,12 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   same-`actionId` replay that recovers; the settings-write budget was driven by
   hanging `POST /api/settings/mutate` and renders the new
   `error.saveUnknown` copy in **en** (30.0 s) and **zh** (30.0 s), with the late
-  504 swallowed and Retry landing. Evidence: `.scratch/browser-pass/`
-  (`evidence/result.json`, `run.log`, trace, shots incl. `08/09`) and
-  `.scratch/verify/browser/report.md`. The icon merge touched no
-  host/wire/locale code, so that behavioural result carries with an explicit
-  maintainer waiver; the changed surface was re-verified on the merged build:
-  the Installed-plugins card and
-  the bundle-detail header draw the package icon at 36 px and the plugin row at
+  504 swallowed and Retry landing. This paragraph is a RECORDED claim carried by
+  an explicit maintainer waiver: it is a 0.2.8-branch run, and NO browser pass
+  has been re-run on the 0.2.9 tree (a stable tag needs one, or a renewed
+  waiver). What IS currently re-inspectable is the
+  merged-build re-verification: the Installed-plugins card and the
+  bundle-detail header draw the package icon at 36 px and the plugin row at
   30 px in light and dark themes, with no `[data-package-meta-error]`
   diagnostic (7 steps / 4 icon checks; evidence
   `.scratch/browser-pass-0.2.8/`). Tagging, pushing and publishing remain
@@ -395,8 +509,9 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   3ms) on the current 0.2.8 build, while `verify-generation 0.2.3-alpha.3`
   **FAILs** (ERESOLVE on the dev pin; after framework pins, `dsh-tools@alpha.3`
   removed `ToolRegistrationOptions`, breaking `src/facade.ts` plus four test
-  shims). Do not widen the declared line without a source/test migration; keep
-  alpha.2 as the declared line. Evidence: `.scratch/verify/alpha3/report.md`.
+  shims). The rule survived: do not widen the declared line without a
+  source/test migration — 0.2.9 applied exactly that migration and the declared
+  line is now `^0.2.3-alpha.4`. Evidence: `.scratch/verify/alpha3/report.md`.
 ## Gate evidence (0.2.7)
 
 - **Real-browser pass: RECORDED on 2026-11-29.** A stock Chromium 131
@@ -408,23 +523,26 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   the tab lists the `hostdemo` row (global tag, connected, 2 tools) with **no
   action controls**. This is the zero-document + late official-plane scenario the
   Host tab exists for.
-  Evidence: `.scratch/browser-pass/shots/15-host-tab-late-final.png`; the earlier 0.2.6
+  The 2026-11-29 raw log was overwritten by the later 0.2.8/0.3.0 run: this
+  section is the RECORDED 0.2.7 claim, not re-inspectable, and the overwritten
+  run MUST NOT be cited as current evidence. Current coverage of the tab surface
+  is the Host-tab jsdom suites (empty list, row projection, read-only controls),
+  which do not replay the 2026-11-29 late-seed scenario. The earlier 0.2.6
   Factory/Plugins/icon/OAuth/conflict pass remains in the same folder.
 - `npm run check` — PASS: typecheck (both tsconfigs); **41 spec files / 883
   tests**; coverage statements/lines **93.43 %**, branches **87.01 %**,
   functions **89.57 %** against the floors 93 / 85 / 86 / 93; build;
   `verify:package` (68 tarball entries, consumer types, host entry,
   client-bundle purity, `verify-client-artifact`, determinism over 64 files).
-  Log: `.scratch/exec/check-0.2.7-final27.log` (EXIT 0).
+  Log: not preserved; the 0.2.7 numbers are pinned in this section.
 - `node scripts/verify-generation.mjs 0.2.3-alpha.2` — PASS: 28
   `@deepseek-ai/dsh-*` devDeps pinned, exact scratch install, `tsc` over src +
-  tests. Log: `.scratch/exec/verify-gen-0.2.7-final8.log`.
+  tests. Log: not preserved.
 - Alpha.2 M0 live smoke — PASS: the packed tree installs and boots through an
   `0.2.3-alpha.2` anchor; settings write → volatile commit → reconcile →
   connect; `/api/mcp-scope.tools` lists both fixture tools before and after a
   restart; the workspace flips are driven and a stale-revision write is refused.
-  Log: `.scratch/exec/smoke-0.2.7-final8.log` (EXIT 0); transcript under
-  `.smoke/logs/M0-raw.log` (gitignored). M1's model-facing capture remains
+  Log: not preserved; transcript under `.smoke/logs/M0-raw.log` (gitignored). M1's model-facing capture remains
   `not-captured` headlessly — transcript evidence, not a gate.
 - `node scripts/verify-workflow-action-pins.mjs` — PASS (CI/release action
   pins), and `node scripts/release-notes.mjs 0.2.7` composes the release body

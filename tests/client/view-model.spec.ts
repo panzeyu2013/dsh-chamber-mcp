@@ -267,11 +267,15 @@ describe('runtime projections', () => {
       'oauth-unavailable',
       'oauth-failed',
       'oauth-cleanup',
+      'stale',
       'internal',
     ]) {
       expect(runtimeErrorKey(code), code).toBe('runtime.error.' + code)
     }
     expect(runtimeErrorKey('some-future-code')).toBeUndefined()
+    // The additive lifecycle `stale` code has a fixed sentence (definition
+    // changed while queued); it is never rendered as raw host prose.
+    expect(runtimeErrorKey('stale')).toBe('runtime.error.stale')
     // Prototype members never resolve as code keys.
     expect(runtimeErrorKey('toString')).toBeUndefined()
 

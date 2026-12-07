@@ -26,6 +26,7 @@ import {
   SERVER_DEFAULTS,
   isEnabled,
   removeServerOverrides,
+  validateDoc,
   type McpScopeDoc,
   type ServerDef,
   type WorkspaceOverrides,
@@ -706,6 +707,57 @@ describe('McpScopeController save pipeline (FE-4)', () => {
     }
   })
 
+  it('lets a document with a foreign OAuth key be repaired and toggled (row-level grammar only)', async () => {
+    const foreign = (name: string): ServerDef =>
+      httpRow({ serverName: name, oauth: { clientId: 'c', credentialKey: 'mcp-client/other' } })
+    const { controller, scope, stop } = makePipeline(doc([foreign('h'), foreign('g')]))
+    try {
+      await flush()
+      // M4: validateDoc is ROW-LEVEL grammar only. Migrating ONE row must not be
+      // blocked by the OTHER foreign row (previously every write answered
+      // `invalid`, so the promised in-UI migration path was unusable).
+      const migrated = httpRow({
+        serverName: 'h',
+        oauth: { clientId: 'c', credentialKey: 'mcp-client/mcp-scope-0123456789ab' },
+      })
+      expect(await controller.replaceServer('h', { server: migrated, secrets: [] })).toEqual({ ok: true })
+      const landed = scope.mirror.servers.find((server) => server.serverName === 'h') as {
+        oauth?: { credentialKey?: string }
+      }
+      expect(landed.oauth?.credentialKey).toBe('mcp-client/mcp-scope-0123456789ab')
+      // Removing/toggling the still-foreign row is not locked either.
+      expect(await controller.toggleWorkspace('ws-1', 'g', true)).toEqual({ ok: true })
+      expect(scope.mirror.overrides['ws-1']).toEqual({ g: true })
+    } finally {
+      stop()
+    }
+  })
+
+  it('lets a document with DUPLICATE explicit OAuth keys be saved, toggled and removed', async () => {
+    const shared = 'mcp-client/mcp-scope-0123456789ab'
+    const duplicate = (name: string): ServerDef =>
+      httpRow({ serverName: name, oauth: { clientId: 'c', credentialKey: shared } })
+    const initial = doc([duplicate('one'), duplicate('two')])
+    // validateDoc is ROW-LEVEL grammar only: shared-key uniqueness is the HOST
+    // mount fail-closed rule (oauth-authorization.spec covers mount/authorize/
+    // probe), never a document-write lock.
+    expect(validateDoc(initial)).toEqual([])
+    const { controller, scope, stop } = makePipeline(initial)
+    try {
+      await flush()
+      const edited = httpRow({ serverName: 'one', oauth: { clientId: 'c2', credentialKey: shared } })
+      expect(await controller.replaceServer('one', { server: edited, secrets: [] })).toEqual({ ok: true })
+      // Toggle and removal are not locked either: the user can repair the
+      // duplicate from the UI instead of hand-editing settings.yaml.
+      expect(await controller.toggleWorkspace('ws-1', 'two', true)).toEqual({ ok: true })
+      expect(scope.mirror.overrides['ws-1']).toEqual({ two: true })
+      expect(await controller.removeServer('two')).toEqual({ ok: true })
+      expect(scope.mirror.servers.map((server) => server.serverName)).toEqual(['one'])
+      expect(scope.mirror.overrides['ws-1']).toBeUndefined()
+    } finally {
+      stop()
+    }
+  })
   it('writes secrets before the document mutation on a successful add', async () => {
     const log: string[] = []
     const { scope, creds, controller, stop } = makePipeline(doc([]), log)

@@ -36,7 +36,7 @@ import {
 } from './controller.js'
 import { McpScopeSection } from './section.js'
 import { mountStyles } from './styles.js'
-import { createRuntimeStore, readShellBasePath, type RuntimeProbeOptions } from './runtime.js'
+import { createRuntimeStore, readShellBasePath, type RuntimeProbeOptions, type RuntimeRefreshOptions } from './runtime.js'
 import { McpSectionGlyph } from './tool-card/icon.js'
 import { mcpToolView } from './tool-card/view.js'
 import {
@@ -277,7 +277,7 @@ export function apply(ctx: Context): void {
             inject: () => ({
               ...face,
               hooks: { ...face.hooks, runtime },
-              refreshRuntime: (options?: { silent?: boolean; server?: string; wait?: number }) => runtime.refresh(options),
+              refreshRuntime: (options?: RuntimeRefreshOptions) => runtime.refresh(options),
               connectServer: (serverName: string) => runtime.act(serverName, 'connect'),
               disconnectServer: (serverName: string) => runtime.act(serverName, 'disconnect'),
               restartServer: (serverName: string) => runtime.act(serverName, 'restart'),

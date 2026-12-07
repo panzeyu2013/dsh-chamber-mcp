@@ -625,24 +625,36 @@ describe('validateDoc oauth/header/reconnect branches', () => {
     }).join('; ')).toMatch(/reconnect.enabled must be a boolean/)
   })
 
-  it('keeps the OAuth credential-key grammar host-valid', () => {
-    expect(validateDoc({
-      servers: [{
-        serverName: 'g',
-        transport: 'streamable-http',
-        url: 'https://x',
-        oauth: { credentialKey: 'mcp-client/mcp-scope-abc123' },
-      }],
-      overrides: {},
-    })).toEqual([])
-    expect(validateDoc({
-      servers: [{
-        serverName: 'g',
-        transport: 'streamable-http',
-        url: 'https://x',
-        oauth: { credentialKey: 'Bad Key' },
-      }],
-      overrides: {},
-    }).join('; ')).toMatch(/oauth.credentialKey must match/)
+  it('validates the OAuth credential key by ROW-LEVEL grammar only', () => {
+    const errorsOf = (credentialKey: string): string =>
+      validateDoc({
+        servers: [{
+          serverName: 'g',
+          transport: 'streamable-http',
+          url: 'https://x',
+          oauth: { credentialKey },
+        }],
+        overrides: {},
+      }).join('; ')
+    // Both minted (12 hex) and legacy derived (16 hex) plugin keys are grammar-
+    // valid.
+    expect(errorsOf('mcp-client/mcp-scope-abc123')).toBe('')
+    expect(errorsOf('mcp-client/mcp-scope-' + 'a'.repeat(16))).toBe('')
+    // Grammar-valid but ANOTHER plugin's mcp-client record is NOT a document
+    // error: the host adapter/mount stays fail-closed, while the document must
+    // stay writable so the editor can migrate/remove that row (M4).
+    expect(errorsOf('mcp-client/other')).toBe('')
+    expect(errorsOf('mcp-client/some-other-plugin')).toBe('')
+    // Not even the upstream grammar.
+    expect(errorsOf('Bad Key')).toMatch(/oauth.credentialKey must match/)
+    expect(errorsOf('mcp-client/Bad')).toMatch(/oauth.credentialKey must match/)
+    // Cross-row uniqueness is a HOST fail-closed rule, never a whole-document
+    // validation error (it would lock every repair write).
+    const row = {
+      transport: 'streamable-http' as const,
+      url: 'https://x',
+      oauth: { credentialKey: 'mcp-client/mcp-scope-0123456789ab' },
+    }
+    expect(validateDoc({ servers: [{ serverName: 'one', ...row }, { serverName: 'two', ...row }], overrides: {} })).toEqual([])
   })
 })

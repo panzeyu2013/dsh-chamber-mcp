@@ -13,6 +13,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
+## [0.2.9] - 2026-12-07
+
+Lifecycle correctness after 0.2.8 plus a fail-closed release gate: cleanup-latch recovery is now two explicit classes, OAuth owner/base cleanup and sign-out are bounded and retry-safe, duplicate credential keys fail closed on the host, and the action retry/definition-change path uses the additive `stale` 409. The wire stays `v:1` and additive; the declared support line moves to `0.2.3-alpha.4` (framework pins and the façade/root adaptations are under Changed).
+
+### Fixed — lifecycle correctness
+
+- **Budgets are snapshotted per generation.** Seat/instance budgets are derived
+  once at creation/mount and never re-read from the live document, so a removed
+  row no longer false-quarantines a slow close.
+- **One cleanup latch, fail-closed.** A budget-cause latch releases only after a
+  changed definition AND confirmed quiescence of every abandoned seam; an
+  upstream-unconfirmed close or an absent-row latch is terminal until the **Host
+  process** restarts (a plugin fiber reload keeps the module-state store; a full
+  module re-import loses it — known limitation). Details: `docs/design.md` §5(h).
+- **Manual-stop and revoke-first.** `disconnect` latches inside its lane job, so
+  queue rejection/abandonment never reports `stopped` while the server is live;
+  the status is detached before the probe drain (the wire reads `stopped`) and
+  tools are revoked before transport teardown for stops/restarts/definition
+  changes.
+- **Unknown outcomes stay unknown.** 504/`timeout`, transport rejection, and a
+  no-envelope 5xx/2xx/408 classify as unknown and reconcile; 429 and the other
+  4xx no-envelope answers stay deterministic refusals. A visible Retry/Refresh
+  (and the tools retry) re-arms the dead-base cache; background polling stays
+  silent and never does.
+- **Stable OAuth credential keys.** New rows persist `oauth.credentialKey`; an
+  OAuth off→on toggle in the same edit session reuses it, while saving OFF writes
+  no `oauth` block (a minted key then needs one re-authorization; a legacy/
+  derive-by-name row re-derives the same key and keeps its grant). Editing a
+  legacy row writes back the derived key; a fresh row key wins over a staged
+  draft. **Upgrade impact:** `validateDoc` now checks only row-level grammar, so
+  a document holding a foreign or duplicate key stays editable; the host refuses
+  that row fail-closed (`failed{config}` at mount/probe/reconcile, `config` from
+  all three OAuth actions) and revokes a mounted row that starts sharing a
+  record; the editor detects a foreign key in EDIT mode, shows the migration
+  notice and re-derives a plugin key on save (the old grant is unreferenced —
+  authorize once more). The plugin never reads or deletes the foreign record. A
+  browser bundle older than this build drops the key on save: reload after
+  upgrading.
+- **A failed OAuth owner cleanup is recoverable.** `authorize` answers the
+  internal `oauth-cleanup` error (wire `cleanup` 409) while the previous owner
+  is unconfirmed. The sign-out bypass
+  opens only for a non-absent latch whose every cause is `owner-budget`; it is
+  re-checked at lane start and before `deleteRecord`, and the unmount reuses the
+  cached seat stop, so a retry cannot delete the grant over an unconfirmed close.
+  Any other latch answers the cleanup 409 and keeps the grant.
+- **One stop channel; late quiescence wakes the scheduler.** Activation failure
+  stops through the seat's single `stopInstance` (no double dispose), and a
+  confirmed abandoned seam/reconcile wake is re-armed (bounded retry after a
+  queue-deadline/capacity drop), so a released server remounts without a doc edit.
+- **Revoke-first projection.** A revoked generation no longer reads `connected`:
+  a manual disconnect is `stopped`; a restart/definition change is `unknown`
+  until the new mount seeds `connecting`.
+- **Duplicate credential keys are refused on the host.** Mount, probe, OAuth
+  actions and every reconcile refuse two rows binding the same effective record
+  and revoke a mounted row that starts sharing (reconcile drops the instance only;
+  a leftover seat/owner goes to the later sign-out/cleanup path — known boundary).
+- **Detached context disposal.** A failed same-epoch generation swap disposes the
+  previous context fiber instead of leaking it.
+- **Journal / action-id hardening.** Client `host-` ids are rejected; a
+  retried/queued/joined action whose definition changed answers `stale` 409
+  (retry with a NEW id; a mutating second execution is outside at-most-once and
+  the client never auto-retries), while a different server/action reusing the id
+  is `conflict`.
+- **Release gate fail-closed.** `scripts/release-guard.mjs` proceeds only on 404
+  and fails closed on a published release or any other probe error; the
+  workflow/icon structural assertions and their evidence are in
+  `docs/acceptance.md` §Gate evidence.
+
+### Changed — internal contracts (0.2.9)
+
+- **Six closed-enumeration tables.** Phase/attempt/reason/action-kind/state/
+  chain-job vocabularies are `satisfies`-checked in `src/shared/wire.ts`; error
+  codes stay a closed union but are not table-driven, so a browser preserves an
+  unknown future code and renders the generic failure copy. `v:1` is unchanged.
+
+### Changed — declared generation moves to dsh 0.2.3-alpha.4
+
+- The 28 `@deepseek-ai/dsh-*` devDependencies **and the peer range** move to
+  `0.2.3-alpha.4`; the framework pins move with the line: `@deepseek-ai/cordis`
+  `4.2.0-alpha.3`, `@deepseek-ai/cordis-plugin-loader` `1.2.0-alpha.3` and
+  `@deepseek-ai/schemastery` `~3.20.0-alpha.3`.
+- `@deepseek-ai/dsh-tools` removed `ToolRegistrationOptions`; the capture
+  façade now implements the one-argument `register(definition)` contract
+  (upstream passed no options, so this is behaviour-preserving).
+- alpha.4 requires a selected tool **root** in a real composition; the
+  real-service test recipe selects a minimal native root, while the production
+  app supplies its own.
+- The CI smoke anchor is now pinned to the exact `0.2.3-alpha.4` CLI, and
+  `verify-generation` targets alpha.4 (PASS, 28 pinned deps, no `--pin`).
+
+### Known limitations
+
+- **Cleanup-latch recovery is two-classed.** A budget-cause latch is released only by a changed definition plus confirmed quiescence; an upstream-unconfirmed close (`closeConfirmed:false`/`cleanupError`) or an absent-row latch needs a **Host process** restart. The latch store is module state: a plugin fiber reload keeps it, and a full module re-import loses it (not a recovery path).
+- **Duplicate-key guard reads the live row.** A document change between reconcile's read and the actual mount can mount once with the old effective key; the next reconcile or a Host restart re-checks (low-frequency TOCTOU). Reconcile revokes only the mounted instance — a leftover seat/owner goes to the later sign-out/cleanup path.
+- **Owner-budget sign-out is a recovery channel with a residual race.** Deleting the grant while an owner/instance close is still unconfirmed can in principle be followed by a late refresh re-creating the record; the row stays `failed{cleanup}` and the next cleanup/sign-out settles it.
+- **A sign-out preserves the fixed lane codes.** An abandoned queued sign-out and a quarantined/rejected one keep `timeout`/`stale`/`cleanup` (the manager's single lane boundary rethrows them); only other owner/transport failures still surface as `oauth-failed`. The grant is kept and the action can be retried.
+- **Two sign-out/authorize liveness residuals (fail-closed, grant never lost).**
+  (a) An `authorize` whose upstream attempt-cleanup fails is answered as
+  `oauth-cleanup` and recorded as `upstream-unconfirmed`, so the row stays
+  `failed{cleanup}` and every later action answers the cleanup 409 until the
+  **Host process** restarts; a transient cleanup fault therefore costs a
+  restart instead of one retry. (b) A sign-out retires its cached owner before
+  the lane job runs, so a lane timeout/conflict can leave that cached owner
+  closed; the next `authorize` answers `oauth-failed` until the sign-out is
+  retried or the definition changes. Neither loses the stored grant.
+- **`0.2.3-alpha.3` is an older out-of-line anchor.** The declared line is now `^0.2.3-alpha.4`; alpha.3 predates it and its `verify-generation` failure (ERESOLVE and the removed `ToolRegistrationOptions`) is why the line moved to alpha.4. The current accepted-limits register (D2 owner-dispose quiescence, slow-seam 504, write-queue budget, older browser bundle, module re-import) is `docs/acceptance.md` §Known limitations.
+- **A browser bundle older than this build drops `oauth.credentialKey` on save**; reload the Settings page after upgrading (one re-authorization may be needed).
+- **The real-browser pass is not part of this changelog entry**; it remains a pre-tag maintainer gate (a pass on this tree or an explicit waiver). Live smoke passes on the exact alpha.4 anchor (M1 `R3-live-capture: not-captured`).
+
 ## [0.2.8] - 2026-12-04
 
 Runtime action liveness: every action is bounded end to end, one server's

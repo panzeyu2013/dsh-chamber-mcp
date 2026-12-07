@@ -14,9 +14,9 @@ changelog, gate) is fine. Runbook: `docs/RELEASE.md`.
 
 Upstream generation: the `@deepseek-ai/dsh-*` devDependencies pin **one
 generation** — the compile-time surface and the CI guard — while the peer range
-declares the ONE line that was verified; here both are **dsh `0.2.3-alpha.2`**
-(cordis `4.2.0-alpha.1`, `cordis-plugin-loader` `1.2.0-alpha.1`, schemastery
-`~3.20.0-alpha.1`). The multi-line window is closed: **0.2.5 is frozen as the
+declares the ONE line that was verified; here both are **dsh `0.2.3-alpha.4`**
+(cordis `4.2.0-alpha.3`, `cordis-plugin-loader` `1.2.0-alpha.3`, schemastery
+`~3.20.0-alpha.3`). The multi-line window is closed: **0.2.5 is frozen as the
 last release of the old line** and the tree carries no compatibility shims for
 older generations. Do not mix generations in the dev tree, and do not pin the
 umbrella's own version when its internals resolve past it. The live smoke boots
@@ -33,7 +33,8 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   `tools`/`systemPrompt`/`mcpResources`/`credentials` façades, fail-closed
   catalog visibility), `host-config.ts` (document row → upstream
   `ConfigInput`; the credential-template value space/parser lives in
-  `src/shared/defaults.ts` and the derived OAuth key is this module's),
+  `src/shared/defaults.ts`, and this module owns the row's persisted OAuth
+  credential key with its legacy derive-by-name fallback),
   `upstream.ts` (lazy official-host acquisition), `oauth-authorization.ts`
   (OAuth owner/registry), `fleet.ts` (read-only official-plane projection for
   the Host MCP tab), `status.ts` (pure status classifier/projection +
@@ -46,7 +47,8 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   **Browser half** `src/client/`: the settings section, its official
   `settings.section.icon` seat, the Host MCP tab (`views/host-list.tsx`, a
   read-only official-plane ledger), `tool-card/` (MCP tool identity + keyed
-  `tool.call.toolview` rows) and `injection*.ts` (the derived
+  `tool.call.toolview` rows), `credential-key.ts` (stable OAuth record keys) and
+  `injection*.ts` (the derived
   registered-tools notice). The retired connection layer
   (`server/transport/server-context/tools.ts`) and `client/nav-icon.ts` must
   not come back: the mounted official instance owns transport and definitions.
@@ -60,8 +62,9 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 - `scripts/` — `build.mjs`; `verify-package.mjs` (pack, contents, consumer
   types, host entry, bundle purity, client artifact, determinism);
   `verify-generation.mjs` (scratch-tree typecheck against the declared line —
-  `node scripts/verify-generation.mjs 0.2.3-alpha.2`, no `--pin` while it is the
-  dev pin); `release-notes.mjs`; `verify-workflow-action-pins.mjs`; `smoke/`
+  `node scripts/verify-generation.mjs 0.2.3-alpha.4`, no `--pin` while it is the
+  dev pin); `release-notes.mjs`; `release-guard.mjs` (fail-closed Release rerun
+  guard); `verify-workflow-action-pins.mjs`; `smoke/`
   (live M0/M1 drivers, transcripts under `.smoke/`).
 - `docs/` — `design.md` (architecture incl. the landed architecture A §5(g),
   behaviour-change ledger, upstream contracts, deviations),
@@ -94,13 +97,35 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   text cross it —
   never upstream diagnostic text, credential values, tokens or attempt
   `lastError`. Additive evolution only: a new
-  phase/code is an explicit union member so both halves stay exhaustive.
+  phase/code is an explicit union member so both halves stay exhaustive. Runtime
+  action ids are client-mintable except the RESERVED `host-` prefix (a
+  client-supplied `host-` id is a fixed 400); `stale` is the additive 409 action
+  code for a retried/queued/joined action whose bound definition changed — retry
+  with a NEW id, and a mutating second execution is outside the at-most-once
+  window (the client never auto-retries).
 - OAuth (O2): the browser flow runs only through a seat's PRIVATE isolated
   `McpClientHost` (`host.authorization`); grants are read/refreshed/redacted by
   the mounted instance and are never read by the plugin (sign-out is the only
   write: `deleteRecord`). Sign-out ordering is retire → disposeOwner → unmount
-  → delete → remount, and an unconfirmed cleanup keeps the grant and blocks
-  remount (`failed{cleanup}`).
+  → delete → remount. The quarantine bypass is the OWNER-BUDGET channel only: it
+  opens only for a non-absent latch whose EVERY merged cause is `owner-budget`,
+  it is re-checked when the lane job starts and again immediately before
+  `deleteRecord`, and the unmount reuses the seat's cached stop even after
+  `rec.instance` was cleared — so a retry cannot delete the grant while an
+  instance close is unconfirmed. Any instance/upstream-unconfirmed, absent-row or
+  mixed latch answers the fixed cleanup 409 and keeps the grant.
+- Lifecycle budgets: seat (mount/seat/owner) budgets are snapshotted when the
+  seat is created and the instance teardown budget at mount; teardown never
+  re-reads the live document. One process-wide cleanup store (fingerprint +
+  cause + quiescence) is the only latch, with two classes: a budget-cause latch
+  (a seat/owner/teardown budget breach whose abandoned seams may still run) is
+  released only when the definition changed AND every abandoned seam confirmed
+  quiescence; an upstream-unconfirmed close (`closeConfirmed:false` /
+  `cleanupError`) and an absent-row latch are terminal for the process — only a
+  Host PROCESS restart recovers them. The store is module state: a plugin fiber
+  reload keeps it, while a full module re-import loses every latch (an
+  acceptance known limitation, not a recovery path). Fingerprint source and
+  reconcile-retry mechanics: `docs/design.md` §5(h) (Scheduler).
 - Client bundle purity: the built `lib/client.js` may require ONLY
   react/react/jsx-runtime; every `@deepseek-ai/*` import is type-only.
   `verify:package` asserts this on the packed build.
@@ -121,7 +146,7 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   private REQUIRED event makes `validateStoredEvents` refuse the WHOLE log —
   including for the harness that wrote it. Upstream does expose a writer
   (`appendPluginRecord`: present on the 0.2.2 line and the current
-  0.2.3-alpha.2 line; absent from 0.2.0-rc.1), but this plugin deliberately
+  0.2.3-alpha.4 line; absent from 0.2.0-rc.1), but this plugin deliberately
   keeps the notice derived rather than persisted: it needs no log entry, plugin
   records are best-effort across format migrations (the owner validates restored
   data), and a write path would owe a feature-detect/format-migration story even
@@ -134,7 +159,8 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 - Secrets never ride the settings document or any API response; the isolated
   credentials façade is the single CR/LF/NUL authority (re-resolved on every
   connect attempt), and OAuth grants stay in the credentials domain under the
-  derived `mcp-client/` key, never on the wire or in the settings document.
+  row's `mcp-client/` key (persisted for new rows; legacy rows derive it
+  from the name), never on the wire or in the settings document.
   The settings document may contain `${credential:REF}` templates, never
   values.
 - Version identity: `package.json` == lock `packages[""]` == dated CHANGELOG
@@ -145,7 +171,7 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 
 `npm run check`, `node scripts/release-notes.mjs <version>`,
 `node scripts/verify-workflow-action-pins.mjs`, and
-`node scripts/verify-generation.mjs 0.2.3-alpha.2` (no `--pin`), then the live
+`node scripts/verify-generation.mjs 0.2.3-alpha.4` (no `--pin`), then the live
 smoke (`npm run test:smoke`) **once per declared support line** — there is
-exactly one, dsh `0.2.3-alpha.2` — with `DSH_ANCHOR_CLI` pointing at that line's
+exactly one, dsh `0.2.3-alpha.4` — with `DSH_ANCHOR_CLI` pointing at that line's
 CLI (the CI smoke job requires `DSH_SMOKE_ANCHORS`). Details: `docs/RELEASE.md`.

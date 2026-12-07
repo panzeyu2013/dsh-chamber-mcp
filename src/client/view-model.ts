@@ -8,7 +8,7 @@
  * maps are exhaustive switches with no default, so adding a wire phase (see
  * src/shared/wire.ts) breaks the build until a user-visible label and tone
  * exist. runtimeSnapshotsEqual is COMPILE-ENFORCED through three mapped-type
- * field tables: a new ServerRuntimeView field fails the build until a
+ * field tables: a new RuntimeServerView field fails the build until a
  * comparator is added (ViewFieldChecks), a new nested RuntimeAuthorizationView
  * field needs its own (AuthorizationFieldChecks), and the client-local action
  * session view has one too (SessionFieldChecks).
@@ -27,7 +27,6 @@ import type {
   RuntimeActionLane,
   RuntimeActionSessions,
   RuntimeActionSessionView,
-  RuntimeActionView,
   RuntimeActionErrorCode,
   RuntimeAuthorizationPhase,
   RuntimeAuthorizationReason,
@@ -36,7 +35,8 @@ import type {
   RuntimePhase,
   RuntimeSnapshot,
   ServerActionSessions,
-  ServerRuntimeView,
+  ProjectedActionView,
+  RuntimeServerView,
 } from './runtime.js'
 import type { SettingsKey } from './locales.js'
 import type { TextSeat } from './controller.js'
@@ -45,7 +45,7 @@ import type { TextSeat } from './controller.js'
 export function runtimeOf(
   runtime: RuntimeSnapshot | undefined,
   serverName: string,
-): ServerRuntimeView | undefined {
+): RuntimeServerView | undefined {
   if (runtime === undefined) return undefined
   return Object.hasOwn(runtime.servers, serverName) ? runtime.servers[serverName] : undefined
 }
@@ -133,6 +133,8 @@ const ACTION_ERROR_KEYS: Record<RuntimeActionErrorCode, SettingsKey> = {
   'oauth-failed': 'runtime.error.oauth-failed',
   'oauth-cleanup': 'runtime.error.oauth-cleanup',
   timeout: 'runtime.error.timeout',
+  // Additive lifecycle code: an action was queued and its definition changed.
+  stale: 'runtime.error.stale',
   internal: 'runtime.error.internal',
 }
 
@@ -145,6 +147,16 @@ export function runtimeErrorKey(code: string): SettingsKey | undefined {
   if (Object.hasOwn(RUNTIME_ERROR_KEYS, code)) return RUNTIME_ERROR_KEYS[code as RuntimeErrorCode]
   if (Object.hasOwn(ACTION_ERROR_KEYS, code)) return ACTION_ERROR_KEYS[code as RuntimeActionErrorCode]
   return undefined
+}
+
+/**
+ * Localized fixed text of one runtime/action code, or the caller's fallback
+ * copy when the code has no dictionary entry (unknown/future/client-minted).
+ * Never renders raw host prose.
+ */
+export function runtimeCodeText(t: TextSeat, code: string | undefined, fallback: SettingsKey): string {
+  const key = code === undefined ? undefined : runtimeErrorKey(code)
+  return key === undefined ? t(fallback) : t(key)
 }
 
 /** Localized text of one runtime error (fixed codes never carry remote text). */
@@ -243,12 +255,12 @@ export function needsAttention(state: RuntimePhase | undefined): boolean {
  * them while their teardown is unconfirmed (E7 "removed, cleanup pending").
  * Host array order is preserved by the snapshot map.
  */
-export function detachedRuntimeViews(snapshot: RuntimeSnapshot): readonly ServerRuntimeView[] {
+export function detachedRuntimeViews(snapshot: RuntimeSnapshot): readonly RuntimeServerView[] {
   return Object.values(snapshot.servers).filter((view) => view.configured === false)
 }
 
 type ViewFieldChecks = {
-  [K in keyof Required<ServerRuntimeView>]: (a: ServerRuntimeView, b: ServerRuntimeView) => boolean
+  [K in keyof Required<RuntimeServerView>]: (a: RuntimeServerView, b: RuntimeServerView) => boolean
 }
 
 /**
@@ -268,7 +280,7 @@ type AuthorizationFieldChecks = {
 
 /** Mapped comparator table for one additive action view (compile-enforced like the others). */
 type ActionFieldChecks = {
-  [K in keyof Required<RuntimeActionView>]: (a: RuntimeActionView, b: RuntimeActionView) => boolean
+  [K in keyof Required<ProjectedActionView>]: (a: ProjectedActionView, b: ProjectedActionView) => boolean
 }
 
 const ACTION_VIEW_FIELDS: ActionFieldChecks = {
@@ -285,8 +297,8 @@ const ACTION_VIEW_FIELDS: ActionFieldChecks = {
 
 /** Field-by-field equality of one (possibly absent) action view. */
 function actionViewsEqual(
-  a: RuntimeActionView | undefined,
-  b: RuntimeActionView | undefined,
+  a: ProjectedActionView | undefined,
+  b: ProjectedActionView | undefined,
 ): boolean {
   if (a === undefined || b === undefined) return a === b
   return (Object.keys(ACTION_VIEW_FIELDS) as Array<keyof ActionFieldChecks>)
@@ -295,8 +307,8 @@ function actionViewsEqual(
 
 /** Order-sensitive equality of a bounded action ring. */
 function actionListsEqual(
-  a: readonly RuntimeActionView[] | undefined,
-  b: readonly RuntimeActionView[] | undefined,
+  a: readonly ProjectedActionView[] | undefined,
+  b: readonly ProjectedActionView[] | undefined,
 ): boolean {
   if (a === undefined || b === undefined) return a === b
   if (a.length !== b.length) return false
@@ -413,7 +425,7 @@ const SERVER_VIEW_FIELDS: ViewFieldChecks = {
 }
 
 /** Field-by-field equality of one server's runtime view (every wire field). */
-function serverViewEqual(a: ServerRuntimeView, b: ServerRuntimeView): boolean {
+function serverViewEqual(a: RuntimeServerView, b: RuntimeServerView): boolean {
   return (Object.keys(SERVER_VIEW_FIELDS) as Array<keyof ViewFieldChecks>).every((field) => SERVER_VIEW_FIELDS[field](a, b))
 }
 

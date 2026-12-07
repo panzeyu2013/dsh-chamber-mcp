@@ -13,7 +13,7 @@
 
 import { useMemo, type ReactNode } from 'react'
 import { isEnabled, isServerDisabled, type McpScopeDoc, type ServerDef } from '../../shared/model.js'
-import type { RuntimePhase, RuntimeSnapshot, ServerRuntimeView } from '../runtime.js'
+import type { RuntimePhase, RuntimeServerView, RuntimeSnapshot } from '../runtime.js'
 import type { SectionT } from '../section.js'
 import type { WorkspaceItem, WorkspaceListStatus } from '../workspaces.js'
 import { EmptyState, StatusBadge } from '../components/ui.js'
@@ -84,7 +84,7 @@ function matchesFilter(
 }
 
 /** The tool-count label of one row: catalog tools for on-demand servers. */
-function toolCountLabel(t: SectionT, server: ServerDef, view: ServerRuntimeView): string | undefined {
+function toolCountLabel(t: SectionT, server: ServerDef, view: RuntimeServerView): string | undefined {
   if (view.toolCount <= 0) return undefined
   return server.toolLoading === 'on-demand'
     ? t('status.catalogTools', { count: view.toolCount })
@@ -92,7 +92,7 @@ function toolCountLabel(t: SectionT, server: ServerDef, view: ServerRuntimeView)
 }
 
 /** One retained (configured:false) runtime row, non-interactive. */
-function retainedRow(t: SectionT, view: ServerRuntimeView): ReactNode {
+function retainedRow(t: SectionT, view: RuntimeServerView): ReactNode {
   return (
     <li key={'retained:' + view.name} className={styles.serverRow} data-server-retained={view.name}>
       <div className={styles.serverRowButton} aria-disabled="true">

@@ -26,6 +26,7 @@ import type {
   RuntimeActionSessionView,
   RuntimeAuthorizeResult,
   RuntimeProbeOptions,
+  RuntimeRefreshOptions,
   RuntimeSnapshot,
   RuntimeTestResult,
   ServerActionSessions,
@@ -44,7 +45,7 @@ import { EMPTY_DRAFT, draftFromServer } from './draft.js'
 import {
   isServerInUse,
   orphanedRefsOf,
-  runtimeErrorText,
+  runtimeCodeText,
   runtimeOf,
   runtimeSnapshotsEqual,
   serversUsingRef,
@@ -89,7 +90,7 @@ export interface McpScopeSectionProps {
   unsetCredential: McpScopeFace['unsetCredential']
   /** Live runtime-status store (host routes over the Connection carrier). */
   useRuntime: SnapshotHook<RuntimeSnapshot>
-  refreshRuntime(options?: { silent?: boolean; server?: string; wait?: number }): Promise<void>
+  refreshRuntime(options?: RuntimeRefreshOptions): Promise<void>
   connectServer(serverName: string): Promise<unknown>
   disconnectServer(serverName: string): Promise<unknown>
   restartServer(serverName: string): Promise<unknown>
@@ -164,13 +165,16 @@ interface UncertainRetry {
 }
 
 /** Human text of one terminal session (fixed copy only, never upstream prose). */
-function sessionMessage(t: SectionT, session: RuntimeActionSessionView): string {
-  if (session.state === 'failed') return runtimeErrorText(t, { code: session.code ?? 'internal' })
+export function sessionMessage(t: SectionT, session: RuntimeActionSessionView): string {
+  // Fixed dictionary lookup only: unknown/client-minted codes degrade to the
+  // generic action-failure copy (never the status copy or raw host prose).
+  if (session.state === 'failed') {
+    return runtimeCodeText(t, session.code ?? 'internal', 'runtime.actionFailed')
+  }
   if (session.state === 'reconciled') {
-    if (session.hostState === 'failed' || session.code !== undefined) {
-      return runtimeErrorText(t, { code: session.code ?? 'internal' })
-    }
-    return t('runtime.actionSettled')
+    return session.hostState === 'failed' || session.code !== undefined
+      ? runtimeCodeText(t, session.code ?? 'internal', 'runtime.actionFailed')
+      : t('runtime.actionSettled')
   }
   let message = t('runtime.outcomeUnknown')
   if (session.likely === 'completed') message += ' ' + t('runtime.completedLikely')
@@ -320,9 +324,10 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     }
     return count
   }, [doc, runtime])
-  const staleRuntime =
-    (runtime.phase === 'error' || runtime.phase === 'unavailable') &&
-    Object.keys(runtime.servers).length > 0
+  // A failed pass always offers a visible Retry — including the EMPTY document
+  // and the Host tab, where no per-server row exists to hang a notice on and
+  // the silent poll would keep issuing zero requests against dead bases.
+  const staleRuntime = runtime.phase === 'error' || runtime.phase === 'unavailable'
 
   // Terminal sessions of the open server (the tools lane failure renders inside
   // the tools block, where the table lives). The store owns them, so a notice
@@ -1037,7 +1042,8 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
         void props.loadTools(serverName).catch(() => {})
         return
       case 'refresh':
-        void props.refreshRuntime({ server: serverName, silent: true }).catch(() => {})
+        // User-visible Retry: non-silent re-arms dead bases (see runtime.call).
+        void props.refreshRuntime({ server: serverName, silent: false }).catch(() => {})
         return
     }
   }
@@ -1390,7 +1396,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
             <button
               type="button"
               className={cx(styles.button, styles.buttonOutline)}
-              onClick={() => void props.refreshRuntime().catch(() => {})}
+              onClick={() => void props.refreshRuntime({ silent: false }).catch(() => {})}
             >
               {t('action.retry')}
             </button>
@@ -1496,7 +1502,8 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
                 server: server.serverName,
                 lane: 'refresh',
                 action: 'refresh',
-                run: () => props.refreshRuntime({ server: server.serverName, silent: true }),
+                // The action-row Refresh is user-initiated (non-silent).
+                run: () => props.refreshRuntime({ server: server.serverName, silent: false }),
               })
             }
             onLoadTools={() => props.loadTools(server.serverName)}

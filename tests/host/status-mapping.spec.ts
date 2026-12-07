@@ -11,7 +11,13 @@
 
 import { describe, expect, it } from 'vitest'
 import { type ManagerHandle } from '../../src/manager.js'
-import { TOOL_LIST_MAX, capToolList, classifyStatusError } from '../../src/status.js'
+import {
+  TOOL_LIST_MAX,
+  capToolList,
+  classifyStatusError,
+  projectStatus,
+  type StatusProjectionRecord,
+} from '../../src/status.js'
 import type { RuntimeStatusView, ServerRuntimeView } from '../../src/shared/wire.js'
 import { RECONNECT_DEFAULTS } from '../../src/shared/defaults.js'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -340,6 +346,43 @@ describe('status error classification', () => {
       await b.dispose()
     }
   }, 30_000)
+})
+
+describe('projection precedence (SF14)', () => {
+  const recordOf = (patch: Partial<StatusProjectionRecord> = {}): StatusProjectionRecord => ({
+    maxAttempts: 5,
+    cleanupFailure: false,
+    loadError: undefined,
+    seam: undefined,
+    status: undefined,
+    syncedAt: undefined,
+    captureCount: 0,
+    ...patch,
+  })
+  const base = {
+    serverName: 'fix',
+    oauthConfigured: false,
+    disabled: false,
+    configured: true,
+    manualStopped: true,
+    authorization: undefined,
+  }
+
+  it('keeps loadError and seam above the manual-stop phase', () => {
+    // A stopped row that still carries an activation failure projects failed{load}.
+    expect(projectStatus({ ...base, record: recordOf({ loadError: 'load' }) })).toMatchObject({
+      phase: 'failed',
+      error: { code: 'load' },
+    })
+    // The seam canary outranks the stop latch too and reports the upstream count.
+    expect(projectStatus({ ...base, record: recordOf({ seam: { captured: 2, reported: 1 } }) })).toMatchObject({
+      phase: 'failed',
+      toolCount: 1,
+      error: { code: 'seam' },
+    })
+    // Only a clean record projects the manual-stop latch.
+    expect(projectStatus({ ...base, record: recordOf() }).phase).toBe('stopped')
+  })
 })
 describe('tool-list modes and seam recovery', () => {
   it('reports the on-demand catalog mode with the offered count', async () => {

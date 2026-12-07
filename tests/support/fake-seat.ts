@@ -70,6 +70,11 @@ class FakeStatusHandle implements McpConnectionStatusHandle {
     return () => void this.listeners.delete(callback)
   }
 
+  /** This fake holds no definition registry of its own. */
+  registers(): boolean {
+    return false
+  }
+
   /** Publish one status transition to the manager's observer. */
   update(next: McpConnectionStatus): void {
     this.status = next
@@ -242,6 +247,9 @@ export class FakeSeat implements ServerSeat {
   disposeSeatCalls = 0
   private captureState: CaptureSnapshot = { tools: new Map(), sections: [], resources: new Map(), truncated: false, version: 0 }
   private closed = false
+  /** Production-seat semantics: ONE active instance slot + its cached disposal. */
+  private activeInstance: FakeInstance | undefined
+  private instanceDisposal: Promise<McpCloseResult | undefined> | undefined
 
   constructor(
     serverName: string,
@@ -296,6 +304,8 @@ export class FakeSeat implements ServerSeat {
       this.options.disposeGate,
     )
     this.instances.push(instance)
+    this.activeInstance = instance
+    this.instanceDisposal = undefined
     // Immediate settlement for suites that drive the manager without a
     // test-owned ready deferred (every OAuth manager integration test).
     if (this.options.readyError !== undefined) instance.rejectReady(this.options.readyError)
@@ -312,8 +322,13 @@ export class FakeSeat implements ServerSeat {
     return this.instances.at(-1)
   }
 
-  async stopInstance(): Promise<McpCloseResult | undefined> {
-    return this.instance?.dispose()
+  /** Mirror src/server-fiber.ts: clear the slot, cache the ONE disposal promise. */
+  stopInstance(): Promise<McpCloseResult | undefined> {
+    const current = this.activeInstance
+    if (current === undefined) return this.instanceDisposal ?? Promise.resolve(undefined)
+    this.activeInstance = undefined
+    this.instanceDisposal = current.dispose()
+    return this.instanceDisposal
   }
 
   authorization(config: StreamableHttpConfig & { oauth: McpOAuthConfig }, changed: () => void): McpOAuthAuthorization {
@@ -343,14 +358,14 @@ export class FakeSeat implements ServerSeat {
     return this.options.probeResult ?? { ok: true, toolNames: [], truncated: false, durationMs: 1, closeConfirmed: true }
   }
 
-  async disposeSeat(): Promise<void> {
+  async disposeSeat(): Promise<McpCloseResult | undefined> {
     this.disposeSeatCalls += 1
     // Fault injection: the seat fiber teardown may wedge (cordis disposers are
     // awaited one by one upstream; the manager must bound it).
     if (this.options.seatDisposeGate !== undefined) await this.options.seatDisposeGate
     this.closed = true
     ;(this.fiber as unknown as { uid: number | null }).uid = null
-    if (this.instance !== undefined && !this.instance.disposed) await this.instance.dispose()
+    return await this.stopInstance()
   }
 
   get alive(): boolean {

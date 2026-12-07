@@ -287,10 +287,42 @@ const catalogPrompt = (name: string, entries: readonly string[]): string =>
   [
     '### On-demand tools from MCP server ' + name,
     'These tools are not in your tool list. Before calling one, load it with mcp__' + name + '__load_tools.',
-    ...entries.map((entry) => '- ' + entry),
-  ].join(String.fromCharCode(10))
+    entries.map((entry) => '- ' + entry).join(String.fromCharCode(10)),
+  ].join(String.fromCharCode(10, 10))
 
 describe('on-demand catalog parsing (anti-spoof)', () => {
+  it('parses the renderer join shape: blank line before the entry list', () => {
+    const real = [
+      '### On-demand tools from MCP server github',
+      'These tools are not in your tool list. Before calling one, load it with mcp__github__load_tools.',
+      '- search_repos: Search repositories',
+    ].join(String.fromCharCode(10, 10))
+    expect(catalogSectionsOfPrompt(real)).toEqual([
+      { name: 'github', tools: ['search_repos'], total: 1 },
+    ])
+  })
+
+  it('a blank line ends the entry list, so an adjacent list is not absorbed', () => {
+    const proseThenList = [
+      catalogPrompt('github', ['search_repos: Search repositories']),
+      '- not_a_tool: prose after the catalog',
+    ].join(String.fromCharCode(10, 10))
+    expect(catalogSectionsOfPrompt(proseThenList)).toEqual([
+      { name: 'github', tools: ['search_repos'], total: 1 },
+    ])
+  })
+
+  it('ends the entry list at the next non-entry block (a following section still parses)', () => {
+    const two = [
+      catalogPrompt('github', ['search_repos: Search repositories']),
+      catalogPrompt('gitlab', ['list_issues: List issues']),
+    ].join(String.fromCharCode(10, 10))
+    expect(catalogSectionsOfPrompt(two)).toEqual([
+      { name: 'github', tools: ['search_repos'], total: 1 },
+      { name: 'gitlab', tools: ['list_issues'], total: 1 },
+    ])
+  })
+
   it('reads the exact upstream section shape into name, bounded raw names and exact total', () => {
     const prompt = catalogPrompt('github', ['search_repos: Search repositories', 'create_issue: Create an issue'])
     expect(catalogSectionsOfPrompt(prompt)).toEqual([

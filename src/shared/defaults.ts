@@ -29,8 +29,21 @@ export const CREDENTIAL_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 /** HTTP field-name (token) contract per RFC 9110 tchar. */
 export const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 
-/** OAuth credential-record key grammar (browser-safe mirror; host re-validates). */
+/**
+ * Upstream mcp-client credential-record KEY grammar (browser-safe mirror). This
+ * is the document's ROW-LEVEL syntax only; the plugin NAMESPACE
+ * ({@link PLUGIN_CREDENTIAL_KEY_PATTERN}) and cross-row uniqueness are
+ * fail-closed HOST rules (adapter/sign-out/manager), so an old foreign or
+ * duplicate row never blocks the document write that migrates/removes it.
+ */
 export const OAUTH_CREDENTIAL_KEY_PATTERN = /^mcp-client\/[a-z][a-z0-9-]*$/
+/**
+ * The plugin's OWN credential-record namespace. An explicit key outside it
+ * could name another mcp-client consumer's record, so the HOST adapter,
+ * manager mount guard and sign-out paths refuse it (the legacy derived key and
+ * new minted keys both match). The document layer stays grammar-only.
+ */
+export const PLUGIN_CREDENTIAL_KEY_PATTERN = /^mcp-client\/mcp-scope-[a-z0-9]+(?:-[a-z0-9]+)*$/
 
 /**
  * Control characters that must never reach a child env, an HTTP header, a

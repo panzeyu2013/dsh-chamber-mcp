@@ -45,7 +45,6 @@ import {
   templateOccurrencesIn,
   templatedValuesOf,
   templatesAreExpanded,
-  transportExtrasOf,
   type ServerDef,
   type ServerHeaderRow,
   type StdioServerDef,
@@ -486,6 +485,11 @@ function validateOAuth(
   }
   const credentialKey = oauth.credentialKey
   if (credentialKey !== undefined) {
+    // ROW-LEVEL grammar only. The plugin NAMESPACE and cross-row uniqueness are
+    // host fail-closed rules (host-config/oauth-authorization/manager), not
+    // document errors: a document containing an old foreign key (or a duplicate)
+    // must stay editable so the UI can migrate/remove rows instead of locking
+    // every write behind `invalid`.
     if (typeof credentialKey !== 'string' || !OAUTH_CREDENTIAL_KEY_PATTERN.test(credentialKey)) {
       errors.push('server "' + serverName + '": oauth.credentialKey must match ' + OAUTH_CREDENTIAL_KEY_PATTERN)
     }

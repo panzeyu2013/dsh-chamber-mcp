@@ -247,7 +247,7 @@ describe('applier fan-out and on-demand admission', () => {
       for (const name of [TOOL_A, LOADER, LOADED]) {
         expect(h.ctx.tools.get(name), name + ' must never be global').toBeUndefined()
       }
-      expect(h.ctx.tools.schemas().some((schema) => schema.name.startsWith('mcp__files__'))).toBe(false)
+      expect(h.ctx.tools.getAll().some((schema) => schema.name.startsWith('mcp__files__'))).toBe(false)
     } finally {
       h.cleanup()
     }

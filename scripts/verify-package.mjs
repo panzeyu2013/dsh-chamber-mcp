@@ -25,6 +25,7 @@ import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { iconProblems } from './icon-check.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
@@ -158,25 +159,14 @@ if (!existsSync(iconFile)) throw new Error('tarball missing icon.svg')
 const iconBytes = readFileSync(iconFile)
 if (iconBytes.length > 256 * 1024) throw new Error(`icon.svg exceeds 256 KiB (${iconBytes.length} bytes)`)
 const iconText = iconBytes.toString('utf8').trimStart()
-if (!/^<svg[\s>]/.test(iconText)) throw new Error('icon.svg must begin with the <svg> root element')
-const svgOpen = (iconText.match(/<svg\b/g) ?? []).length
-const svgClose = (iconText.match(/<\/svg>/g) ?? []).length
-if (svgOpen !== 1 || svgClose !== 1 || !/^<svg\b[^>]*>[\s\S]*<\/svg>\s*$/.test(iconText)) {
-  throw new Error('icon.svg must be one well-formed <svg> root with no trailing content')
+// The contract (comments stripped BEFORE every match, strict well-formedness,
+// root-first, plug-mark element/path set) lives in scripts/icon-check.mjs so it
+// is mutation-tested without npm pack.
+const iconIssues = iconProblems(iconText)
+if (iconIssues.length > 0) {
+  throw new Error('icon.svg failed the app-boot icon contract:\n  - ' + iconIssues.join('\n  - '))
 }
-if (!/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/.test(iconText)) {
-  throw new Error('icon.svg is missing the SVG xmlns attribute — an <img> load would fail and fall back to the default artwork')
-}
-if (!/viewBox="0 0 24 24"/.test(iconText)) throw new Error('icon.svg viewBox must stay on the shared 24-unit canvas')
-const iconPaths = [...iconText.matchAll(/<path d="([^"]+)"/g)].map((m) => m[1])
-const plugPaths = ['M12 22v-5', 'M9 8V2', 'M15 8V2', 'M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z']
-if (iconPaths.join('|') !== plugPaths.join('|')) {
-  throw new Error('icon.svg paths drifted from the plugin plug mark in src/client/tool-card/icon.tsx')
-}
-if (/<script|<style|<image|<foreignObject/i.test(iconText)) {
-  throw new Error('icon.svg must stay self-contained (no script/style/image/foreignObject)')
-}
-console.log(`package icon OK (${iconBytes.length} bytes, ${iconPaths.length} paths)`)
+console.log(`package icon OK (${iconBytes.length} bytes)`)
 const consumerDir = join(scratch, 'consumer')
 const consumer = join(consumerDir, 'consumer.ts')
 writeFileSync(consumer, `// Consumer-surface typecheck against the packed artifact.

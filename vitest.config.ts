@@ -8,6 +8,7 @@ export default defineConfig({
     // let independent files run concurrently; the heavy server/manager groups
     // are split into separate files so they actually occupy separate workers.
     pool: 'forks',
+    setupFiles: ['./tests/support/setup.ts'],
     fileParallelism: true,
     testTimeout: 30_000,
     hookTimeout: 30_000,

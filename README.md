@@ -33,7 +33,7 @@ Web 组合（`dsh-web-app`）自 0.2.2-rc.2 起还挂载官方的 `@deepseek-ai/
 | **MCP 专用转录行** | 调用渲染为插件通过 keyed `tool.call.toolview` 槽注册的 MCP 行：插头标记、`server · tool` 标题、传输标签、运行/成功/失败/中断状态，可展开参数与结果——而不是官方通用卡片 |
 | **官方连接层** | 连接、`${credential:…}` 模板、500ms→30s 退避重连、`tools/list_changed` 世代切换、`instructions` 提示段与 `mcpResources` provider **全部由挂载的官方 `McpClientHost` 实例执行**；本插件只做只捕获 façade 与按 agent 回放，命名/结果/图像映射不再自己实现 |
 | **按需工具加载** | 每台服务器可选 `toolLoading: on-demand`：模型工具表里只出现加载器 `mcp__<serverName>__load_tools`，目录（catalog）由官方实例渲染；工具被加载时才进入该 agent 的 scope（仍受工作区闸门与子代理 `toolFilter` 约束，可撤销），大服务器不再一次性占满工具表 |
-| **OAuth 浏览器授权** | HTTP 服务器可启用官方浏览器授权流程（OAuth O2）：PKCE/DCR/回调由官方 flow 负责，授权记录存凭据域、key 由服务器名派生且界面不显示；详情页提供授权/取消授权/退出登录、五种授权原因提示与可复制的授权链接。仅在本声明线可用，且需要浏览器能直达宿主 origin |
+| **OAuth 浏览器授权** | HTTP 服务器可启用官方浏览器授权流程（OAuth O2）：PKCE/DCR/回调由官方 flow 负责，授权记录存凭据域，key 持久化在行内（旧行按服务器名派生）且界面不显示；详情页提供授权/取消授权/退出登录、五种授权原因提示与可复制的授权链接。仅在本声明线可用，且需要浏览器能直达宿主 origin |
 | **手改与 UI 分工清晰** | UI 写入 = 实时、叶子级 YAML diff（注释/锚点/格式保留）；手改补丁行 = 下次启动生效，loader 先校验再运行 |
 
 ## 30 秒上手
@@ -92,7 +92,7 @@ dsh plugin --profile web add file:./.smoke/dsh-chamber-mcp-<version>.tgz
 ```
 
 - **服务器身份** = `serverName`；`overrides` 的值必须恰好是 `true`；跨字段唯一性（重名服务器 / 重复 env 键 / 重复请求头名）由编辑器在写入前拦截，schema 只管形状与命名契约。
-- **连接/工具加载字段**：服务器行还支持 `startupTimeoutMs`、`closeTimeoutMs`、`toolCallTimeoutMs`（旧 `timeoutMs` 仅读兼容）与 `toolLoading: eager / on-demand`；http 行有 `oauth` 块（`clientId`/`scope` 可选，`credentialKey` 一般由插件派生、无需手写）。`reconnect` 是导入透传（schema 保存它、挂载的官方 host 在连接时解析，编辑器不暴露）；`maxInstructionBytes`、`catalogDescriptionMaxLength`、`failOnStartupError` 与 `expandTemplates` 不在 schema 声明，但 schemastery 保留未知键、normalizer 保留已知字段，供手改文档存活；编辑器导入会提示并剥离——不是透传。
+- **连接/工具加载字段**：服务器行还支持 `startupTimeoutMs`、`closeTimeoutMs`、`toolCallTimeoutMs`（旧 `timeoutMs` 仅读兼容）与 `toolLoading: eager / on-demand`；http 行有 `oauth` 块（`clientId`/`scope` 可选，`credentialKey` 由插件持久化且只能落在本插件的 `mcp-client/mcp-scope-*` 命名空间（旧行按名派生），无需手写）。`reconnect` 是导入透传（schema 保存它、挂载的官方 host 在连接时解析，编辑器不暴露）；`maxInstructionBytes`、`catalogDescriptionMaxLength`、`failOnStartupError` 与 `expandTemplates` 不在 schema 声明，但 schemastery 保留未知键、normalizer 保留已知字段，供手改文档存活；编辑器导入会提示并剥离——不是透传。
 - **凭据值**只在凭据域（默认 `$DSH_HOME/.credentials.yaml`）；设置文档只存 `${credential:REF}` 模板字符串，连接时由官方实例解析，值从不持久化回文档。
 - 旧 `settings.yaml` 的 `mcp-scope:` 段由 loader 在首次启动时导入一次（导入后文件改名 `settings.yaml.imported`）——这是上游 loader 的旧配置迁移，与本插件的代际支持无关。
 - 手改若破坏 schema，该 entry 启动时**不激活**：日志点名错误，设置分区显示不可用（没有就地修复表单）。
@@ -101,13 +101,17 @@ dsh plugin --profile web add file:./.smoke/dsh-chamber-mcp-<version>.tgz
 
 | | 版本 |
 | --- | --- |
-| 编译期锚点 / dev 固定 | dsh **0.2.3-alpha.2**（cordis **4.2.0-alpha.1**、`cordis-plugin-loader` **1.2.0-alpha.1**、schemastery **~3.20.0-alpha.1**） |
-| 唯一声明线（peer 范围） | `^0.2.3-alpha.2`；cordis `~4.2.0-alpha.1`（`dsh-mcp-client` 是必需 peer） |
-| 实机验证锚点 | 只有这条线：`DSH_ANCHOR_CLI` / CI 的 `DSH_SMOKE_ANCHORS` 必须指向 **0.2.3-alpha.2** 的 CLI（每条声明线一次 M0/M1） |
+| 编译期锚点 / dev 固定 | dsh **0.2.3-alpha.4**（cordis **4.2.0-alpha.3**、`cordis-plugin-loader` **1.2.0-alpha.3**、schemastery **~3.20.0-alpha.3**） |
+| 唯一声明线（peer 范围） | `^0.2.3-alpha.4`；cordis `~4.2.0-alpha.3`（`dsh-mcp-client` 是必需 peer） |
+| 实机验证锚点 | 只有这条线：`DSH_ANCHOR_CLI` / CI 的 `DSH_SMOKE_ANCHORS` 必须指向 **0.2.3-alpha.4** 的 CLI（每条声明线一次 M0/M1） |
 
-**单线支持窗口。** 0.2.8 线只声明**一条**支持线 `^0.2.3-alpha.2`：编译锚点、dev 固定、CI 守卫与实机 smoke 都只对这条线。上一代的多线窗口已经结束——**0.2.5 冻结为旧线末版**（0.2.0/0.2.1/0.2.2 不再声明，也不再编译验证或实机验证）。本仓库不为旧代际保留兼容或 shim：0.2.3-alpha.2 移除了 `ctx.root` 属性，源码三处直接改成 `ctx[Context.root]`（没有 feature-detect 回退）；宿主版本不在 peer 范围内时，运行时的插件兼容预检会在加载前拒绝该行，需先升级 dsh。2026-12-04 的 0.2.8 门禁：`npm run check` 绿（46 个 spec 文件 / 947 个测试，覆盖率 statements/lines 93.15%、branches 86.31–86.32%（逐次运行漂移，85% 阈值才是契约）、functions 89.90%，含打包校验；`.scratch/exec/0.2.8/check.log`）、`verify-generation 0.2.3-alpha.2` PASS（同代际无需 `--pin`；`.scratch/exec/0.2.8/verify-gen.log`）、alpha.2 M0 实机 smoke PASS（安装/启动、设置写入 → volatile 提交 → reconcile → 连接、重启后路由仍列出工具；按工作区注入本身由真实挂载 seam 测试与 applier 集成套件断言；`.scratch/exec/0.2.8/smoke.log`）。真实浏览器验收：18/18 行为检查记录于 2026-12-03 的合并前 0.2.8 字节（`tgz 44af3924…`、`lib/client.js 110c6c5b…`；重启 57ms、Connecting→Connected 1.04s、模拟 504 761ms、`error.saveUnknown` en/zh）；合并未触碰 host/wire/locale 代码，行为结果按 maintainer waiver 沿用，改动面在合并后字节上复验（卡片与详情 36px、插件行 30px、浅/深、无 `[data-package-meta-error]`；证据 `.scratch/browser-pass/`、`.scratch/verify/browser/report.md` 与 `.scratch/browser-pass-0.2.8/`）。tag/push/publish 仍由 maintainer 执行。
+**单线支持窗口。** 0.2.9 线只声明**一条**支持线 `^0.2.3-alpha.4`（编译锚点、dev 固定、CI 守卫与实机 smoke 同线，CI 还断言 anchor 版本恰为 0.2.3-alpha.4）；**0.2.5** 是旧线末版，不保留旧代际兼容。
 
-**0.2.8 增加运行时动作 liveness（客户端预算/ActionSession、宿主 per-server lane 与 seam 预算、动作 journal + additive wire）并补上插件包图标（`icon.svg` + Lucide `plug` ISC 署名）、verify-package 的图标/lock 版本契约与 M0 图标断言；0.2.7 增加了官方平面只读台账（Host MCP tab）、状态长轮询、禁用服务器 test/probe、probe 耗时/服务器身份，以及 host 日志脱敏。** Host tab 只读展示官方 `dsh-mcp-manager` 的 fleet（`RuntimeStatusView.host`，最多 200 行），不带任何测试/重启/授权按钮；**其余与上游的差异均为功能定位差异**（workspace 门控、只读官方平面、token-free wire、无全局/ACP/register、公开 API、bounded safety caps、本地长轮询）；官方 `watch` 只作为长轮询唤醒源，Test options 提供 fresh probe 复选框，隐藏的 `maxSyncTools` 可调捕获上限；web-app 全局管理仍由官方 `dsh-mcp-manager` 负责；ACP 是官方 per-session 平面；headless/CLI **没有**官方 MCP manager，本插件的 headless host half 也不提供管理 UI。测试全局禁用的服务器现在可用（官方 probe 语义），探测后会释放临时 seat；OAuth 行/进行中的授权不会被探测中断。
+**0.2.9 门禁（2026-12-07）。** `npm ci`、`npm run check` 55 files / 1096 tests、coverage 93.36/87.18–87.21/89.89、`verify:package` PASS（70 entries/determinism 65）、`verify-generation` PASS、`verify-workflow-action-pins` PASS（`.scratch/exec/release-0.2.9-check.log`、`alpha4-npm-ci.log`、`release-0.2.9-verify-gen.log`、`release-0.2.9-pins.log`）；alpha.4 live smoke PASS（`.scratch/exec/release-0.2.9-smoke3.log`；M1 `R3-live-capture: not-captured` 为已知 headless 限制）；真实浏览器未重跑，stable tag 前需 pass 或 explicit maintainer waiver。
+
+**历史门禁与浏览器验收。** 0.2.8 门禁 46 files / 947 tests、coverage 93.15/86.31–86.32/89.90；浏览器 18/18 为 0.2.8 分支的 recorded claim + maintainer waiver（原始日志仍在 `.scratch/browser-pass/evidence/run.log`；0.2.9 树未重跑）。证据与 known limitations 见 `docs/acceptance.md` §Gate evidence 与 §Known limitations。
+
+**0.2.9 完成 post-0.2.8 生命周期修复轮与发布门禁加固（cleanup 两类恢复、OAuth owner/sign-out 有界与可恢复、重复 key host fail-closed、action 固定码收敛、CI anchor 精确 pin）；0.2.8 增加运行时动作 liveness（客户端预算/ActionSession、宿主 per-server lane 与 seam 预算、动作 journal + additive wire）并补上插件包图标（`icon.svg` + Lucide `plug` ISC 署名）、verify-package 的图标/lock 版本契约与 M0 图标断言；0.2.7 增加了官方平面只读台账（Host MCP tab）、状态长轮询、禁用服务器 test/probe、probe 耗时/服务器身份，以及 host 日志脱敏。** Host tab 只读展示官方 `dsh-mcp-manager` 的 fleet（`RuntimeStatusView.host`，最多 200 行），不带任何测试/重启/授权按钮；**其余与上游的差异均为功能定位差异**（workspace 门控、只读官方平面、token-free wire、无全局/ACP/register、公开 API、bounded safety caps、本地长轮询）；官方 `watch` 只作为长轮询唤醒源，Test options 提供 fresh probe 复选框，隐藏的 `maxSyncTools` 可调捕获上限；web-app 全局管理仍由官方 `dsh-mcp-manager` 负责；ACP 是官方 per-session 平面；headless/CLI **没有**官方 MCP manager，本插件的 headless host half 也不提供管理 UI。测试全局禁用的服务器现在可用（官方 probe 语义），探测后会释放临时 seat；OAuth 行/进行中的授权不会被探测中断。
 
 **0.2.6 是 0.2.6 线的首个正式版，也是架构 A 的落地版。** 连接层退役进官方 `McpClientHost` 实例（每台服务器一个隔离 seat fiber + 四个只捕获 façade + applier 独占 fan-out），新增按需工具加载与 OAuth 浏览器授权；客户端增加官方 `settings.section.icon` 图标位、OAuth 面板、目录提示与「加载工具」转录行。完整行为变化清单与已延迟项见 `docs/design.md` §5(g)，已知限制见 `docs/acceptance.md`。
 
@@ -123,7 +127,7 @@ dsh plugin --profile web add file:./.smoke/dsh-chamber-mcp-<version>.tgz
 | 服务器显示「名称冲突」 | 同一个 `serverName` 也配在官方 manager 平面：两层只能留一处，本插件报 `failed{conflict}` 且不启动 |
 | 授权页打不开 / 回调失败 | OAuth 回调要求浏览器能直达宿主 origin（HTTPS 或回环 HTTP）；反向代理后通常无法完成；另确认组合挂载了 `authorization` + `webServer`，否则动作返回 `oauth-unavailable` |
 | 状态一直是「等待授权」 | 点「授权」完成浏览器流程；授权记录提交事件会自动刷新状态，也可「退出登录」后重试 |
-| 掉线后显示「清理未完成」 | 上一次连接未能确认关闭：该服务器会阻止重挂载，直到插件或 Host 重启（这是清理守卫，不是配置错误） |
+| 掉线后显示「清理未完成」 | 清理守卫（不是配置错误）：上一次连接未能确认关闭，或拆除超过快照预算。前者只有 **Host 进程**重启能恢复；后者在定义已变更且所有被弃置的拆除确认静默后释放。插件 fiber 重载**不会**清除这个闩锁 |
 | 密钥输入框保存后看着是空的 | 设计如此：值只写。徽标只显示 *已配置 / 未配置 / 状态未知* |
 | 想临时关掉插件又不卸载 | 用 `dsh web --patch <file>` 覆盖该行：`- id: mcp-scope` 下写 `disabled: true` |
 
@@ -141,7 +145,7 @@ dsh plugin --profile web remove dsh-chamber-mcp   # 之后重启实例
 | --- | --- |
 | [`docs/README.en.md`](docs/README.en.md) | 本 README 的英文版 |
 | [`docs/design.md`](docs/design.md) | 架构：宿主/浏览器两半、官方实例挂载 + 按工作区注入模型、设置文档、启动时序、OAuth O2、wire 词汇、行为变化账本、UI 布局参考 |
-| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E15 / C1–C6）、线路已知限制与 0.2.7/0.2.8 门禁证据 |
+| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E15 / C1–C6）、线路已知限制与 0.2.7–0.2.9 门禁证据 |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 发布与 CI 运行手册 |
 
 ## License

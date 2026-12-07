@@ -41,6 +41,7 @@ import type { HostLogger } from './log.js'
 import { SERVER_NAME_PATTERN } from './shared/model.js'
 import {
   MCP_SCOPE_ACTION_PATH,
+  RUNTIME_ACTION_KINDS,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
   type RuntimeActionKind,
@@ -126,16 +127,8 @@ function withReplyDeadline<T>(work: Promise<T>, budgetMs: number): Promise<T | t
   })
 }
 
-/** The seven frozen action kinds accepted by the action route. */
-const ACTION_KINDS = new Set<string>([
-  'connect',
-  'disconnect',
-  'restart',
-  'test',
-  'authorize',
-  'cancel-authorization',
-  'sign-out',
-])
+/** The seven frozen action kinds accepted by the action route (wire table). */
+const ACTION_KINDS: ReadonlySet<string> = new Set(Object.keys(RUNTIME_ACTION_KINDS))
 
 /** Business failure of a server-name field outside the contract. */
 const badServerName = (): Response => failure('bad-request', SERVER_NAME_ERROR_MESSAGE, 400)
@@ -152,6 +145,10 @@ function statusOf(code: RuntimeActionErrorCode): number {
     case 'disabled':
       return 409
     case 'conflict':
+      return 409
+    // The queued action's bound definition changed: retryable with a fresh id,
+    // never the same-name conflict copy.
+    case 'stale':
       return 409
     case 'cleanup':
       return 409
@@ -220,6 +217,11 @@ async function readActionBody(request: Request): Promise<RuntimeActionRequest | 
   }
   if (body.attemptId !== undefined && !isAttemptId(body.attemptId)) {
     return failure('bad-request', ATTEMPT_ID_ERROR_MESSAGE, 400)
+  }
+  if (body.actionId !== undefined && body.actionId.startsWith('host-')) {
+    // Host-minted ids live in their own namespace; a client-supplied `host-N`
+    // could otherwise join/replay an unrelated action.
+    return failure('bad-request', 'actionId prefix "host-" is reserved', 400)
   }
   if (action === 'cancel-authorization' && body.attemptId === undefined) {
     return failure('bad-request', 'cancel-authorization requires an attemptId', 400)

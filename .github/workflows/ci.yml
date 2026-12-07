@@ -42,7 +42,7 @@ jobs:
 
       - name: Install dependencies
         # No --legacy-peer-deps: every @deepseek-ai devDep is pinned to the
-        # SAME resolved generation (0.2.3-alpha.2), so the peer graph is
+        # SAME resolved generation (0.2.3-alpha.4), so the peer graph is
         # internally consistent and npm resolves it unaided. The plugin
         # declares ONE support line; a pin that reopens a conflict fails here
         # loudly — fix the pins, not the flag.
@@ -83,7 +83,7 @@ jobs:
         if: always()
 
   # Declared support window = ONE line: the dev tree's own generation
-  # (dsh 0.2.3-alpha.2). There is deliberately no cross-line compat matrix:
+  # (dsh 0.2.3-alpha.4). There is deliberately no cross-line compat matrix:
   # the plugin does not maintain legacy-generation compatibility. A future
   # generation move re-pins this single line here and in package.json.
 
@@ -110,11 +110,14 @@ jobs:
       - name: Build & pack
         run: npm run build && mkdir -p .smoke && npm run pack:tgz
 
-      # ONE declared line (dsh 0.2.3-alpha.2). DSH_SMOKE_ANCHORS is a REQUIRED
+      # ONE declared line (dsh 0.2.3-alpha.4). DSH_SMOKE_ANCHORS is a REQUIRED
       # comma-separated list of anchor CLI paths for that line (repository
       # variable); an empty value fails the job instead of silently falling
-      # back to an out-of-range chamber anchor. The driver refuses an anchor
-      # outside the declared peer range; each run gets its own ports.
+      # back to an out-of-range chamber anchor. The driver accepts any CLI
+      # satisfying the declared peer RANGE, so this job also asserts each
+      # anchor's installed @deepseek-ai/dsh version is EXACTLY 0.2.3-alpha.4 (an
+      # older alpha.3 or a newer alpha.5 is not the declared line); each run
+      # gets its own ports.
       - name: Run M0/M1 live smoke (declared line)
         env:
           DSH_SMOKE_ANCHORS: ${{ vars.DSH_SMOKE_ANCHORS }}
@@ -122,7 +125,7 @@ jobs:
           set -euo pipefail
           anchors="${DSH_SMOKE_ANCHORS:-}"
           if [ -z "$anchors" ]; then
-            echo "::error::DSH_SMOKE_ANCHORS must name a 0.2.3-alpha.2 CLI (the declared line); the driver's default anchor is out of range."
+            echo "::error::DSH_SMOKE_ANCHORS must name a 0.2.3-alpha.4 CLI (the declared line); the driver's default anchor is not guaranteed to be the exact line."
             exit 1
           fi
           IFS=',' read -r -a list <<< "$anchors"
@@ -130,8 +133,13 @@ jobs:
           for cli in "${list[@]}"; do
             cli="${cli//[[:space:]]/}"
             [ -n "$cli" ] || continue
+            anchor_version=$(node -e "const p=require('node:path');const pkg=require(p.resolve(process.argv[1],'..','..','package.json'));process.stdout.write(pkg.version)" "$cli" 2>/dev/null || true)
+            if [ "$anchor_version" != "0.2.3-alpha.4" ]; then
+              echo "::error::anchor $cli resolves to '${anchor_version:-unreadable}', not the declared 0.2.3-alpha.4"
+              exit 1
+            fi
             i=$((i + 1))
-            echo "=== live smoke run $i: $cli ==="
+            echo "=== live smoke run $i: $cli (dsh $anchor_version) ==="
             DSH_ANCHOR_CLI="$cli" DSH_SMOKE_PORT_M0=$((32140 + i * 10)) DSH_SMOKE_PORT_M1=$((32145 + i * 10)) npm run test:smoke
           done
           # Separators-only lists must not walk through with zero runs.

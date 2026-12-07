@@ -33,14 +33,14 @@ self-hosted live-smoke lane is reachable.
 6. Artifact upload of the tarball.
 
 A **live smoke job** (M0/M1 against a real instance of the declared line —
-currently dsh 0.2.3-alpha.2) is available as `workflow_dispatch` on a
+currently dsh 0.2.3-alpha.4) is available as `workflow_dispatch` on a
 self-hosted runner tagged `dsh-smoke` (see §Smoke). `DSH_SMOKE_ANCHORS` is a
 REQUIRED repository variable for that job: a comma-separated list of anchor CLI
 paths inside the declared peer range. An empty value fails the job; the
 driver's built-in default anchor is the chamber gateway CLI (currently
-0.2.3-alpha.3, which DOES satisfy `^0.2.3-alpha.2`), so the range gate alone no
-longer excludes it: the declared-line run must name the alpha.2 CLI explicitly
-and the transcript must record `dsh@0.2.3-alpha.2`. The job never
+0.2.3-alpha.3, which does NOT satisfy `^0.2.3-alpha.4`), so the range gate alone no
+longer excludes it: the declared-line run must name the alpha.4 CLI explicitly
+and the transcript must record `dsh@0.2.3-alpha.4`. The job never
 runs on ordinary runners. There is deliberately **no cross-line `compat`
 matrix**: the plugin declares ONE support line and the dev pin, the CI
 typecheck and the smoke all name it.
@@ -93,19 +93,19 @@ npm install --package-lock-only --no-audit --no-fund
 #     framework pins. Any other generation means auditing a new line (see
 #     §Auditing a new upstream line, trap 6) and then needs that line's three
 #     framework pins; the install stays exact.
-node scripts/verify-generation.mjs 0.2.3-alpha.2   # must end with PASS
+node scripts/verify-generation.mjs 0.2.3-alpha.4   # must end with PASS
 
 # 2. release mechanics
 node scripts/release-notes.mjs "$(node -p "require('./package.json').version")"   # notes compose
 node scripts/verify-workflow-action-pins.mjs                                      # pins + release structure
 
 # 3. live smoke on the smoke machine — ONE run per declared line, and the
-#    window is exactly one line: dsh 0.2.3-alpha.2. The peer range IS the
+#    window is exactly one line: dsh 0.2.3-alpha.4. The peer range IS the
 #    support window, so a declared line without a run is an unverified claim;
 #    the driver itself gates on the declared range and names an anchor outside
 #    it. Install the anchor in a scratch directory, then point at its CLI:
-#      npm install --prefix <scratch>/dsh@0.2.3-alpha.2 @deepseek-ai/dsh@0.2.3-alpha.2
-export DSH_ANCHOR_CLI=<scratch>/dsh@0.2.3-alpha.2/node_modules/@deepseek-ai/dsh/lib/bin.js
+#      npm install --prefix <scratch>/dsh@0.2.3-alpha.4 @deepseek-ai/dsh@0.2.3-alpha.4
+export DSH_ANCHOR_CLI=<scratch>/dsh@0.2.3-alpha.4/node_modules/@deepseek-ai/dsh/lib/bin.js
 npm run test:smoke
 #    In CI the same run is the workflow_dispatch smoke job; it REQUIRES
 #    DSH_SMOKE_ANCHORS (comma-separated CLI paths of the declared line) and
@@ -132,7 +132,7 @@ npm run test:smoke
 #         idle timeout is the residual risk recorded in acceptance.md).
 #     0.2.7 ships with the pass RECORDED (2026-11-29: scripted Chromium 131 over
 #     CDP against a scratch 0.2.3-alpha.2 instance running the packed 0.2.7;
-#     evidence .scratch/browser-pass/report.md and shots/15-host-tab-final.png).
+#     the raw 2026-11-29 log was later overwritten by the 0.2.8/0.3.0 run).
 #     The pass (or an explicit maintainer waiver) remains required before every
 #     stable tag.
 
@@ -225,12 +225,15 @@ git push origin v<version>  # triggers .github/workflows/release.yml
 
 ### Docs to update with the release
 
-`CHANGELOG.md` is the only version-bearing doc: the workflow composes the
-release notes from its dated `## [<version>] - YYYY-MM-DD` section and fails
-without one. `README.md` stays version-agnostic — the install example uses
-`<version>` placeholders and the badge reads the Releases page — so no doc
-statement has to flip once the tag lands, and there is no post-release edit.
-Re-run the pre-tag checklist after editing the changelog.
+`CHANGELOG.md` is the only doc the RELEASE BODY is composed from: the workflow
+reads its dated `## [<version>] - YYYY-MM-DD` section and fails without one.
+`[Unreleased]` is never part of the body — `release-notes.mjs` warns while it
+still holds entries, but composes only the dated section. README/docs DO carry a
+dated gate snapshot (spec/test counts, coverage, release evidence); the release
+commit must refresh the snapshot for the version being released when the numbers
+changed (never rewrite the historical gate-evidence paragraphs of an
+already-released version) — there is no version-agnostic guarantee. Re-run the
+pre-tag checklist after editing the changelog.
 
 The workflow then:
 
@@ -292,18 +295,18 @@ Compatibility notes for consumers:
   only), and `@modelcontextprotocol/client` is not declared by the plugin at
   all: the mounted official instance brings its own SDK copy, so none of it is
   part of a consumer install.
-- **Support window: exactly ONE line — `^0.2.3-alpha.2`** (cordis
-  `~4.2.0-alpha.1`), which is also the compile anchor and the dev pin: dsh
-  **0.2.3-alpha.2** with `@deepseek-ai/cordis` **4.2.0-alpha.1**,
-  `@deepseek-ai/cordis-plugin-loader` **1.2.0-alpha.1** and schemastery
-  **~3.20.0-alpha.1** (a single range; the 0.2.2-line union is gone). The
+- **Support window: exactly ONE line — `^0.2.3-alpha.4`** (cordis
+  `~4.2.0-alpha.3`), which is also the compile anchor and the dev pin: dsh
+  **0.2.3-alpha.4** with `@deepseek-ai/cordis` **4.2.0-alpha.3**,
+  `@deepseek-ai/cordis-plugin-loader` **1.2.0-alpha.3** and schemastery
+  **~3.20.0-alpha.3** (a single range; the 0.2.2-line union is gone). The
   previous multi-line window (0.2.0/0.2.1/0.2.2) is CLOSED: **0.2.5 is the
   frozen last release of the old line**, and `0.2.6` is the first stable
   release of the single-line series. The runtime preflight evaluates the peer
   range against the host's own version and refuses an out-of-range bundle, so an
   old-line instance must upgrade dsh first.
 - **There is no cross-line `compat` matrix any more.** `npm run check`
-  compiles the dev pin and `node scripts/verify-generation.mjs 0.2.3-alpha.2`
+  compiles the dev pin and `node scripts/verify-generation.mjs 0.2.3-alpha.4`
   compiles the same single line in a scratch tree (no `--pin`), so a peer claim
   is never wider than an actual compile. A future generation move re-pins this
   one line in `package.json` and `ci.yml`; the old lines are not carried. The
@@ -321,12 +324,12 @@ Compatibility notes for consumers:
   server (once per epoch, retracted on gate close/teardown). Enablement is the
   only gate — a tool-less server still publishes its context.
 - **The live smoke runs against an anchor in the support window — one run per
-  declared line, and there is exactly one line: dsh 0.2.3-alpha.2.** Point
+  declared line, and there is exactly one line: dsh 0.2.3-alpha.4.** Point
   `DSH_ANCHOR_CLI` at that line's CLI (for a local run,
-  `npm install @deepseek-ai/dsh@0.2.3-alpha.2` in a scratch directory and point
+  `npm install @deepseek-ai/dsh@0.2.3-alpha.4` in a scratch directory and point
   at its `@deepseek-ai/dsh/lib/bin.js`; the driver's built-in default is the
-  chamber gateway anchor (0.2.3-alpha.3, which now satisfies the declared range),
-  so pin the alpha.2 CLI explicitly and check the transcript names it);
+  chamber gateway anchor (0.2.3-alpha.3, which does NOT satisfy `^0.2.3-alpha.4`),
+  so pin the alpha.4 CLI explicitly and check the transcript names it);
   each transcript records the version it used. In CI the workflow_dispatch
   smoke job REQUIRES `DSH_SMOKE_ANCHORS` and hard-fails when it is unset.
   Note that the M1 driver installs through
@@ -394,16 +397,16 @@ Compatibility notes for consumers:
      against the 0.2.0 dependency set — the refusal came from the declared
      range alone. Widen or bump the peers as part of the new-line audit, and
      run the smoke on the new anchor as the proof.
-   6. **The one declared line (0.2.3-alpha.2): pin the whole generation and
+   6. **The one declared line (0.2.3-alpha.4): pin the whole generation and
       its framework set; once it IS the dev pin, audit it with NO `--pin`.**
-      The 28 `@deepseek-ai/dsh-*` devDependencies move to `0.2.3-alpha.2`,
-      `@deepseek-ai/cordis` to `4.2.0-alpha.1`,
-      `cordis-plugin-loader` to `1.2.0-alpha.1`, and schemastery to a single
-      `~3.20.0-alpha.1` (the old `^3.18.4 || ~3.18.6-alpha.2` union existed only
+      The 28 `@deepseek-ai/dsh-*` devDependencies move to `0.2.3-alpha.4`,
+      `@deepseek-ai/cordis` to `4.2.0-alpha.3`,
+      `cordis-plugin-loader` to `1.2.0-alpha.3`, and schemastery to a single
+      `~3.20.0-alpha.3` (the old `^3.18.4 || ~3.18.6-alpha.2` union existed only
       to bridge the old lines and is gone with the single-line window). The
-      0.2.3-alpha.2 audit was measured on 2026-11-23: the patched tree compiles
-      and passes the full suite (37 files / 812 tests) against the installed set, and
-      `node scripts/verify-generation.mjs 0.2.3-alpha.2` prints PASS with NO
+      0.2.3-alpha.4 audit was measured on 2026-12-07: the patched tree compiles
+      and passes the full suite (55 files / 1096 tests) against the installed set, and
+      `node scripts/verify-generation.mjs 0.2.3-alpha.4` prints PASS with NO
       `--pin` — the scratch manifest re-pins the generation's own packages and
       keeps the dev tree's framework pins, so nothing else is owed. To audit a
       DIFFERENT generation before declaring it, pass its three framework pins
@@ -431,8 +434,9 @@ transcript evidence, not an exit-code assertion) then `scripts/smoke/m0.mjs`
 the plugin from the working tree on every run** and drive the install *and* the
 boot through the anchor CLI (`scripts/smoke/instance.mjs`'s `ANCHOR_CLI`, from
 `DSH_ANCHOR_CLI`; it must be a CLI of the declared line — the driver's built-in
-default is the chamber gateway anchor (0.2.3-alpha.3, which now satisfies the
-range, so pin alpha.2 explicitly and check the transcript's version line),
+default is the chamber gateway anchor (0.2.3-alpha.3, which does NOT satisfy
+`^0.2.3-alpha.4`), so pin the alpha.4 CLI explicitly and check the transcript's
+version line) — and CI additionally asserts the exact version in `ci.yml`,
 recording the anchor version, tarball path and installed artifact at
 the top of the transcript; both fail the run if the installed version differs
 from `package.json`, and m0 additionally fails if the install exits non-zero or

@@ -34,7 +34,7 @@ import type {
   StreamableHttpConfig,
 } from '@deepseek-ai/dsh-mcp-client'
 import { deriveCredentialKey } from './host-config.js'
-import { OAUTH_CREDENTIAL_KEY_PATTERN } from './shared/defaults.js'
+import { PLUGIN_CREDENTIAL_KEY_PATTERN } from './shared/defaults.js'
 import { lastDefinitionOf } from './status.js'
 import { safeErrorText, sanitizeLogText, type HostLogger } from './log.js'
 import type {
@@ -57,17 +57,39 @@ export const OAUTH_ACTION_MESSAGES: Readonly<Record<OAuthActionCode, string>> = 
 }
 
 /**
+ * Business codes one {@link OAuthActionError} may carry: the six registry codes
+ * plus the additive `stale` (a queued action whose bound definition changed).
+ * `stale` is intentionally not part of the frozen OAuth action vocabulary; it
+ * crosses the wire through the generic runtime action-code union.
+ */
+export type OAuthActionErrorCode = OAuthActionCode | 'stale'
+
+/** Fixed message of every code an OAuth action can fail with. */
+const OAUTH_ACTION_ERROR_MESSAGES: Readonly<Record<OAuthActionErrorCode, string>> = {
+  ...OAUTH_ACTION_MESSAGES,
+  stale: 'the definition changed while the action was queued',
+}
+
+/**
  * Business failure of one OAuth action, carrying a stable wire code and a fixed
  * message. The cause (an upstream failure) stays host-side and is never
  * projected.
  */
 export class OAuthActionError extends Error {
-  readonly code: OAuthActionCode
+  readonly code: OAuthActionErrorCode
 
-  constructor(code: OAuthActionCode, options?: ErrorOptions) {
-    super(OAUTH_ACTION_MESSAGES[code], options)
+  /**
+   * Host-only proof that an abandoned owner cleanup may still confirm. Never
+   * serialized to the wire: it only feeds the manager's cleanup latch so a
+   * budget breach can be released once quiescence is proven.
+   */
+  readonly quiescence?: Promise<boolean>
+
+  constructor(code: OAuthActionErrorCode, options?: ErrorOptions & { quiescence?: Promise<boolean> }) {
+    super(OAUTH_ACTION_ERROR_MESSAGES[code], options)
     this.name = 'OAuthActionError'
     this.code = code
+    this.quiescence = options?.quiescence
   }
 }
 
@@ -99,8 +121,8 @@ export function effectiveCredentialKey(def: OAuthServerDefinition): CredentialKe
   if (explicit === undefined) return deriveCredentialKey(def.serverName)
   // The plugin only ever writes/reads its OWN namespaced key: a hand-edited row
   // naming another plugin's record must not let sign-out delete that record.
-  if (!OAUTH_CREDENTIAL_KEY_PATTERN.test(explicit)) {
-    throw new Error('oauth.credentialKey must match ' + String(OAUTH_CREDENTIAL_KEY_PATTERN))
+  if (!PLUGIN_CREDENTIAL_KEY_PATTERN.test(explicit)) {
+    throw new Error('oauth.credentialKey must match ' + String(PLUGIN_CREDENTIAL_KEY_PATTERN))
   }
   return parseCredentialKey(explicit)
 }
@@ -355,10 +377,23 @@ export interface OAuthLifecyclePort {
   /**
    * Run one mutation as an EXCLUSIVE job on the server's serial lane and hand
    * back its value (C2: per-server exclusive, never a global chain slot).
+   * `allowQuarantined` is the sign-out recovery channel: only sign-out may run
+   * a lifecycle mutation while the process latch blocks the name. It never
+   * clears the latch, so a later remount is still refused.
    */
-  exclusive<T>(serverName: string, work: () => Promise<T>): Promise<T>
+  exclusive<T>(
+    serverName: string,
+    work: () => Promise<T>,
+    options?: { allowQuarantined?: boolean },
+  ): Promise<T>
   /** Serialized fingerprint of the live definition (undefined when absent). */
   fingerprint(serverName: string): string | undefined
+  /**
+   * Whether the current process latch (if any) still permits the OWNER-budget
+   * grant deletion. Re-checked immediately before `deleteRecord`; false keeps
+   * the grant and answers the fixed cleanup failure.
+   */
+  recoveryAllowed(serverName: string): boolean
   /** Whether the server should currently hold a mounted instance (enabled && not latched). */
   wantsInstance(serverName: string): boolean
   /** Dispose the live instance; false when its cleanup is unconfirmed. */
@@ -388,6 +423,14 @@ export interface OAuthRegistryDeps {
   readonly budget?: (serverName: string, seam: 'ownerDispose' | 'deleteRecord') => number
 }
 
+/** Result of one cached-owner disposal (host-side; quiescence never crosses the wire). */
+export interface OAuthOwnerDisposal {
+  /** Settled close result, or undefined when no owner existed. */
+  readonly result?: McpCloseResult
+  /** Resolves true only when every abandoned cleanup seam confirmed silence. */
+  readonly quiescence: Promise<boolean>
+}
+
 /** The plugin-level OAuth action surface the manager exposes to the routes. */
 export interface OAuthRegistry {
   /** Whether browser authorization services are mounted in this deployment. */
@@ -401,7 +444,7 @@ export interface OAuthRegistry {
   /** Delete the stored grant and restart the server without it (upstream ordering). */
   signOut(serverName: string): Promise<void>
   /** Dispose one cached owner (seat teardown / definition change); reports cleanup. */
-  disposeOwner(serverName: string): Promise<McpCloseResult | undefined>
+  disposeOwner(serverName: string): Promise<OAuthOwnerDisposal>
   /** Retire every owner synchronously, then await all disposals (bounded upstream). */
   disposeAll(): Promise<void>
 }
@@ -425,8 +468,17 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
   const { logger } = deps
   /** serverName → the owner of its current binding. */
   const owners = new Map<string, CachedOwner>()
+  /** serverName → the ONE in-flight disposal (concurrent callers await it). */
+  const disposals = new Map<string, Promise<OAuthOwnerDisposal>>()
+  /** serverName → the last UNCONFIRMED disposal, kept until its quiescence proves silence. */
+  const unconfirmed = new Map<string, { quiescence: Promise<boolean> }>()
   /** serverNames whose sign-out is running (authorize/cancel refuse meanwhile). */
   const signingOut = new Set<string>()
+
+  /** True when one close result proves cleanup. */
+  function closeConfirmed(result: McpCloseResult): boolean {
+    return result.closeConfirmed && result.cleanupError === undefined
+  }
 
   /** The live OAuth row or a fixed business failure (never throws raw document errors). */
   function requireOAuthDefinition(serverName: string): OAuthServerDefinition {
@@ -444,10 +496,17 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
     }
   }
 
-  /** Drop one cached owner: retire synchronously, then await its bounded cleanup. */
-  async function disposeOwnerInternal(serverName: string): Promise<McpCloseResult | undefined> {
+  /**
+   * Drop one cached owner: retire synchronously, then await its bounded cleanup.
+   * Concurrent callers await the SAME disposal: seeing `owners` already deleted
+   * and answering "nothing to do" would let a second owner start over a
+   * still-live one (the exact second-owner window the cleanup latch covers).
+   */
+  function disposeOwnerInternal(serverName: string): Promise<OAuthOwnerDisposal> {
+    const running = disposals.get(serverName)
+    if (running !== undefined) return running
     const cached = owners.get(serverName)
-    if (cached === undefined) return undefined
+    if (cached === undefined) return Promise.resolve({ quiescence: Promise.resolve(true) })
     owners.delete(serverName)
     cached.owner.retire()
     // B1 seam budget: an owner teardown that never settles must not occupy the
@@ -455,26 +514,80 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
     // caller keeps the grant / latches failed{cleanup} (never a silent success).
     const pending = cached.owner.dispose()
     const budget = deps.budget?.(serverName, 'ownerDispose')
-    let result: McpCloseResult
-    if (budget === undefined) {
-      try {
-        result = await pending
-      } catch (error) {
-        result = { closeConfirmed: false, cleanupError: sanitizeLogText(error) }
-      }
-    } else {
-      const outcome = await withOAuthBudget(pending, budget)
-      if (outcome === BUDGET_EXPIRED) {
-        containSeam(pending)
-        result = { closeConfirmed: false }
+    const disposal = (async (): Promise<OAuthOwnerDisposal> => {
+      let outcome: OAuthOwnerDisposal
+      if (budget === undefined) {
+        try {
+          const result = await pending
+          outcome = { result, quiescence: Promise.resolve(closeConfirmed(result)) }
+        } catch (error) {
+          outcome = {
+            result: { closeConfirmed: false, cleanupError: sanitizeLogText(error) },
+            quiescence: Promise.resolve(false),
+          }
+        }
       } else {
-        result = outcome
+        let settled: McpCloseResult | typeof BUDGET_EXPIRED
+        try {
+          settled = await withOAuthBudget(pending, budget)
+        } catch (error) {
+          outcome = {
+            result: { closeConfirmed: false, cleanupError: sanitizeLogText(error) },
+            quiescence: Promise.resolve(false),
+          }
+          warnUnconfirmed(serverName, outcome.result)
+          rememberUnconfirmed(serverName, outcome.quiescence)
+          return outcome
+        }
+        if (settled === BUDGET_EXPIRED) {
+          containSeam(pending)
+          outcome = {
+            result: { closeConfirmed: false },
+            // The REAL quiescence of the abandoned seam: resolves true only when
+            // the still-running dispose finally confirms (never a synthetic false).
+            quiescence: pending.then(closeConfirmed, (): boolean => false),
+          }
+        } else {
+          outcome = { result: settled, quiescence: Promise.resolve(closeConfirmed(settled)) }
+        }
       }
-    }
-    if (!result.closeConfirmed || result.cleanupError !== undefined) {
+      warnUnconfirmed(serverName, outcome.result)
+      if (outcome.result !== undefined && !closeConfirmed(outcome.result)) {
+        rememberUnconfirmed(serverName, outcome.quiescence)
+      }
+      return outcome
+    })()
+    disposals.set(serverName, disposal)
+    void disposal.then(
+      () => {
+        if (disposals.get(serverName) === disposal) disposals.delete(serverName)
+      },
+      () => {
+        if (disposals.get(serverName) === disposal) disposals.delete(serverName)
+      },
+    )
+    return disposal
+  }
+
+  /** Warn once per unconfirmed owner teardown (fixed diagnostic; no upstream text). */
+  function warnUnconfirmed(serverName: string, result: McpCloseResult | undefined): void {
+    if (result !== undefined && !closeConfirmed(result)) {
       logger.warn('mcp-scope(' + serverName + '): the OAuth authorization owner cleanup was not confirmed')
     }
-    return result
+  }
+
+  /**
+   * Remember one unconfirmed disposal beyond the `owners`/`disposals` lifetimes:
+   * a later authorize must not start a second owner while the abandoned close is
+   * still unproven. The record is dropped once (and only once) quiescence
+   * resolves true.
+   */
+  function rememberUnconfirmed(serverName: string, quiescence: Promise<boolean>): void {
+    const entry = { quiescence }
+    unconfirmed.set(serverName, entry)
+    void quiescence.then((confirmed) => {
+      if (confirmed && unconfirmed.get(serverName) === entry) unconfirmed.delete(serverName)
+    })
   }
 
   /** Cached view of one server, never from a binding with a different fingerprint. */
@@ -493,13 +606,27 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
     const binding = deps.bindings.get(serverName)
     if (binding === undefined) throw new OAuthActionError('oauth-unavailable')
     if (!available()) throw new OAuthActionError('oauth-unavailable')
+    const pendingCleanup = unconfirmed.get(serverName)
+    if (pendingCleanup !== undefined) {
+      // The disposal already left `owners`/`disposals`, but its close is still
+      // unproven: answering "nothing to do" would start a second owner over a
+      // possibly live one (the manager latch only covers the action entry).
+      throw new OAuthActionError('oauth-cleanup', { quiescence: pendingCleanup.quiescence })
+    }
     const cached = owners.get(serverName)
     let owner: CachedOwner
     if (cached !== undefined && cached.fingerprint === binding.fingerprint) {
       owner = cached
     } else {
       // A definition change retires the previous owner before a new flow exists.
-      await disposeOwnerInternal(serverName)
+      // An UNCONFIRMED cleanup must block the new flow: starting a second owner
+      // over a still-live one can leave two callbacks/flows on one server.
+      const previous = await disposeOwnerInternal(serverName)
+      if (previous.result !== undefined && !closeConfirmed(previous.result)) {
+        // Host-only quiescence: the manager records the REAL abandoned cleanup
+        // (owner-budget + quiescence), never a synthetic resolved(false).
+        throw new OAuthActionError('oauth-cleanup', { quiescence: previous.quiescence })
+      }
       let handle: OAuthOwnerHandle
       try {
         handle = createOAuthOwner({
@@ -562,9 +689,9 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
         }
         assertUnchanged()
         const cleanup = await disposeOwnerInternal(serverName)
-        if (cleanup !== undefined && (!cleanup.closeConfirmed || cleanup.cleanupError !== undefined)) {
+        if (cleanup.result !== undefined && !closeConfirmed(cleanup.result)) {
           // Grant kept, no remount: the manager retains failed{cleanup}.
-          throw new OAuthActionError('oauth-cleanup')
+          throw new OAuthActionError('oauth-cleanup', { quiescence: cleanup.quiescence })
         }
         let clean: boolean
         try {
@@ -575,6 +702,11 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
         }
         if (!clean) throw new OAuthActionError('oauth-cleanup')
         assertUnchanged()
+        if (!deps.lifecycle.recoveryAllowed(serverName)) {
+          // A non-owner latch appeared (or is still live) after the entry gate:
+          // keep the grant; the same latch keeps the remount blocked.
+          throw new OAuthActionError('oauth-cleanup')
+        }
         try {
           const recordPending = deps.credentials.deleteRecord(key)
           const budget = deps.budget?.(serverName, 'deleteRecord')
@@ -596,8 +728,13 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
           // instance reads no grant and reports waiting-authorization by itself.
           deps.lifecycle.mount(serverName)
         }
-      })
+      }, { allowQuarantined: true })
     } catch (error) {
+      // ONE lane boundary: the manager's exclusive job can reject with a fixed
+      // runtime code (cleanup 409, stale 409, timeout 504). Preserve it instead
+      // of laundering every one into 500 oauth-failed.
+      const code = (error as { code?: unknown } | null | undefined)?.code
+      if (code === 'cleanup' || code === 'stale' || code === 'timeout') throw error
       throw translateOwnerFailure(error)
     } finally {
       signingOut.delete(serverName)
@@ -610,12 +747,16 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
     signingOut.clear()
     // Retire first (synchronous withdrawal), then await every bounded dispose.
     for (const cached of entries) cached.owner.retire()
-    await Promise.allSettled(entries.map(async (cached) => {
-      const result = await cached.owner.dispose()
-      if (!result.closeConfirmed || result.cleanupError !== undefined) {
-        logger.warn('mcp-scope: an OAuth authorization owner cleanup was not confirmed during teardown')
-      }
-    }))
+    const abandoned = [...disposals.values()]
+    await Promise.allSettled([
+      ...entries.map(async (cached) => {
+        const result = await cached.owner.dispose()
+        if (!closeConfirmed(result)) {
+          logger.warn('mcp-scope: an OAuth authorization owner cleanup was not confirmed during teardown')
+        }
+      }),
+      ...abandoned,
+    ])
   }
 
   return {

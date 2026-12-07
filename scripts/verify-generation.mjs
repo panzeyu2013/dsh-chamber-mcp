@@ -4,7 +4,7 @@
 // single declared line; CI's `check` job only compiles the dev pin, and there
 // is no cross-line compatibility matrix any more.
 //
-//   node scripts/verify-generation.mjs 0.2.3-alpha.2
+//   node scripts/verify-generation.mjs 0.2.3-alpha.4
 //
 // The scratch tree is <ROOT>/.scratch/verify-generation/<generation>/: a copy of
 // src, tests and the two typecheck tsconfigs plus a package.json derived from
@@ -97,7 +97,7 @@ const dir = join(ROOT, '.scratch', 'verify-generation', generation)
 rmSync(dir, { recursive: true, force: true })
 mkdirSync(dir, { recursive: true })
 writeFileSync(join(dir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-for (const entry of ['src', 'tests', 'tsconfig.json', 'tsconfig.tests.json', 'cordis.patch.yml', 'vitest.config.ts', 'LICENSE']) {
+for (const entry of ['src', 'tests', 'scripts', 'tsconfig.json', 'tsconfig.tests.json', 'cordis.patch.yml', 'vitest.config.ts', 'LICENSE']) {
   cpSync(join(ROOT, entry), join(dir, entry), { recursive: true })
 }
 

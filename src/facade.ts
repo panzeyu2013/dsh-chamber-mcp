@@ -47,7 +47,7 @@ import {
 import type { McpResourceProvider } from '@deepseek-ai/dsh-mcp-resources'
 import { scopeOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { AssembleContext, PromptSection } from '@deepseek-ai/dsh-system-prompt'
-import type { ToolDefinition, ToolRegistrationOptions } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { INVALID_CREDENTIAL_VALUE_PATTERN } from './shared/defaults.js'
 import { safeErrorText } from './log.js'
 
@@ -289,11 +289,10 @@ class ToolsFacade extends Service {
    * the applier's admission hook. Never fans out from here.
    *
    * @param definition - registered definition.
-   * @param options - registration options (upstream passes none today; captured tools keep none).
    * @returns the disposer the registrar must call.
    * @throws SeamMismatchError for a scoped registration outside a live Agent.
    */
-  register(definition: ToolDefinition, options?: ToolRegistrationOptions): () => void {
+  register(definition: ToolDefinition): () => void {
     const scope = scopeOf(this.ctx)
     if (scope === undefined) {
       const remove = this.store.addTool(definition)
@@ -304,7 +303,6 @@ class ToolsFacade extends Service {
     if (agent === undefined || this.hooks.admit === undefined) {
       throw new SeamMismatchError('mcp-scope(' + this.hooks.serverName + '): refusing a scoped tool registration outside a live agent')
     }
-    void options
     return this.hooks.admit(agent, definition)
   }
 

@@ -336,6 +336,9 @@ async function boot(extra: { oauth?: StreamableHttpServerDef['oauth'] } = {}): P
     wantsInstance(): boolean {
       return liveDef !== undefined
     },
+    recoveryAllowed(): boolean {
+      return true
+    },
     async unmount(): Promise<boolean> {
       order.push('unmount')
       const current = instance

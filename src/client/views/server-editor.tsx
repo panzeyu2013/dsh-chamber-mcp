@@ -10,6 +10,8 @@
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
+import { deriveCredentialKeyFromName, mintCredentialKey } from '../credential-key.js'
+import { PLUGIN_CREDENTIAL_KEY_PATTERN } from '../../shared/defaults.js'
 import {
   EMPTY_DRAFT,
   draftFromImport,
@@ -132,6 +134,10 @@ function loadPersistedDraft(key: string): AddDraft | null {
           value: '',
         }))
       : []
+    // A draft persisted before the namespace gate may carry a foreign key:
+    // drop it (the fresh ROW's marker drives the notice, never a stale draft).
+    const storedKey = text(candidate.credentialKey)
+    const keyUsable = storedKey === '' || PLUGIN_CREDENTIAL_KEY_PATTERN.test(storedKey)
     return {
       ...EMPTY_DRAFT,
       transport: candidate.transport,
@@ -151,6 +157,7 @@ function loadPersistedDraft(key: string): AddDraft | null {
       oauthEnabled: candidate.oauthEnabled === true,
       oauthClientId: text(candidate.oauthClientId),
       oauthScope: text(candidate.oauthScope),
+      credentialKey: keyUsable ? storedKey : '',
     }
   } catch {
     return null
@@ -257,7 +264,13 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
   const persistenceKey = storageKeyOf(props.mode, props.originalName ?? props.initial.name)
   const persisted = useRef<AddDraft | null | undefined>(undefined)
   if (persisted.current === undefined) persisted.current = loadPersistedDraft(persistenceKey)
-  const initialDraft = persisted.current ?? props.initial
+  // The FRESH ROW is the record-identity authority: its non-empty key wins over
+  // a stale persisted draft; only a row without one falls back to the draft key.
+  const restoredDraft = persisted.current
+  const initialDraft =
+    restoredDraft === null || restoredDraft === undefined
+      ? props.initial
+      : { ...restoredDraft, credentialKey: props.initial.credentialKey || restoredDraft.credentialKey }
   const [draft, setDraft] = useState<AddDraft>(() => initialDraft)
   const [restored] = useState<boolean>(() => persisted.current !== null)
   const [attempted, setAttempted] = useState(false)
@@ -527,7 +540,20 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
     setSaving(true)
     let outcome: SaveOutcome
     try {
-      outcome = await props.onSave(draftToServer(draft))
+      // Persist a STABLE OAuth credential key: a new row mints one; editing a
+      // row without a usable key (a legacy row, or one whose stored key was in
+      // another plugin's namespace and was DROPPED at load) writes back the key
+      // derived from the ORIGINAL name so a rename keeps its grant. WebCrypto
+      // unavailable -> legacy derive-by-name behavior (still plugin namespace).
+      let prepared = draft
+      if (draft.transport === 'streamable-http' && draft.oauthEnabled && draft.credentialKey.trim() === '') {
+        const key =
+          props.mode === 'edit' && props.originalName !== undefined
+            ? await deriveCredentialKeyFromName(props.originalName)
+            : mintCredentialKey()
+        if (key !== undefined) prepared = { ...draft, credentialKey: key }
+      }
+      outcome = await props.onSave(draftToServer(prepared))
     } catch {
       outcome = { ok: false, reason: 'save-failed' }
     }
@@ -1207,12 +1233,17 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
                     className={styles.choiceInput}
                     checked={draft.oauthEnabled}
                     disabled={disabled}
+                    // OFF only hides the group; the staged key stays in memory
+                    // (see draft.ts oauthConfigOf for the save semantics).
                     onChange={(event) => patch({ oauthEnabled: event.target.checked })}
                   />
                   <span className={styles.choicePill}>{t('auth.enable')}</span>
                 </label>
                 {draft.oauthEnabled && (
                   <>
+                    {props.mode === 'edit' && props.initial.credentialKeyMigrated && (
+                      <InlineNotice tone="warn">{t('auth.keyMigrated')}</InlineNotice>
+                    )}
                     <Field
                       id={oauthClientIdId}
                       label={t('auth.clientId')}

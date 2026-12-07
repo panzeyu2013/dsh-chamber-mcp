@@ -113,7 +113,7 @@ interface BootOptions {
  */
 async function boot(options: BootOptions = {}): Promise<Booted> {
   const ctx = new Context()
-  const { factoryCtx } = await mountReal(ctx, { executor: true })
+  const { factoryCtx } = await mountReal(ctx)
   const resources = new RecordingResources(ctx)
   const logger = makeLogger()
   const workA = realpathSync(mkdtempSync(join(tmpdir(), 'mcp-scope-gate-a-')))
@@ -212,7 +212,7 @@ function waitTool(ctx: Context, name: string, agent: Agent, present: boolean, wh
   )
 }
 
-describe('upstream mount seam (alpha.2 gate)', () => {
+describe('upstream mount seam (alpha.4 gate)', () => {
   it('keeps the global tool layer empty after an eager mount', async () => {
     const b = await boot()
     try {
@@ -263,7 +263,7 @@ describe('upstream mount seam (alpha.2 gate)', () => {
       // reaches the global layer.
       expect(
         b.ctx.tools
-          .schemas(agentA.agent)
+          .getAll(agentA.agent)
           .filter((schema) => schema.name.startsWith('mcp__fix__'))
           .map((schema) => schema.name),
       ).toEqual([LOADER])
@@ -466,7 +466,7 @@ describe('upstream mount seam (alpha.2 gate)', () => {
       for (const name of snapshot.tools.keys()) {
         expect(factoryCtx.tools.get(name), name + ' must not be registered by the seat').toBeUndefined()
       }
-      expect(factoryCtx.tools.schemas().filter((schema) => schema.name.startsWith('mcp__raw__'))).toEqual([])
+      expect(factoryCtx.tools.getAll().filter((schema) => schema.name.startsWith('mcp__raw__'))).toEqual([])
       expect(logger.lines.filter((line) => line.level === 'error')).toEqual([])
       await instance.dispose()
     } finally {
@@ -573,7 +573,7 @@ describe('upstream mount seam (alpha.2 gate)', () => {
       b.setDoc({ servers: [stdioDef(SERVER, { startupTimeoutMs: 20_000 })], overrides: { 'ws-a': { [SERVER]: true } } })
       b.manager.reconcile()
       // A remount is only observable once the old instance stopped and a fresh
-      // one started (the previous generation stays published until then).
+      // one started (a definition change revokes the old generation first).
       await waitFor(() => started(b.lines, SERVER) === 2, 'the remounted instance to start', 15_000)
       await waitPhase(b.manager, SERVER, 'connected')
       await waitTool(b.ctx, TOOL, b.agentA!.agent, true, 'the remounted generation')

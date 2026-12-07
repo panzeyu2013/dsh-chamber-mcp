@@ -25,7 +25,7 @@ import type {
   McpProbeResult,
 } from '@deepseek-ai/dsh-mcp-client'
 import type { AgentApplier } from '../../src/agents.ts'
-import { createManager, RuntimeActionError, type ManagerHandle } from '../../src/manager.ts'
+import { createManager, RuntimeActionError, type ManagerBudgets, type ManagerHandle } from '../../src/manager.ts'
 import {
   MCP_SCOPE_ACTION_PATH,
   type RuntimeAuthorizationView,
@@ -109,6 +109,8 @@ interface FakeOwnerOptions {
   disposeError?: unknown
   /** Error `cancel()` rejects with. */
   cancelError?: unknown
+  /** Gate the owner teardown awaits before answering (budget-expiry tests). */
+  disposeGate?: Promise<void>
 }
 
 /** Structural double of the upstream `McpOAuthAuthorization`. */
@@ -150,6 +152,7 @@ class FakeOwner {
 
   async dispose(): Promise<McpCloseResult> {
     this.disposals += 1
+    if (this.options.disposeGate !== undefined) await this.options.disposeGate
     if (this.options.disposeError !== undefined) throw this.options.disposeError
     return this.options.disposeResult ?? { closeConfirmed: true }
   }
@@ -237,9 +240,9 @@ describe('credential keys', () => {
   })
 
   it('keeps an explicit valid key and re-validates it with the credentials parser', () => {
-    const explicit = httpDef({ credentialKey: 'mcp-client/custom-id' })
+    const explicit = httpDef({ credentialKey: 'mcp-client/mcp-scope-custom-id' })
     expect(String(effectiveCredentialKey(oauthDefinitionOf(explicit) as NonNullable<ReturnType<typeof oauthDefinitionOf>>)))
-      .toBe('mcp-client/custom-id')
+      .toBe('mcp-client/mcp-scope-custom-id')
     const invalid = httpDef({ credentialKey: 'Not/A/Key!' })
     expect(() => effectiveCredentialKey(oauthDefinitionOf(invalid) as NonNullable<ReturnType<typeof oauthDefinitionOf>>)).toThrow()
   })
@@ -402,6 +405,8 @@ class FakeLifecycle implements OAuthLifecyclePort {
   fingerprintValue: string | undefined
   fingerprintSource: (() => string | undefined) | undefined
   wants = true
+  /** Whether the signed-out row may still delete its grant (owner-budget channel). */
+  recovery = true
   /** Deferred exclusive work (busy-latch tests). */
   gate: Promise<void> | undefined
 
@@ -427,6 +432,10 @@ class FakeLifecycle implements OAuthLifecyclePort {
 
   wantsInstance(): boolean {
     return this.wants
+  }
+
+  recoveryAllowed(): boolean {
+    return this.recovery
   }
 
   async unmount(_serverName: string): Promise<boolean> {
@@ -456,7 +465,12 @@ interface RegistryHarness {
 }
 
 /** Build a registry over fakes (services present unless `services` is false). */
-function registryHarness(options: { services?: boolean; def?: StreamableHttpServerDef; binding?: boolean } = {}): RegistryHarness {
+function registryHarness(options: {
+  services?: boolean
+  def?: StreamableHttpServerDef
+  binding?: boolean
+  budget?: (serverName: string, seam: 'ownerDispose' | 'deleteRecord') => number
+} = {}): RegistryHarness {
   const ctx = browserContext(options.services ?? true)
   const def = options.def ?? httpDef()
   const { host, created } = fakeHost()
@@ -482,6 +496,7 @@ function registryHarness(options: { services?: boolean; def?: StreamableHttpServ
     getDoc: (): McpScopeDoc => ({ servers: liveDef === undefined ? [] : [liveDef], overrides: {} }),
     bindings: { get: () => liveBinding },
     lifecycle,
+    ...(options.budget === undefined ? {} : { budget: options.budget }),
   })
   return {
     ctx,
@@ -649,6 +664,75 @@ describe('registry', () => {
     expect(harness.created[0]?.disposals).toBe(1)
     expect(harness.registry.attemptView(SERVER_NAME)).toBeUndefined()
   })
+
+  it('coalesces concurrent owner disposals on ONE retirement (no second-owner window)', async () => {
+    const harness = registryHarness()
+    await harness.registry.authorize(SERVER_NAME)
+    const owner = harness.created[0] as FakeOwner
+    const gate = deferred()
+    owner.options.disposeGate = gate.promise
+    const first = harness.registry.disposeOwner(SERVER_NAME)
+    const second = harness.registry.disposeOwner(SERVER_NAME)
+    // The second caller joins the in-flight disposal instead of seeing the
+    // already-deleted owners entry and answering "nothing to do".
+    expect(second).toBe(first)
+    gate.resolve()
+    const [left, right] = await Promise.all([first, second])
+    expect(left.result).toEqual({ closeConfirmed: true })
+    expect(right).toEqual(left)
+    expect(owner.disposals).toBe(1)
+    await expect(left.quiescence).resolves.toBe(true)
+  })
+
+  it('reports the REAL quiescence of an unconfirmed owner replacement on authorize', async () => {
+    const harness = registryHarness({ budget: () => 30 })
+    await harness.registry.authorize(SERVER_NAME)
+    const owner = harness.created[0] as FakeOwner
+    const gate = deferred()
+    owner.options.disposeGate = gate.promise
+    harness.setBinding({ ...harness.binding, fingerprint: 'changed' })
+    const failure = await harness.registry.authorize(SERVER_NAME).catch((error: unknown) => error) as OAuthActionError
+    expect(failure).toMatchObject({ code: 'oauth-cleanup' })
+    expect(failure.quiescence).toBeDefined()
+    let settled = false
+    void failure.quiescence?.then(() => { settled = true })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(settled).toBe(false)
+    gate.resolve()
+    await expect(failure.quiescence).resolves.toBe(true)
+  })
+
+  it('keeps refusing a second owner after an unconfirmed disposal left the caches', async () => {
+    const harness = registryHarness({ budget: () => 30 })
+    await harness.registry.authorize(SERVER_NAME)
+    const owner = harness.created[0] as FakeOwner
+    const gate = deferred()
+    owner.options.disposeGate = gate.promise
+    harness.setBinding({ ...harness.binding, fingerprint: 'changed' })
+    await expect(harness.registry.authorize(SERVER_NAME)).rejects.toMatchObject({ code: 'oauth-cleanup' })
+    // `owners`/`disposals` are already empty; the remembered unconfirmed close
+    // must still refuse the second owner (SF9).
+    const second = await harness.registry.authorize(SERVER_NAME).catch((error: unknown) => error) as OAuthActionError
+    expect(second).toMatchObject({ code: 'oauth-cleanup' })
+    expect(second.quiescence).toBeDefined()
+    expect(owner.disposals).toBe(1)
+    expect(harness.host.authorizations).toBe(1)
+    gate.resolve()
+    await expect(second.quiescence).resolves.toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // Proven silence clears the record: a fresh owner may start now.
+    const view = await harness.registry.authorize(SERVER_NAME)
+    expect(view.phase).toBe('starting')
+    expect(harness.host.authorizations).toBe(2)
+  })
+
+  it('keeps the grant when the lifecycle recovery recheck closes the channel', async () => {
+    const harness = registryHarness()
+    harness.lifecycle.recovery = false
+    await expect(harness.registry.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'oauth-cleanup' })
+    expect(harness.deleted).toEqual([])
+    expect(harness.lifecycle.order).toEqual(['exclusive', 'unmount'])
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -669,6 +753,14 @@ interface BootSeatOptions {
   probeResult?: McpProbeResult
   /** Options of every owner the seat host creates. */
   owner?: FakeOwnerOptions
+  /** Cleanup result every instance reports on dispose (unconfirmed close tests). */
+  disposeResult?: McpCloseResult
+  /** Gate every fake instance's dispose awaits before answering (slow teardown). */
+  disposeGate?: Promise<void>
+  /** Gate every probe awaits before settling (off-lane latch timing). */
+  probeGate?: Promise<void>
+  /** A gated probe ignores its abort signal (drain window tests). */
+  ignoreAbortProbe?: boolean
 }
 
 /** One booted manager harness. */
@@ -681,6 +773,7 @@ interface ManagerHarness {
   credentials: { failDelete: boolean }
   setDoc(next: McpScopeDoc): void
   flush(): Promise<void>
+  logger: { lines: string[] }
 }
 
 /** Boot a bridge manager over a fake seat factory and fake services. */
@@ -690,8 +783,11 @@ async function bootManager(options: {
   seat?: BootSeatOptions
   /** First seat creation throws once (the F1 failed-lazy-provisioning pin). */
   seatErrorOnce?: unknown
+  /** Host seam budgets (owner/instance teardown fault injection). */
+  budgets?: ManagerBudgets
 } = {}): Promise<ManagerHarness> {
   const ctx = new Context()
+  const logger = testLogger()
   const events: string[] = []
   const deleted: CredentialKey[] = []
   const credentialState = { failDelete: false }
@@ -732,9 +828,10 @@ async function bootManager(options: {
   }
   const manager = createManager({
     ctx,
-    logger: testLogger(),
+    logger,
     getDoc: () => doc,
     applier,
+    ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
     seatFactory: async (deps) => {
       // The F1 pin throws ONCE from the first lazy provisioning attempt.
       if (pendingSeatError !== undefined) {
@@ -756,6 +853,10 @@ async function bootManager(options: {
           readyStatus: knobs.status ?? { state: 'waiting-authorization', reason: 'missing', lastError: '' },
           ...(knobs.readyError === undefined ? {} : { readyError: knobs.readyError }),
           ...(knobs.probeResult === undefined ? {} : { probeResult: knobs.probeResult }),
+          ...(knobs.disposeResult === undefined ? {} : { disposeResult: knobs.disposeResult }),
+          ...(knobs.disposeGate === undefined ? {} : { disposeGate: knobs.disposeGate }),
+          ...(knobs.probeGate === undefined ? {} : { probeGate: knobs.probeGate }),
+          ...(knobs.ignoreAbortProbe === undefined ? {} : { ignoreAbortProbe: knobs.ignoreAbortProbe }),
           events,
           authorization: () => {
             const owner = new FakeOwner(ownerOptions)
@@ -794,6 +895,7 @@ async function bootManager(options: {
       doc = next
     },
     flush,
+    logger,
   }
 }
 
@@ -1028,12 +1130,376 @@ describe('manager integration', () => {
     harness.manager.reconcile()
     await harness.flush()
     await harness.manager.authorize(SERVER_NAME)
-    await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'oauth-cleanup' })
+    await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
     expect(harness.deleted).toEqual([])
     expect(harness.events).toEqual(['mount'])
     const status = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
     expect(status?.phase).toBe('failed')
     expect(status?.error?.code).toBe('cleanup')
+    await harness.manager.dispose()
+  })
+
+  it('latches an unconfirmed owner replacement as owner-budget and remounts after quiescence', async () => {
+    const harness = await bootManager({
+      doc: { servers: [httpDef()], overrides: {}, disabled: { [SERVER_NAME]: true } },
+      seat: { owner: { startView: attemptView({ phase: 'authorized' }) } },
+      budgets: { oauthOwnerDisposeMs: 40, mountMs: 2_000, pluginDisposeMs: 500 },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await harness.manager.authorize(SERVER_NAME)
+    const owner = harness.owners[0] as FakeOwner
+    expect(owner).toBeDefined()
+    // A fresh probe resolves the config of a CHANGED definition without dropping
+    // the seat; the cached owner now belongs to a stale binding fingerprint.
+    harness.setDoc({ servers: [{ ...httpDef(), url: 'http://127.0.0.1:2/mcp' }], overrides: {}, disabled: { [SERVER_NAME]: true } })
+    await harness.manager.test(SERVER_NAME, { fresh: true })
+    const gate = deferred()
+    owner.options.disposeGate = gate.promise
+    // The replacement teardown overruns: the latch must carry the owner-budget
+    // cause and the REAL quiescence (not a synthetic terminal false).
+    await expect(harness.manager.authorize(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.logger.lines.some((line) => line.includes('cause=owner-budget'))).toBe(true)
+    // M6: an OWNER-budget latch is the explicit sign-out recovery channel: the
+    // grant is deleted even while the abandoned owner disposal is still unproven
+    // (the latch and the blocked remount remain).
+    await expect(harness.manager.signOut(SERVER_NAME)).resolves.toMatchObject({ name: SERVER_NAME })
+    expect(harness.deleted).toEqual([SERVER_KEY])
+    expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.phase).toBe('disabled')
+    // Held quiescence: a changed definition must not mount yet.
+    harness.setDoc({ servers: [{ ...httpDef(), url: 'http://127.0.0.1:3/mcp' }], overrides: {} })
+    harness.manager.reconcile()
+    await harness.flush()
+    const latched = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
+    expect(latched?.phase).toBe('failed')
+    expect(latched?.error?.code).toBe('cleanup')
+    expect(harness.seats).toHaveLength(1)
+    gate.resolve()
+    await waitFor(() => harness.seats, (seats) => seats.length >= 2, 'the quiescent changed-definition mount')
+    expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.error).toBeUndefined()
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('keeps the grant when the latch is NOT an owner-budget cause (409 cleanup)', async () => {
+    const harness = await bootManager({
+      seat: { disposeResult: { closeConfirmed: false, cleanupError: 'close hung' } },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await expect(harness.manager.restart(SERVER_NAME)).resolves.toMatchObject({ name: SERVER_NAME })
+    expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.error?.code).toBe('cleanup')
+    const mountsBefore = harness.seats[0]?.instances.length ?? 0
+    // SF8/M6: the quarantine bypass is ONLY the owner-budget recovery channel;
+    // an instance/upstream-unconfirmed latch keeps the grant and answers 409.
+    await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.deleted).toEqual([])
+    expect(harness.seats[0]?.instances.length).toBe(mountsBefore)
+    expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.error?.code).toBe('cleanup')
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('preserves the real teardown-budget quiescence when sign-out meets a slow instance close', async () => {
+    const gate = deferred()
+    const harness = await bootManager({
+      seat: {
+        status: { state: 'connected', toolCount: 0, connectedAt: 1 },
+        disposeGate: gate.promise,
+      },
+      budgets: { teardownMs: 40, pluginDisposeMs: 500 },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
+    // The sign-out unmount overruns its teardown budget. The manager's catch
+    // must NOT merge a synthetic upstream-unconfirmed/resolved(false) close over
+    // the teardown-budget entry the unmount already recorded with REAL quiescence.
+    await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.deleted).toEqual([])
+    expect(harness.logger.lines.some((line) => line.includes('cause=teardown-budget'))).toBe(true)
+    // M6: the now-latched non-owner cause keeps the grant on a retry (409 cleanup).
+    await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.deleted).toEqual([])
+    // A late confirmation + a changed definition still release the budget latch.
+    gate.resolve()
+    harness.setDoc({ servers: [{ ...httpDef(), url: 'http://127.0.0.1:2/mcp' }], overrides: {} })
+    harness.manager.reconcile()
+    await waitFor(() => harness.seats, (seats) => seats.length >= 2, 'the released remount')
+    expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.error).toBeUndefined()
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('returns the additive stale code for a sign-out queued while the definition changes (SF8)', async () => {
+    const gate = deferred()
+    const harness = await bootManager({
+      seat: {
+        status: { state: 'connected', toolCount: 0, connectedAt: 1 },
+        disposeGate: gate.promise,
+      },
+      budgets: { teardownMs: 5_000, pluginDisposeMs: 500 },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
+    // Hold the lane with a slow restart teardown, then queue the sign-out.
+    const restarting = harness.manager.restart(SERVER_NAME)
+    await waitFor(
+      () => harness.seats[0]?.instance?.disposeCalls,
+      (calls) => (calls ?? 0) >= 1,
+      'restart teardown',
+    )
+    const signOut = harness.manager.runAction({ action: 'sign-out', server: SERVER_NAME, actionId: 'sign-stale' })
+    harness.setDoc({ servers: [{ ...httpDef(), url: 'http://127.0.0.1:2/mcp' }], overrides: {} })
+    gate.resolve()
+    await expect(restarting).resolves.toMatchObject({ name: SERVER_NAME })
+    // The registry must preserve the lane's structured stale code, not launder it
+    // into oauth-failed/500.
+    await expect(signOut).rejects.toMatchObject({ code: 'stale' })
+    expect(harness.deleted).toEqual([])
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('answers the fixed cleanup 409 when an off-lane latch appears before deleteRecord', async () => {
+    const ownerGate = deferred()
+    const probeGate = deferred()
+    const harness = await bootManager({
+      doc: { servers: [httpDef()], overrides: {}, disabled: { [SERVER_NAME]: true } },
+      seat: {
+        owner: { startView: attemptView({ phase: 'authorized' }) },
+        probeGate: probeGate.promise,
+        ignoreAbortProbe: true,
+        probeResult: { ok: true, toolNames: [], truncated: false, durationMs: 1, closeConfirmed: false },
+      },
+      budgets: { oauthOwnerDisposeMs: 40, probeDrainMs: 500, mountMs: 2_000, pluginDisposeMs: 1_000 },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await harness.manager.authorize(SERVER_NAME)
+    const owner = harness.owners[0] as FakeOwner
+    const seat = harness.seats[0]!
+    // An off-lane probe is in flight BEFORE the latch exists (a latched row is
+    // refused by cleanupGuard). It also resolves the changed config.
+    harness.setDoc({ servers: [{ ...httpDef(), url: 'http://127.0.0.1:2/mcp' }], overrides: {}, disabled: { [SERVER_NAME]: true } })
+    const probing = harness.manager.test(SERVER_NAME, { fresh: true })
+    await waitFor(() => seat.probeCalls.length, (calls) => calls >= 1, 'the in-flight probe')
+    // Turn the cached owner into a settled-unconfirmed disposal: owner-budget latch.
+    owner.options.disposeGate = ownerGate.promise
+    await expect(harness.manager.authorize(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
+    // Sign-out starts under the owner-budget latch; resolving the probe unconfirmed
+    // DURING the exclusive job records a non-owner latch before the pre-delete
+    // recheck, so the manager answers the fixed cleanup 409 and keeps the grant.
+    const signOut = harness.manager.signOut(SERVER_NAME)
+    await new Promise((resolve) => setTimeout(resolve, 60)) // sign-out is draining the probe
+    probeGate.resolve()
+    await probing.catch(() => undefined)
+    await expect(signOut).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.deleted).toEqual([])
+    ownerGate.resolve()
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('preserves the fixed timeout code for a queued sign-out (504, not oauth-failed)', async () => {
+    const gate = deferred()
+    const harness = await bootManager({
+      seat: { status: { state: 'connected', toolCount: 0, connectedAt: 1 }, disposeGate: gate.promise },
+      budgets: { teardownMs: 5_000, queueDeadlineMs: 40, pluginDisposeMs: 500 },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
+    const blocker = harness.manager.restart(SERVER_NAME)
+    await waitFor(
+      () => harness.seats[0]?.instance?.disposeCalls,
+      (calls) => (calls ?? 0) >= 1,
+      'restart teardown',
+    )
+    const signOut = harness.manager.signOut(SERVER_NAME)
+    await new Promise((resolve) => setTimeout(resolve, 120)) // the queue deadline abandons it
+    gate.resolve()
+    await expect(blocker).resolves.toMatchObject({ name: SERVER_NAME })
+    await expect(signOut).rejects.toMatchObject({ code: 'timeout' })
+    expect(harness.deleted).toEqual([])
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('refuses a probe/test on a duplicate credential key before opening a seat', async () => {
+    const key = String(SERVER_KEY)
+    const subject = httpDef({ credentialKey: key })
+    const twin: StreamableHttpServerDef = {
+      ...httpDef({ credentialKey: key }),
+      serverName: 'oauth-twin',
+      url: 'http://127.0.0.1:2/mcp',
+    }
+    const harness = await bootManager({ doc: { servers: [subject, twin], overrides: {} } })
+    harness.manager.reconcile()
+    await harness.flush()
+    await expect(harness.manager.test(SERVER_NAME)).rejects.toMatchObject({ code: 'config' })
+    expect(harness.seats).toHaveLength(0)
+    await harness.manager.dispose()
+  })
+
+  it('treats an explicit key equal to another row derived key as a duplicate', async () => {
+    const derived = String(deriveCredentialKey('oauth-twin'))
+    const subject = httpDef({ credentialKey: derived })
+    const twin: StreamableHttpServerDef = {
+      ...httpDef(),
+      serverName: 'oauth-twin',
+      url: 'http://127.0.0.1:2/mcp',
+    }
+    const harness = await bootManager({ doc: { servers: [subject, twin], overrides: {} } })
+    harness.manager.reconcile()
+    await harness.flush()
+    const status = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
+    expect(status?.phase).toBe('failed')
+    expect(status?.error?.code).toBe('config')
+    expect(harness.seats).toHaveLength(0)
+    await expect(harness.manager.test(SERVER_NAME)).rejects.toMatchObject({ code: 'config' })
+    await harness.manager.dispose()
+  })
+
+  it('revokes a mounted generation when another row starts sharing its credential key', async () => {
+    const key = String(SERVER_KEY)
+    const subject = httpDef({ credentialKey: key })
+    const harness = await bootManager({
+      doc: { servers: [subject], overrides: {} },
+      seat: { status: { state: 'connected', toolCount: 0, connectedAt: 1 } },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    const seat = harness.seats[0]
+    expect(seat?.instances).toHaveLength(1)
+    const twin: StreamableHttpServerDef = {
+      ...httpDef({ credentialKey: key }),
+      serverName: 'oauth-twin',
+      url: 'http://127.0.0.1:2/mcp',
+    }
+    harness.setDoc({ servers: [subject, twin], overrides: {} })
+    harness.manager.reconcile()
+    await waitFor(
+      () => harness.manager.runtimeStatus(SERVER_NAME).servers[0],
+      (row) => row.error?.code === 'config',
+      'the config projection after the mounted recheck',
+    )
+    expect(seat?.instance?.disposed).toBe(true)
+    expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.phase).toBe('failed')
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('refuses a queued sign-out when a non-owner latch appears while it waits (M6)', async () => {
+    const gate = deferred()
+    const harness = await bootManager({
+      seat: { status: { state: 'connected', toolCount: 0, connectedAt: 1 }, disposeGate: gate.promise },
+      budgets: { teardownMs: 40, pluginDisposeMs: 500 },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the seat')
+    const restarting = harness.manager.restart(SERVER_NAME)
+    await waitFor(
+      () => harness.seats[0]?.instance?.disposeCalls,
+      (calls) => (calls ?? 0) >= 1,
+      'restart teardown',
+    )
+    // The request-time gate is still clean: the sign-out queues behind restart.
+    const signOut = harness.manager.signOut(SERVER_NAME)
+    await expect(restarting).resolves.toMatchObject({ name: SERVER_NAME })
+    expect(harness.logger.lines.some((line) => line.includes('cause=teardown-budget'))).toBe(true)
+    // The execution-time recheck closes the bypass: fixed 409 and the grant stays.
+    await expect(signOut).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.deleted).toEqual([])
+    gate.resolve()
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('reuses the cached seat disposal so a sign-out cannot claim a clean close', async () => {
+    const gate = deferred()
+    const harness = await bootManager({
+      seat: { readyError: new Error('activation boom'), disposeGate: gate.promise },
+      budgets: { teardownMs: 300, pluginDisposeMs: 600 },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await waitFor(
+      () => harness.manager.runtimeStatus(SERVER_NAME).servers[0],
+      (row) => row.phase === 'failed',
+      'the activation failure',
+    )
+    // rec.instance is already undefined; only the seat's cached pending disposal
+    // remains. Answering disposeServerInstance(undefined)=clean would delete the grant.
+    await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.deleted).toEqual([])
+    // The budget latch is now visible: the retry answers the fixed 409.
+    await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.deleted).toEqual([])
+    gate.resolve()
+    await harness.manager.dispose()
+  }, 15_000)
+
+  it('keeps the grant under a MIXED owner-budget + teardown/seat-budget latch (M6)', async () => {
+    const instanceGate = deferred()
+    const ownerGate = deferred()
+    const harness = await bootManager({
+      seat: {
+        status: { state: 'connected', toolCount: 0, connectedAt: 1 },
+        disposeGate: instanceGate.promise,
+        owner: { startView: attemptView({ phase: 'authorized' }) },
+      },
+      budgets: { teardownMs: 40, oauthOwnerDisposeMs: 40, seatDisposeMs: 40, pluginDisposeMs: 600 },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the seat')
+    await harness.manager.authorize(SERVER_NAME)
+    const owner = harness.owners[0] as FakeOwner
+    owner.options.disposeGate = ownerGate.promise
+    // Removal tears down the instance (budget) AND the seat's owner (budget):
+    // the merged latch must NOT be treated as owner-only.
+    harness.setDoc({ servers: [], overrides: {} })
+    harness.manager.reconcile()
+    await waitFor(
+      () => harness.manager.runtimeStatus().servers.find((row) => row.name === SERVER_NAME)?.error?.code,
+      (code) => code === 'cleanup',
+      'the mixed orphan latch',
+    )
+    harness.setDoc({ servers: [httpDef()], overrides: {} })
+    await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
+    expect(harness.deleted).toEqual([])
+    instanceGate.resolve()
+    ownerGate.resolve()
+    await harness.manager.dispose()
+  }, 20_000)
+
+  it('maps a foreign-namespace oauth.credentialKey to config on every OAuth action', async () => {
+    const foreign = httpDef({ credentialKey: 'mcp-client/other-plugin' })
+    const harness = await bootManager({
+      doc: { servers: [foreign], overrides: {}, disabled: { [SERVER_NAME]: true } },
+    })
+    harness.manager.reconcile()
+    await harness.flush()
+    const expectConfig = (call: Promise<unknown>): Promise<void> =>
+      expect(call).rejects.toMatchObject({ code: 'config', message: expect.stringContaining('must match') })
+    await expectConfig(harness.manager.authorize(SERVER_NAME))
+    await expectConfig(harness.manager.signOut(SERVER_NAME))
+    await expectConfig(harness.manager.cancelAuthorization(SERVER_NAME, 'attempt-1'))
+    await harness.manager.dispose()
+  })
+
+  it('fails closed on a duplicate oauth.credentialKey at mount and authorize', async () => {
+    const key = String(SERVER_KEY)
+    const subject = httpDef({ credentialKey: key })
+    const twin: StreamableHttpServerDef = {
+      ...httpDef({ credentialKey: key }),
+      serverName: 'oauth-twin',
+      url: 'http://127.0.0.1:2/mcp',
+    }
+    const harness = await bootManager({ doc: { servers: [subject, twin], overrides: {} } })
+    harness.manager.reconcile()
+    await harness.flush()
+    const status = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
+    expect(status?.phase).toBe('failed')
+    expect(status?.error?.code).toBe('config')
+    // Fail-closed: the host never opens a seat/connection for the shared key.
+    expect(harness.seats).toHaveLength(0)
+    await expect(harness.manager.authorize(SERVER_NAME)).rejects.toMatchObject({ code: 'config' })
     await harness.manager.dispose()
   })
 
