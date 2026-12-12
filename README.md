@@ -15,7 +15,7 @@
 
 dsh 自带的 `@deepseek-ai/dsh-mcp-client` 负责把 MCP **桥**进模型；本插件不再自己维护连接层——**每个配置的服务器都以官方 `McpClientHost` 实例挂载**：一个按定义创建的隔离 seat fiber（隔离 `tools`/`systemPrompt`/`mcpResources`/`credentials`/`mcpClientHost`，装四个只捕获的 façade），连接、`${credential:…}` 模板、重连退避、世代切换、instructions 与资源 provider、OAuth 授权的读取/刷新/脱敏都归官方实例。本插件保留**按工作区注入的闸门**、设置界面、状态/动作路由、OAuth 授权动作与转录行。
 
-Web 组合（`dsh-web-app`）自 0.2.2-rc.2 起还挂载官方的 `@deepseek-ai/dsh-mcp-manager`（0.2.3-alpha.2 的 Web 组合仍带 `mcp-manager` 行）——它管的是**宿主全局平面**：
+dsh 0.3.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager`，它管理整个宿主的 MCP 服务器。
 
 - 官方 manager 的服务器对整个 Host 生效，一台启用后**每个**会话都背着它的全部 MCP 工具：既烧上下文，也可能误调；
 - 官方 manager 覆盖 settings 增删改、`${credential:…}` 模板、状态/重启/探测，但**没有"工作区"这个维度**；
@@ -38,23 +38,18 @@ Web 组合（`dsh-web-app`）自 0.2.2-rc.2 起还挂载官方的 `@deepseek-ai/
 
 ## 30 秒上手
 
-前置：一个受支持代际的 dsh 实例；`dsh` 在 PATH 上；Node ≥ 24 与 pnpm（`dsh plugin` 的安装工具链，不是插件的运行时要求——插件由 dsh 宿主加载）。
+**v0.3.0 适配 dsh 0.3.0-alpha.1**，需要 Node.js `^24.22.3 || >=26.13.1`、pnpm 和 PATH 中的 `dsh`。如果仍在使用 dsh 0.2.3-alpha.4，请安装 [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9)。
 
 ```sh
-# 从 GitHub Release 资产安装（npm 发布暂时关闭；<version> 见 Releases 页）
-dsh plugin --profile web add \
-  https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v<version>/dsh-chamber-mcp-<version>.tgz
-
-# 或本地打包安装
-npm run pack:tgz
-dsh plugin --profile web add file:./.smoke/dsh-chamber-mcp-<version>.tgz
-
-# 装完重启一次实例（profile 的 bundle 列表变了）
+dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.0/dsh-chamber-mcp-0.3.0.tgz
+# 安装后重启 dsh，再打开设置。
 ```
 
-1. 打开 *设置 → MCP 服务器* → **添加服务器**，或从空状态直接 **从剪贴板导入**。两种传输：**stdio**（名称、命令、参数、可选工作目录、环境变量键）与 **Streamable HTTP**（URL、请求头行）。编辑器支持整条命令行 / `.env` / 请求头行粘贴，以及单服务器或多服务器 JSON（多服务器时先选一个）；保存后自动测试连接。
+1. 打开 *设置 → MCP 服务器* → **添加服务器**，填写 stdio 命令和参数或 Streamable HTTP 地址。也可以点击 **导入 JSON 或 TOML…**，粘贴单台或多台服务器的配置，选一台核对后再保存。保存并测试会运行所选命令或连接远端。
 2. 列表行只显示**状态、范围与工具数**。点一行进入详情：**Workspaces** 区块逐个开关这台服务器的工作区（改动立即生效，可撤销），**Availability** 的 **允许运行** 才是全局开关（不允许 = 不启动、哪里都不注册工具，配置留在盘上）。新服务器默认**对每个工作区都是关的**。
 3. 页签 **Workspaces** 反过来回答"这个 workspace 能用哪些服务器"，支持跨服务器批量开启/关闭。详情还包含 **Tools**（搜索、复制）、**Configuration**（定义与凭据引用、复制 JSON）、实时状态 / 诊断、以及 **Danger zone** 的移除（会具体列出受影响的 workspace 和将被清理的凭据）。列表支持名称过滤和状态筛选。
+
+**从其他客户端导入**。支持粘贴 Codex `config.toml` 的 `[mcp_servers.<名称>]` 段，以及 Claude Code `.claude.json` 中的用户和项目服务器。项目路径会作为本地命令的工作目录，项目同名条目可分别选择。插件只在浏览器中解析粘贴内容，不扫描文件、不写入宿主 MCP 配置、不自动启用工作区。导入上述 TOML 或含项目的 Claude Code 配置时，环境变量、请求头、OAuth 和工具限制需另行配置。粘贴前请移除参数、网址和路径中的敏感信息。
 
 ## 一次会话能拿到什么
 
@@ -101,19 +96,27 @@ dsh plugin --profile web add file:./.smoke/dsh-chamber-mcp-<version>.tgz
 
 | | 版本 |
 | --- | --- |
-| 编译期锚点 / dev 固定 | dsh **0.2.3-alpha.4**（cordis **4.2.0-alpha.3**、`cordis-plugin-loader` **1.2.0-alpha.3**、schemastery **~3.20.0-alpha.3**） |
-| 唯一声明线（peer 范围） | `^0.2.3-alpha.4`；cordis `~4.2.0-alpha.3`（`dsh-mcp-client` 是必需 peer） |
-| 实机验证锚点 | 只有这条线：`DSH_ANCHOR_CLI` / CI 的 `DSH_SMOKE_ANCHORS` 必须指向 **0.2.3-alpha.4** 的 CLI（每条声明线一次 M0/M1） |
+| 编译期锚点 / dev 固定 | dsh **0.3.0-alpha.1**（cordis **4.2.0-alpha.4**、`cordis-plugin-loader` **1.2.0-alpha.4**、schemastery **~3.20.0-alpha.4**） |
+| 唯一声明线（peer 范围） | `^0.3.0-alpha.1`；cordis `~4.2.0-alpha.4`（`dsh-mcp-client` 是必需 peer） |
+| 实机验证锚点 | 只有这条线：`DSH_ANCHOR_CLI` / CI 的 `DSH_SMOKE_ANCHORS` 必须指向 **0.3.0-alpha.1** 的 CLI（每条声明线一次 M0/M1） |
 
-**单线支持窗口。** 0.2.9 线只声明**一条**支持线 `^0.2.3-alpha.4`（编译锚点、dev 固定、CI 守卫与实机 smoke 同线，CI 还断言 anchor 版本恰为 0.2.3-alpha.4）；**0.2.5** 是旧线末版，不保留旧代际兼容。
+当前源码只验证这一条 dsh 版本线。M0 检查安装、设置和重启后的工具同步。M1 在两个工作区发起会话，直接检查发给本地模拟模型的工具清单。缺少任一请求或工具隔离失败都会中止验证。旧版的验证记录见[验收矩阵](docs/acceptance.md)，逐版变更见[更新日志](CHANGELOG.md)。
 
-**0.2.9 门禁（2026-12-07）。** `npm ci`、`npm run check` 55 files / 1096 tests、coverage 93.36/87.18–87.21/89.89、`verify:package` PASS（70 entries/determinism 65）、`verify-generation` PASS、`verify-workflow-action-pins` PASS（`.scratch/exec/release-0.2.9-check.log`、`alpha4-npm-ci.log`、`release-0.2.9-verify-gen.log`、`release-0.2.9-pins.log`）；alpha.4 live smoke PASS（`.scratch/exec/release-0.2.9-smoke3.log`；M1 `R3-live-capture: not-captured` 为已知 headless 限制）；真实浏览器未重跑，stable tag 前需 pass 或 explicit maintainer waiver。
+## 开发与测试
 
-**历史门禁与浏览器验收。** 0.2.8 门禁 46 files / 947 tests、coverage 93.15/86.31–86.32/89.90；浏览器 18/18 为 0.2.8 分支的 recorded claim + maintainer waiver（原始日志仍在 `.scratch/browser-pass/evidence/run.log`；0.2.9 树未重跑）。证据与 known limitations 见 `docs/acceptance.md` §Gate evidence 与 §Known limitations。
+使用 `.nvmrc` 指定的 Node.js 版本，先执行 `npm ci`。
 
-**0.2.9 完成 post-0.2.8 生命周期修复轮与发布门禁加固（cleanup 两类恢复、OAuth owner/sign-out 有界与可恢复、重复 key host fail-closed、action 固定码收敛、CI anchor 精确 pin）；0.2.8 增加运行时动作 liveness（客户端预算/ActionSession、宿主 per-server lane 与 seam 预算、动作 journal + additive wire）并补上插件包图标（`icon.svg` + Lucide `plug` ISC 署名）、verify-package 的图标/lock 版本契约与 M0 图标断言；0.2.7 增加了官方平面只读台账（Host MCP tab）、状态长轮询、禁用服务器 test/probe、probe 耗时/服务器身份，以及 host 日志脱敏。** Host tab 只读展示官方 `dsh-mcp-manager` 的 fleet（`RuntimeStatusView.host`，最多 200 行），不带任何测试/重启/授权按钮；**其余与上游的差异均为功能定位差异**（workspace 门控、只读官方平面、token-free wire、无全局/ACP/register、公开 API、bounded safety caps、本地长轮询）；官方 `watch` 只作为长轮询唤醒源，Test options 提供 fresh probe 复选框，隐藏的 `maxSyncTools` 可调捕获上限；web-app 全局管理仍由官方 `dsh-mcp-manager` 负责；ACP 是官方 per-session 平面；headless/CLI **没有**官方 MCP manager，本插件的 headless host half 也不提供管理 UI。测试全局禁用的服务器现在可用（官方 probe 语义），探测后会释放临时 seat；OAuth 行/进行中的授权不会被探测中断。
+| 用途 | 命令 |
+| --- | --- |
+| 运行全部测试，或只跑一个目录 | `npm test`、`npm test -- tests/host` |
+| 查看检查计划与测试文件清单 | `npm run check -- --list` |
+| 单独检查工作流、类型或覆盖率 | `npm run check:static`、`npm run check:typecheck`、`npm run check:tests` |
+| 完整检查并记录分阶段和分文件耗时 | `npm run check -- --profile` |
+| 运行真实 dsh 冒烟测试 | 按[验证指南](docs/RELEASE.md#smoke--what-the-self-hosted-job-runs)设置 `DSH_ANCHOR_CLI` 后运行 `npm run test:smoke` |
 
-**0.2.6 是 0.2.6 线的首个正式版，也是架构 A 的落地版。** 连接层退役进官方 `McpClientHost` 实例（每台服务器一个隔离 seat fiber + 四个只捕获 façade + applier 独占 fan-out），新增按需工具加载与 OAuth 浏览器授权；客户端增加官方 `settings.section.icon` 图标位、OAuth 面板、目录提示与「加载工具」转录行。完整行为变化清单与已延迟项见 `docs/design.md` §5(g)，已知限制见 `docs/acceptance.md`。
+每轮测试默认把临时文件、Node 编译缓存和中间覆盖率报告放在内存里，结束后统一清理。Linux 默认使用 `/dev/shm`，可用 `DSH_TEST_RAM_DIR` 指定其他 tmpfs。macOS 使用 256 MiB 的临时 APFS 内存盘，独立代际验证默认 512 MiB，可用 `DSH_TEST_RAM_MIB` 调整。没有可用内存盘时会报错，显式设置 `DSH_TEST_RAM=0` 可改用系统临时目录。
+
+并发数默认取可用 CPU 数与 14 中的较小值。可用 `DSH_TEST_JOBS` 或 `--jobs 4` 设置，命令行优先。覆盖率摘要在 `.coverage/coverage-summary.json`，计时报告在 `.scratch/check-profiles/`。完整检查还会保留 `lib/` 和 `.smoke/verify/dist/*.tgz`。
 
 ## 排障
 
@@ -145,9 +148,11 @@ dsh plugin --profile web remove dsh-chamber-mcp   # 之后重启实例
 | --- | --- |
 | [`docs/README.en.md`](docs/README.en.md) | 本 README 的英文版 |
 | [`docs/design.md`](docs/design.md) | 架构：宿主/浏览器两半、官方实例挂载 + 按工作区注入模型、设置文档、启动时序、OAuth O2、wire 词汇、行为变化账本、UI 布局参考 |
-| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E15 / C1–C6）、线路已知限制与 0.2.7–0.2.9 门禁证据 |
+| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E15 / C1–C6）、已知限制和 0.2.7–0.3.0 验证记录 |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 发布与 CI 运行手册 |
 
 ## License
 
 [MIT](LICENSE)。本插件取自官方参考实现 `@deepseek-ai/dsh-mcp-client`（Copyright © 2026 DeepSeek, MIT）的是：捕获 façade 与 applier 的胶水代码、`mcp__` 工具命名契约，以及 OAuth 凭据 key / 退出登录语义；transport 与同步/世代切换归挂载的官方实例所有，不再镜像。署名声明见 `LICENSE`。
+
+浏览器端打包了 BSD-3-Clause 许可的 `smol-toml`，声明见 [LICENSE](LICENSE)。

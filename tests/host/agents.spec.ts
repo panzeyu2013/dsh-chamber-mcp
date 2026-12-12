@@ -1,7 +1,7 @@
 /**
  * THE GATING CORE — integration tests for src/agents.ts (the per-agent applier).
  *
- * Mounts the REAL ToolRuntime (0.2.3 recipe: SessionProjections -> SystemPrompt
+ * Mounts the REAL ToolRuntime (SessionData -> SessionProjections -> SystemPrompt
  * -> ToolRuntime -> the tools-injecting factory ctx), real dsh-scope agent
  * contexts (createScope keyed by agent objects), a stubbed workspace registry
  * over real temp directories, and drives the production applier with capture

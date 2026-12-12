@@ -137,7 +137,7 @@ export const EMPTY_DRAFT: AddDraft = {
  * The document normalizer reads an EMPTY oauth object as "absent", so enabling
  * OAuth without a clientId/scope needs one non-empty field. The upstream
  * request budget default is used: the mounted host resolves the same 10 s value
- * whether the field is present or omitted (0.2.3-alpha.4 OAuthSchema).
+ * whether the field is present or omitted (0.3.0-alpha.1 OAuthSchema).
  */
 const OAUTH_ENABLE_SENTINEL_MS = 10_000
 

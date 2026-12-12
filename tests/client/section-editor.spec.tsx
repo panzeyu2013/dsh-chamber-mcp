@@ -64,6 +64,9 @@ describe('editor', () => {
     expect(mounted.text()).toContain(t('editor.errorMany', { count: 2 }))
     expect(calls).toHaveLength(0)
     expect(document.activeElement?.id).toBe('mcp-scope-editor-name')
+    buttonByText(mounted.host.querySelector('[role=alert]')!, t('add.command'))!.click()
+    await flush()
+    expect(document.activeElement?.id).toBe('mcp-scope-editor-command')
   })
 
   it('validates, saves, navigates to the detail and auto-tests the new server', async () => {
@@ -187,7 +190,7 @@ describe('editor', () => {
     await flush()
     buttonByText(mounted.host, t('add.add'))!.click()
     await flush()
-    buttonByText(mounted.host, t('add.importJson'))!.click()
+    buttonByText(mounted.host, t('add.importConfig'))!.click()
     await flush()
     const textarea = dialog().querySelector('textarea')!
     setValue(textarea, JSON.stringify({ mcpServers: { github: { command: 'npx', args: ['-y', 'server-github'] } } }))
@@ -235,18 +238,66 @@ describe('editor', () => {
     expect(document.activeElement?.textContent ?? '').toContain(t('add.add'))
   })
 
+  it('submits only surviving arguments and credential references after removing rows', async () => {
+    const submitted: ServerSaveInput[] = []
+    const mounted = mountSection({ servers: [], overrides: {} }, {
+      addServer: async input => { submitted.push(input); return { ok: true } },
+    })
+    await flush()
+    const field = (id: string) => document.getElementById('mcp-scope-editor-' + id) as HTMLInputElement
+    const byLabel = (label: string) => mounted.host.querySelector<HTMLInputElement>('input[aria-label="' + label + '"]')!
+    const remove = (label: string) => mounted.host.querySelector<HTMLButtonElement>('button[aria-label="' + label + ' 1"]')!
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    field('transport-http').click()
+    await flush()
+    field('transport-stdio').click()
+    await flush()
+    setValue(field('name'), 'edited')
+    setValue(field('command'), 'node')
+    setValue(field('arg-0'), 'old.js')
+    setValue(field('env-key-0'), 'OLD')
+    setValue(byLabel(t('add.secretValueLabel') + ' 1'), 'obsolete')
+    buttonByText(mounted.host, t('add.argAdd'))!.click()
+    await flush()
+    buttonByText(mounted.host, t('add.envAdd'))!.click()
+    await flush()
+    setValue(field('arg-1'), 'new.js')
+    setValue(field('env-key-1'), 'KEY')
+    setValue(byLabel(t('add.credentialRef') + ' 2'), 'REF')
+    setValue(byLabel(t('add.secretValueLabel') + ' 2'), 'current')
+    remove(t('add.argRemove')).click()
+    await flush()
+    remove(t('add.envRemove')).click()
+    await flush()
+    expect(remove(t('add.envRemove')).disabled).toBe(true)
+    expect(remove(t('add.argRemove')).disabled).toBe(true)
+    buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+    await flush()
+    expect(submitted).toMatchObject([{
+      server: { args: ['new.js'], env: { KEY: '${credential:REF}' } },
+      secrets: [{ ref: 'REF', value: 'current' }],
+    }])
+    expect(JSON.stringify(submitted)).not.toMatch(/OLD|obsolete|old\.js/)
+  })
+
   it('shows and hides a typed secret value', async () => {
     const mounted = mountSection({ servers: [], overrides: {} })
     await flush()
     buttonByText(mounted.host, t('add.add'))!.click()
     await flush()
     const secret = mounted.host.querySelector<HTMLInputElement>('input[aria-label="' + t('add.secretValueLabel') + ' 1"]')!
+    setValue(secret, 'fixture-value')
     expect(secret.type).toBe('password')
     buttonsOf(mounted.host)
       .find((button) => (button.getAttribute('aria-label') ?? '').startsWith(t('editor.showSecret')))!
       .click()
     await flush()
-    expect(mounted.host.querySelector<HTMLInputElement>('input[aria-label="' + t('add.secretValueLabel') + ' 1"]')!.type).toBe('text')
+    expect(secret.type).toBe('text')
+    buttonsOf(mounted.host).find(button => button.getAttribute('aria-label') === t('editor.hideSecret') + ' 1')!.click()
+    await flush()
+    expect(secret.type).toBe('password')
+    expect(secret.value).toBe('fixture-value')
   })
 
 
@@ -326,7 +377,7 @@ describe('editor', () => {
     await flush()
     buttonByText(mounted.host, t('add.add'))!.click()
     await flush()
-    buttonByText(mounted.host, t('add.importJson'))!.click()
+    buttonByText(mounted.host, t('add.importConfig'))!.click()
     await flush()
     setValue(
       dialog().querySelector('textarea')!,
@@ -813,7 +864,7 @@ describe('editor: alpha.2 advanced fields', () => {
     await flush()
     buttonByText(mounted.host, t('add.add'))!.click()
     await flush()
-    buttonByText(mounted.host, t('add.importJson'))!.click()
+    buttonByText(mounted.host, t('add.importConfig'))!.click()
     await flush()
     setValue(
       dialog().querySelector('textarea')!,
@@ -1067,5 +1118,161 @@ describe('editor: alpha.2 advanced fields', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('configuration previews', () => {
+  it.each(['stdio', 'http'])('keeps pasted %s secrets out of the definition and appends non-blank rows', async (transport) => {
+    const submitted: ServerSaveInput[] = []
+    const mounted = mountSection({ servers: [], overrides: {} }, {
+      addServer: async (input) => { submitted.push(input); return { ok: true } },
+    })
+    await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    const input = (id: string) => document.getElementById('mcp-scope-editor-' + id) as HTMLInputElement
+    setValue(input('name'), 'pasted')
+    const readText = vi.fn<() => Promise<string>>()
+    vi.stubGlobal('navigator', { clipboard: { readText } })
+    const paste = async (key: 'add.pasteCommand' | 'add.pasteEnv' | 'add.pasteHeaders', text: string) => {
+      readText.mockResolvedValueOnce(text)
+      buttonByText(mounted.host, t(key))!.click()
+      await flush()
+    }
+    try {
+      const local = transport === 'stdio'
+      if (local) {
+        await paste('add.pasteCommand', 'node "app path/index.js" --verbose')
+        expect(input('command').value).toBe('node')
+        expect(mounted.text()).toContain(t('paste.argsImported', { count: 2 }))
+      } else {
+        input('transport-http').click()
+        await flush()
+        setValue(input('url'), 'https://example.test/mcp')
+      }
+      const key = local ? 'add.pasteEnv' : 'add.pasteHeaders'
+      await paste(key, '   ')
+      expect(mounted.text()).toContain(t('paste.noneFound'))
+      await paste(key, local ? 'API_KEY=private-one' : 'Api-Key: private-one')
+      await paste(key, local ? 'AUTH_TOKEN=private-two' : 'Auth-Token: private-two')
+      expect(mounted.text()).toContain(t(local ? 'paste.envImported' : 'paste.headersImported', { count: 1 }))
+      buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+      await flush()
+      expect(submitted).toHaveLength(1)
+      const { server, secrets } = submitted[0]!
+      expect(secrets).toEqual([{ ref: 'API_KEY', value: 'private-one' }, { ref: 'AUTH_TOKEN', value: 'private-two' }])
+      expect(server).toMatchObject(local
+        ? { command: 'node', args: ['app path/index.js', '--verbose'], env: { API_KEY: '${credential:API_KEY}', AUTH_TOKEN: '${credential:AUTH_TOKEN}' } }
+        : { headers: { 'Api-Key': '${credential:API_KEY}', 'Auth-Token': '${credential:AUTH_TOKEN}' } })
+      expect(JSON.stringify(server)).not.toContain('private-')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('retains a typed command when clipboard access is denied or the text is empty', async () => {
+    const mounted = mountSection({ servers: [], overrides: {} })
+    await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    const command = document.getElementById('mcp-scope-editor-command') as HTMLInputElement
+    setValue(command, 'node')
+    const paste = buttonByText(mounted.host, t('add.pasteCommand'))!
+    const readText = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValueOnce(' ')
+    vi.stubGlobal('navigator', { clipboard: { readText } })
+    try {
+      paste.click()
+      await flush()
+      expect(mounted.text()).toContain(t('clipboard.readFailed'))
+      expect(command.value).toBe('node')
+      paste.click()
+      await flush()
+      expect(command.value).toBe('node')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('ignores a late clipboard response after typing and clears the text on cancel', async () => {
+    const mounted = mountSection({ servers: [], overrides: {} })
+    await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    const open = () => buttonByText(mounted.host, t('add.importConfig'))!.click()
+    open()
+    await flush()
+    let finish!: (text: string) => void
+    const readText = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))
+    vi.stubGlobal('navigator', { clipboard: { readText } })
+    try {
+      buttonByText(dialog(), t('import.paste'))!.click()
+      const input = dialog().querySelector('textarea')!
+      setValue(input, 'manual text')
+      finish('late response')
+      await flush()
+      expect(input.value).toBe('manual text')
+      dialog().querySelector<HTMLButtonElement>(`button[aria-label="${t('action.cancel')}"]`)!.click()
+      await flush()
+      open()
+      await flush()
+      expect(dialog().querySelector('textarea')!.value).toBe('')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('reviews the Codex command before save and never stages its credentials', async () => {
+    const added: ServerSaveInput[] = []
+    const mounted = mountSection({ servers: [], overrides: {} }, {
+      addServer: async (input) => { added.push(input); return { ok: true } },
+    })
+    await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    buttonByText(mounted.host, t('add.importConfig'))!.click()
+    await flush()
+    setValue(dialog().querySelector('textarea')!, `
+      [mcp_servers.local]
+      command = "/my bin/node"
+      args = ["app.js"]
+      env = { TOKEN = "private-value" }
+      [mcp_servers.skip]
+      command = "node"
+      environment_id = "other"
+    `)
+    buttonByText(dialog(), t('import.parse'))!.click()
+    await flush()
+    expect(dialog().textContent).toContain(t('import.skipped', { count: 1 }))
+    buttonByText(dialog(), t('editor.importUse', { name: 'local' }))!.click()
+    await flush()
+    expect(mounted.text()).toContain(t('import.reviewCommand'))
+    expect(mounted.text()).toContain(t('import.droppedFields', { field: 'env' }))
+    expect(added).toHaveLength(0)
+    buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+    await flush()
+    expect(added).toMatchObject([{ server: { serverName: 'local', command: '/my bin/node', args: ['app.js'] }, secrets: [] }])
+    expect(JSON.stringify(added)).not.toContain('private-value')
+    expect(mounted.live.doc.overrides).toEqual({})
+  })
+
+  it('labels the Claude Code project and respects its disabled switch', async () => {
+    const mounted = mountSection({ servers: [], overrides: {} })
+    await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    buttonByText(mounted.host, t('add.importConfig'))!.click()
+    await flush()
+    setValue(dialog().querySelector('textarea')!, JSON.stringify({
+      projects: { '/work/tree': { mcpServers: { cli: { command: 'node' } }, disabledMcpServers: ['cli'] } },
+    }))
+    buttonByText(dialog(), t('import.parse'))!.click()
+    await flush()
+    const choose = buttonsOf(dialog()).find((button) => button.textContent?.includes('/work/tree'))!
+    expect(choose.textContent).toContain(t('status.disabled'))
+    choose.click()
+    await flush()
+    expect(mounted.text()).toContain(t('editor.importedDisabled'))
+    expect((document.getElementById('mcp-scope-editor-cwd') as HTMLInputElement).value).toBe('/work/tree')
+    expect(mounted.live.doc.servers).toHaveLength(0)
   })
 })

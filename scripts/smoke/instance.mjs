@@ -7,21 +7,24 @@
 // Wire generation used below:
 // slash typert endpoints (/api/settings/describe etc.), payloads {args:{...}}
 // inside the client-request envelope, launch-token cookie auth.
-import { execFileSync, spawn } from 'node:child_process'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import semver from 'semver'
+import { inheritsTestRam } from '../lib/test-ram.mjs'
 
 export const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..')
 export const SMOKE = join(ROOT, '.smoke')
+export const WORK = inheritsTestRam() ? mkdtempSync(join(tmpdir(), 'smoke-')) : SMOKE
+export const FIXTURE_TOOLS = ['mcp__fixture__echo', 'mcp__fixture__env_report']
 
 /**
  * The generation range every `@deepseek-ai/dsh-*` peer declares. The driver
  * gates on the DECLARED range rather than a hand-kept list of generations, so
  * it can never refuse a CLI the runtime itself accepts (or wave through one the
- * runtime refuses): `0.2.1` must pass while `0.1.7-alpha.2` must fail, and the
- * manifest stays the one place that decides.
+ * runtime refuses). CI additionally requires the exact dev pin.
  *
  * @throws when the dsh peers stop sharing one range — the gate would then be
  *   ambiguous, and the manifest should be fixed rather than guessed around.
@@ -62,9 +65,10 @@ export function cliVersion(cliPath) {
   }
 }
 
+let packed
 /**
- * Pack the plugin from the WORKING TREE into `.smoke/` and return the tarball
- * path. Always packs: the file name carries only name+version, so a tarball
+ * Pack the WORKING TREE once per driver process. Never trust a pre-existing
+ * path on disk: the file name carries only name+version, so a tarball
  * left by an earlier revision is indistinguishable by name — and the install
  * step would then exercise that OLD package while the run reports green (the
  * failure mode the scratch-home wipe alone did not close).
@@ -72,14 +76,17 @@ export function cliVersion(cliPath) {
  * @returns absolute path of the freshly packed tarball.
  */
 export function packPluginTgz() {
+  if (packed) return packed
   const meta = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  mkdirSync(SMOKE, { recursive: true })
   execFileSync('npm', ['pack', '--pack-destination', SMOKE], {
     cwd: ROOT,
     stdio: 'inherit',
     // npm must never write to the (possibly read-only) user HOME.
-    env: { ...process.env, npm_config_cache: join(SMOKE, 'npm-cache') },
+    env: { ...process.env, npm_config_cache: join(WORK, 'npm-cache') },
   })
-  return join(SMOKE, `${meta.name}-${meta.version}.tgz`)
+  packed = join(SMOKE, `${meta.name}-${meta.version}.tgz`)
+  return packed
 }
 
 /**
@@ -98,6 +105,60 @@ export function maskSecrets(text) {
   return String(text).replace(/([?&\s]|^)token=[A-Za-z0-9._~-]+/gim, '$1token=[redacted]')
 }
 
+/**
+ * Environment handed to the installer (`dsh plugin --profile web add`). It is
+ * deliberately CONTROLLED rather than inherited: the profile owns its package
+ * manager and store, while the invoking process (usually `npm run test:smoke`)
+ * carries npm's own config channel — and the first install into a freshly wiped
+ * scratch home failed while inheriting it. PATH, the DSH home contract and any
+ * proxy/CA settings are forwarded; everything else is the profile's business.
+ * Every run since has passed through the documented entry point.
+ *
+ * @returns the child environment.
+ */
+function installerEnv(home) {
+  const proxy = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) =>
+        /^(https?|no)_proxy$/i.test(key) ||
+        ['TMPDIR', 'TMP', 'TEMP', 'NODE_COMPILE_CACHE'].includes(key) ||
+        key === 'NODE_EXTRA_CA_CERTS' ||
+        // A scratch home inside a checkout whose package.json declares
+        // `packageManager` makes corepack's strict mode refuse pnpm; RELEASE.md
+        // documents `COREPACK_ENABLE_STRICT=0` as the workaround, so the driver
+        // has to forward it instead of filtering it out.
+        key === 'COREPACK_ENABLE_STRICT',
+    ),
+  )
+  return {
+    ...proxy,
+    PATH: dirname(NODE) + ':' + (process.env.PATH ?? ''),
+    DSH_HOME: home,
+    HOME: join(WORK, 'homedir'),
+    DSH_TELEMETRY_DISABLED: '1',
+  }
+}
+
+/** Exercise the profile installer and verify its result independently of CLI output. */
+export function installPlugin(home, tgz, say) {
+  const { name, version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  say(`anchor CLI: ${ANCHOR_CLI} (dsh@${cliVersion(ANCHOR_CLI)})`)
+  say(`tarball: ${tgz}`)
+  const add = spawnSync(NODE, [ANCHOR_CLI, 'plugin', '--profile', 'web', 'add', `file:${tgz}`], {
+    env: installerEnv(home), encoding: 'utf8', timeout: 180_000,
+  })
+  if (add.error) throw add.error
+  if (add.status !== 0) {
+    throw new Error(`dsh plugin add failed (${add.status}): ${maskSecrets(add.stderr || add.stdout).slice(-1200)}`)
+  }
+  const profile = join(home, 'profiles', 'web')
+  const bundles = JSON.parse(readFileSync(join(profile, 'package.json'), 'utf8')).dsh.profile.bundles
+  if (!bundles.includes(name)) throw new Error(`profile does not include ${name} after add`)
+  const installed = JSON.parse(readFileSync(join(profile, 'node_modules', name, 'package.json'), 'utf8'))
+  if (installed.version !== version) throw new Error(`installed ${name}@${installed.version} != working tree ${version}`)
+  say(`installed: ${name}@${installed.version} from ${tgz.split('/').pop()}`)
+}
+
 export class Instance {
   constructor({ home, port, label = 'smoke' }) {
     this.home = home
@@ -106,7 +167,7 @@ export class Instance {
     this.child = null
     this.base = `http://127.0.0.1:${port}`
     this.logPath = join(SMOKE, 'logs', `${label}.log`)
-    this.jarPath = join(SMOKE, 'logs', `${label}-cookies.txt`)
+    this.jarPath = join(WORK, `${label}-cookies.txt`)
     mkdirSync(join(SMOKE, 'logs'), { recursive: true })
     mkdirSync(this.home, { recursive: true })
   }
@@ -133,9 +194,12 @@ export class Instance {
       // path pinned the smoke to one machine and to an unsupported major.
       PATH: (process.env.DSH_SMOKE_NODE_BIN_DIR ?? dirname(process.execPath)) + ':' + (process.env.PATH ?? ''),
       DSH_HOME: this.home,
-      HOME: join(SMOKE, 'homedir'),
+      HOME: join(WORK, 'homedir'),
+      XDG_CONFIG_HOME: join(WORK, 'config'),
+      XDG_DATA_HOME: join(WORK, 'data'),
+      XDG_CACHE_HOME: join(WORK, 'cache'),
       DSH_TELEMETRY_DISABLED: '1',
-      npm_config_cache: join(SMOKE, 'npm-cache'),
+      npm_config_cache: join(WORK, 'npm-cache'),
       ...extraEnv,
     }
     this.child = spawn(NODE, [ANCHOR_CLI, 'web', '--no-open', '--port', String(this.port)], {
@@ -151,7 +215,7 @@ export class Instance {
       if (m) {
         const url = new URL(m[1])
         const token = url.searchParams.get('token')
-        // rc.1 mints the authority-bound cookie on GET /?token=… (303). Bootstrap it.
+        // The web server mints the authority-bound cookie on GET /?token=… (303). Bootstrap it.
         const res = await fetch(url.href, { redirect: 'manual' }).catch(() => null)
         const setCookies = res?.headers.getSetCookie?.() ?? []
         if (setCookies.length === 0 && token) log(`note: no cookie minted (status ${res?.status})`)
@@ -164,7 +228,7 @@ export class Instance {
     throw new Error(`instance ${this.label} did not come up in ${timeoutMs}ms`)
   }
 
-  /** RPC call over the rc.1 slash-typert wire. */
+  /** RPC call over the slash-typert wire. */
   async rpc(namespaceMethod, args = {}) {
     const [ns, method] = namespaceMethod.split('/')
     const url = `${this.base}/api/${ns}/${method}`
@@ -185,10 +249,33 @@ export class Instance {
     return out.value
   }
 
+  /** Wait for both fixture tools, including after a restart without a settings edit. */
+  async waitForFixtureTools() {
+    const url = new URL('/api/mcp-scope.tools?server=fixture', this.base)
+    const signal = AbortSignal.timeout(15_000)
+    while (!signal.aborted) {
+      const res = await fetch(url, { signal, headers: { Cookie: this.cookies } })
+      const body = await res.json()
+      const names = body.ok ? body.value.tools.map((tool) => tool.publicName) : []
+      if (FIXTURE_TOOLS.every((name) => names.includes(name))) return names
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    throw new Error('Fixture tools did not sync within 15 seconds')
+  }
+
   async stop() {
     if (!this.child) return
-    this.child.kill('SIGTERM')
-    await new Promise((r) => { this.child.once('exit', r); setTimeout(r, 3000) })
+    const child = this.child
+    if (child.exitCode == null && child.signalCode == null) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => child.kill('SIGKILL'), 3000)
+        child.once('exit', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+        child.kill('SIGTERM')
+      })
+    }
     this.child = null
   }
 }

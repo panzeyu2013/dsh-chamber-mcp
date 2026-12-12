@@ -3,20 +3,25 @@
 ## CI (push / tags / PR)
 
 `.github/workflows/ci.yml` runs the SAME validation chain on every push to
-`main`/`master`, every `v*` tag push, and every PR against **Node 24** (chamber norm: a
-tag can never publish an untested commit; release.yml additionally re-runs
-the full gate itself because tag-triggered workflows run in parallel). The
+`main`/`master`, every `v*` tag push, and every PR using **Node 24.22.3** from `.nvmrc`. A
+tag runs CI and release.yml in parallel, so the release job repeats the full gate. The
 first step verifies workflow action pins and release structure
 (`node scripts/verify-workflow-action-pins.mjs`, the script the
 `verify:workflows` alias wraps); installs are frozen `npm ci` with a
 lockfile-not-rewritten assert. The workflow is also dispatchable so the
 self-hosted live-smoke lane is reachable.
 
-1. `npm ci`
-2. `npm run typecheck` — src + tests, two tsconfigs
-3. `npm run test:coverage` — vitest suite (unit + integration; hermetic, no network) under the coverage gate
-4. `npm run build` — host ESM + client bundle + d.ts
-5. `npm run verify:package` — packs the artifact and asserts:
+CI runs `npm run check -- --profile` after installation. The release workflow
+uses the same plan via `npm run check`. The runner checks workflow pins, then
+shares its job limit across the following independent checks.
+
+- `npm run typecheck` checks source and test projects.
+- `npm run test:coverage` runs the Vitest unit and integration suites with real
+  local stdio and loopback fixtures. The V8 thresholds are 94% for lines and
+  statements, 87% for branches and 93% for functions. A complete run requires
+  at least one passing test in every discovered spec or test file.
+- `npm run verify:package` runs `npm run build` (host ESM, browser bundle and
+   declarations), packs those bytes and performs the following checks.
    - tarball asserts the required entries (`lib/index.js`, `lib/client.js`,
      `lib/types/**`, `cordis.patch.yml`, `LICENSE`, `README.md`, `package.json`,
      `icon.svg`)
@@ -30,20 +35,40 @@ self-hosted live-smoke lane is reachable.
      `tool.call.toolview` view per discovered MCP tool, renders the running and
      settled rows with their distinct state treatment, and expands on a click;
    - the build is deterministic (second build byte-identical).
-6. Artifact upload of the tarball.
 
-A **live smoke job** (M0/M1 against a real instance of the declared line —
-currently dsh 0.2.3-alpha.4) is available as `workflow_dispatch` on a
-self-hosted runner tagged `dsh-smoke` (see §Smoke). `DSH_SMOKE_ANCHORS` is a
-REQUIRED repository variable for that job: a comma-separated list of anchor CLI
-paths inside the declared peer range. An empty value fails the job; the
-driver's built-in default anchor is the chamber gateway CLI (currently
-0.2.3-alpha.3, which does NOT satisfy `^0.2.3-alpha.4`), so the range gate alone no
-longer excludes it: the declared-line run must name the alpha.4 CLI explicitly
-and the transcript must record `dsh@0.2.3-alpha.4`. The job never
-runs on ordinary runners. There is deliberately **no cross-line `compat`
-matrix**: the plugin declares ONE support line and the dev pin, the CI
-typecheck and the smoke all name it.
+CI uploads the tarball, coverage summary and timing profile separately.
+
+### Local runs
+
+`npm run check -- --list` shows the plan without allocating storage. Use
+`--jobs N` to override `DSH_TEST_JOBS` (default up to 14 available CPUs).
+The first failure stops new work from starting. `--continue` schedules the
+remaining checks and retains the failure. For quick feedback use
+`npm test -- tests/client`, `npm test -- --shard=1/2` or `npm run test:watch`.
+Filtered runs skip the whole-suite file check. Use the unfiltered full
+gate for release evidence.
+
+The supervisor gives every run its own temporary directory, Node compile
+cache, Vitest cache and staging area. Linux requires a writable tmpfs
+at `/dev/shm` or `DSH_TEST_RAM_DIR`. macOS attaches an APFS RAM disk with
+`nobrowse` (256 MiB by default, 512 MiB for the generation install, configurable
+with `DSH_TEST_RAM_MIB`). For restricted hosts or small mounts set
+`DSH_TEST_RAM=0` to use system temp. The generation check reuses the npm
+download cache and installs a fresh dependency tree outside the checkout.
+The supervisor stops remaining child processes and reclaims temporary files
+on completion, failure or a handled interrupt.
+
+Durable outputs are `lib/`, `.smoke/verify/dist/*.tgz`,
+`.coverage/coverage-summary.json` and optional timing reports in
+`.scratch/check-profiles/`. A timing report includes job and per-file durations,
+case counts and job exit codes. The smoke driver also retains its own package
+and transcripts under `.smoke/`.
+
+The manual **live smoke job** uses a self-hosted runner tagged `dsh-smoke`.
+Set the repository variable `DSH_SMOKE_ANCHORS` to a comma-separated list of
+absolute CLI paths. CI reads the exact version from the
+`@deepseek-ai/dsh-mcp-client` devDependency and rejects missing paths, empty
+lists and version mismatches. The current pin is **dsh 0.3.0-alpha.1**.
 
 Dependency updates are **manual**: Dependabot is disabled by maintainer choice
 (there is no `.github/dependabot.yml`), so action pins and the pinned
@@ -93,23 +118,18 @@ npm install --package-lock-only --no-audit --no-fund
 #     framework pins. Any other generation means auditing a new line (see
 #     §Auditing a new upstream line, trap 6) and then needs that line's three
 #     framework pins; the install stays exact.
-node scripts/verify-generation.mjs 0.2.3-alpha.4   # must end with PASS
+node scripts/verify-generation.mjs 0.3.0-alpha.1   # must end with PASS
 
 # 2. release mechanics
 node scripts/release-notes.mjs "$(node -p "require('./package.json').version")"   # notes compose
 node scripts/verify-workflow-action-pins.mjs                                      # pins + release structure
 
-# 3. live smoke on the smoke machine — ONE run per declared line, and the
-#    window is exactly one line: dsh 0.2.3-alpha.4. The peer range IS the
-#    support window, so a declared line without a run is an unverified claim;
-#    the driver itself gates on the declared range and names an anchor outside
-#    it. Install the anchor in a scratch directory, then point at its CLI:
-#      npm install --prefix <scratch>/dsh@0.2.3-alpha.4 @deepseek-ai/dsh@0.2.3-alpha.4
-export DSH_ANCHOR_CLI=<scratch>/dsh@0.2.3-alpha.4/node_modules/@deepseek-ai/dsh/lib/bin.js
+# 3. Run once on the exact CLI for the declared line.
+version=$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-mcp-client']")
+anchor="$PWD/.scratch/dsh@$version"
+npm install --prefix "$anchor" "@deepseek-ai/dsh@$version"
+export DSH_ANCHOR_CLI="$anchor/node_modules/@deepseek-ai/dsh/lib/bin.js"
 npm run test:smoke
-#    In CI the same run is the workflow_dispatch smoke job; it REQUIRES
-#    DSH_SMOKE_ANCHORS (comma-separated CLI paths of the declared line) and
-#    hard-fails when the variable is empty.
 
 # 3a. REAL-BROWSER pass — REQUIRED before a STABLE tag. A prerelease may ship
 #     with it outstanding, and must say so in its release notes. In a real
@@ -273,8 +293,8 @@ for the published bytes; verify the downloaded asset against it.
 Compatibility notes for consumers:
 
 - The dsh loader resolves the row module from the profile dir (pnpm) or the
-  dsh installation; the published tarball is exactly what
-  `dsh plugin --profile web add dsh-chamber-mcp` installs. On this line the
+  dsh installation; install a GitHub Release asset with
+  `dsh plugin --profile web add <tgz-url>`. On this line the
   plugin mounts an official `McpClientHost` instance per configured server, so
   `@deepseek-ai/dsh-mcp-client` must be present in the rotation (it is a
   REQUIRED peer now) and browser authorization additionally needs
@@ -295,45 +315,23 @@ Compatibility notes for consumers:
   only), and `@modelcontextprotocol/client` is not declared by the plugin at
   all: the mounted official instance brings its own SDK copy, so none of it is
   part of a consumer install.
-- **Support window: exactly ONE line — `^0.2.3-alpha.4`** (cordis
-  `~4.2.0-alpha.3`), which is also the compile anchor and the dev pin: dsh
-  **0.2.3-alpha.4** with `@deepseek-ai/cordis` **4.2.0-alpha.3**,
-  `@deepseek-ai/cordis-plugin-loader` **1.2.0-alpha.3** and schemastery
-  **~3.20.0-alpha.3** (a single range; the 0.2.2-line union is gone). The
-  previous multi-line window (0.2.0/0.2.1/0.2.2) is CLOSED: **0.2.5 is the
-  frozen last release of the old line**, and `0.2.6` is the first stable
-  release of the single-line series. The runtime preflight evaluates the peer
-  range against the host's own version and refuses an out-of-range bundle, so an
-  old-line instance must upgrade dsh first.
-- **There is no cross-line `compat` matrix any more.** `npm run check`
-  compiles the dev pin and `node scripts/verify-generation.mjs 0.2.3-alpha.4`
-  compiles the same single line in a scratch tree (no `--pin`), so a peer claim
-  is never wider than an actual compile. A future generation move re-pins this
-  one line in `package.json` and `ci.yml`; the old lines are not carried. The
-  0.1.5/0.1.6 plugin generation — the shared settings namespace
-  (`installSection`/`settingsScope`) and the plugin's own text projection — is
-  long gone (removed at 0.2.0); do not reintroduce per-generation feature paths
-  for a line nobody declares. The mounted instance still owns the definition
-  build through the official `createMcpToolDefinition` adapter (its projection
-  hook is `projectContent`, installed before `tools/post-execute` policies);
-  the plugin captures the built definitions instead of building any.
+- **Support window.** The source targets dsh **0.3.0-alpha.1**, with peers
+  `^0.3.0-alpha.1` and Cordis `~4.2.0-alpha.4`. Use Cordis `4.2.0-alpha.4`,
+  `cordis-plugin-loader` `1.2.0-alpha.4` and schemastery `~3.20.0-alpha.4`.
+  Match upstream's Node engine `^24.22.3 || >=26.13.1`. The runtime preflight
+  refuses out-of-range hosts. Keep one generation across direct and transitive
+  dsh packages. `verify:package` checks the manifest and lockfile, and
+  `node scripts/verify-generation.mjs 0.3.0-alpha.1` checks a fresh resolution.
 - **What the generation publishes.** The mounted instance contributes a
   literal `mcp:<server>` system-prompt section (the server's `initialize`
   instructions, `interpolate:false`) and an `mcpResources` provider; the
   applier replays both into the scope of each agent whose workspace enables the
   server (once per epoch, retracted on gate close/teardown). Enablement is the
   only gate — a tool-less server still publishes its context.
-- **The live smoke runs against an anchor in the support window — one run per
-  declared line, and there is exactly one line: dsh 0.2.3-alpha.4.** Point
-  `DSH_ANCHOR_CLI` at that line's CLI (for a local run,
-  `npm install @deepseek-ai/dsh@0.2.3-alpha.4` in a scratch directory and point
-  at its `@deepseek-ai/dsh/lib/bin.js`; the driver's built-in default is the
-  chamber gateway anchor (0.2.3-alpha.3, which does NOT satisfy `^0.2.3-alpha.4`),
-  so pin the alpha.4 CLI explicitly and check the transcript names it);
-  each transcript records the version it used. In CI the workflow_dispatch
-  smoke job REQUIRES `DSH_SMOKE_ANCHORS` and hard-fails when it is unset.
-  Note that the M1 driver installs through
-  `dsh plugin add`, which delegates to pnpm inside the profile directory: on a
+- **Live verification.** Install and boot with the same `DSH_ANCHOR_CLI` as
+  in the checklist and verify the version in both transcripts. The driver's
+  fallback path is the local Chamber gateway, which can be on a different line.
+  Both drivers run `dsh plugin add`, which delegates to pnpm. On a
   checkout whose `package.json` declares `packageManager`, corepack's strict
   mode can refuse the install: use a scratch `pnpm` shim (or export
   `COREPACK_ENABLE_STRICT=0`). pnpm also reads its USER config through
@@ -397,56 +395,29 @@ Compatibility notes for consumers:
      against the 0.2.0 dependency set — the refusal came from the declared
      range alone. Widen or bump the peers as part of the new-line audit, and
      run the smoke on the new anchor as the proof.
-   6. **The one declared line (0.2.3-alpha.4): pin the whole generation and
-      its framework set; once it IS the dev pin, audit it with NO `--pin`.**
-      The 28 `@deepseek-ai/dsh-*` devDependencies move to `0.2.3-alpha.4`,
-      `@deepseek-ai/cordis` to `4.2.0-alpha.3`,
-      `cordis-plugin-loader` to `1.2.0-alpha.3`, and schemastery to a single
-      `~3.20.0-alpha.3` (the old `^3.18.4 || ~3.18.6-alpha.2` union existed only
-      to bridge the old lines and is gone with the single-line window). The
-      0.2.3-alpha.4 audit was measured on 2026-12-07: the patched tree compiles
-      and passes the full suite (55 files / 1096 tests) against the installed set, and
-      `node scripts/verify-generation.mjs 0.2.3-alpha.4` prints PASS with NO
-      `--pin` — the scratch manifest re-pins the generation's own packages and
-      keeps the dev tree's framework pins, so nothing else is owed. To audit a
-      DIFFERENT generation before declaring it, pass its three framework pins
-      explicitly; the guard keeps the install EXACT, so the closure is complete
-      and the framework types are exercised. Two adaptations were needed for
-      this line and should be expected on the next move: `ctx.root` is gone
-      (three reads become `ctx[Context.root]` with a VALUE import of
-      `Context`), and `dsh-system-prompt` now injects `sessionProjections`
-      (the test mount recipe is `tests/support/mount-real.ts`: mount
-      `SessionProjectionRegistry` → `SystemPrompt` → `ToolRuntime` → the
-      tools-injecting factory ctx; a bare `ctx.plugin(SystemPrompt)` stays
-      PENDING and `fiber.await()` resolves for a pending fiber). The official
-      `createMcpToolDefinition` output schema also gained a `description` on
-      `content.items` (test assertion widened). There is no cross-line matrix
-      and no legacy compatibility: a future generation move re-pins this single
-      line here, in `package.json` and in `ci.yml`, and 0.2.5 stays the frozen
-      last release of the old line.
+   6. **Verify the service chain.** Once the new generation is the dev pin,
+      run the scratch check without `--pin`. Mount the official services in
+      dependency order in `tests/support/mount-real.ts` and ensure the final
+      tools injection activates. Cordis can resolve `fiber.await()` while a
+      missing dependency still leaves the fiber pending.
 
 ## Smoke — what the self-hosted job runs
 
-`npm run test:smoke` = `scripts/smoke/m1.mjs` (fresh install → settings
-describe/mutate → two-workspace model-facing tool capture; the R3 verdict is
-transcript evidence, not an exit-code assertion) then `scripts/smoke/m0.mjs`
-(install, inventory, revision conflict, credentials, gate). Both drivers **pack
-the plugin from the working tree on every run** and drive the install *and* the
-boot through the anchor CLI (`scripts/smoke/instance.mjs`'s `ANCHOR_CLI`, from
-`DSH_ANCHOR_CLI`; it must be a CLI of the declared line — the driver's built-in
-default is the chamber gateway anchor (0.2.3-alpha.3, which does NOT satisfy
-`^0.2.3-alpha.4`), so pin the alpha.4 CLI explicitly and check the transcript's
-version line) — and CI additionally asserts the exact version in `ci.yml`,
-recording the anchor version, tarball path and installed artifact at
-the top of the transcript; both fail the run if the installed version differs
-from `package.json`, and m0 additionally fails if the install exits non-zero or
-the profile does not gain the bundle. The workflow_dispatch smoke job requires
-`DSH_SMOKE_ANCHORS` and hard-fails when it is unset. Prereqs on the
-runner: writable repo checkout, that anchor CLI, pnpm on PATH, registry network
-for pnpm; everything else lands under `.smoke/` (gitignored). Each driver writes
-its transcript to `.smoke/logs/{M0,M1}-raw.log` (M1 also keeps the captured LLM
-requests there); transcripts are evidence for that run, not repo content, and are
-never committed.
+`npm run test:smoke` packs the working tree once. M1 and M0 each install the
+same new tarball in a fresh home with the selected CLI and verify the profile
+bundle and installed version. Use a writable checkout, pnpm on PATH and
+registry access. Set `DSH_ANCHOR_CLI` to the exact CLI from the pre-tag checklist.
+
+- M1 waits for the synced fixture and both session snapshots, then sends
+  distinct prompts to a loopback DeepSeek Messages endpoint. Both fixture
+  tools must appear in the enabled workspace and no fixture tool may appear
+  in the other. A missing model request, timeout or mismatch fails the job.
+  The capture retains only the workspace label, model and tool names.
+- M0 verifies the inventory icon, revision conflict, credential redaction,
+  tool synchronization before and after a host restart, and workspace edits.
+
+Read the local transcripts in `.smoke/logs/{M0,M1}-raw.log` and M1's
+`.smoke/logs/llm-requests.jsonl`. Keep these files out of version control.
 
 ## Rollback
 

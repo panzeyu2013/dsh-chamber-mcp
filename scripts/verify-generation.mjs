@@ -4,10 +4,10 @@
 // single declared line; CI's `check` job only compiles the dev pin, and there
 // is no cross-line compatibility matrix any more.
 //
-//   node scripts/verify-generation.mjs 0.2.3-alpha.4
+//   node scripts/verify-generation.mjs 0.3.0-alpha.1
 //
-// The scratch tree is <ROOT>/.scratch/verify-generation/<generation>/: a copy of
-// src, tests and the two typecheck tsconfigs plus a package.json derived from
+// The scratch tree lives outside the checkout so NodeNext cannot fall back to
+// the dev install. It contains src, tests, both tsconfigs and a manifest derived from
 // this one with every @deepseek-ai/dsh-* dependency pinned to <generation>.
 // tsc runs with --noEmit against src (tsconfig.json) and tests
 // (tsconfig.tests.json); the run costs one npm install plus two tsc passes.
@@ -27,10 +27,13 @@
 //     --pin @deepseek-ai/schemastery@~3.18.5
 
 import { execFileSync, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { assertDshGeneration } from './lib/dsh-generation.mjs'
+import { inheritsTestRam, runInTestRam } from './lib/test-ram.mjs'
 
 const ROOT = join(fileURLToPath(import.meta.url), '..', '..')
 
@@ -90,28 +93,28 @@ for (const [name, range] of extraPins) {
 }
 manifest.name = `${manifest.name}-verify-generation`
 manifest.version = '0.0.0'
-delete manifest.prepack
+delete manifest.scripts
 delete manifest.packageManager
 
-const dir = join(ROOT, '.scratch', 'verify-generation', generation)
-rmSync(dir, { recursive: true, force: true })
-mkdirSync(dir, { recursive: true })
+if (!inheritsTestRam()) {
+  // Leave room for a full node_modules tree. As with npm ci, reuse npm's
+  // download cache across runs while resolving a brand new dependency tree.
+  process.env.DSH_TEST_RAM_MIB ??= '512'
+  process.exit(await runInTestRam(process.execPath, process.argv.slice(1), { isolateNpmCache: false }))
+}
+const dir = mkdtempSync(join(tmpdir(), 'generation-' + generation + '-'))
 writeFileSync(join(dir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
 for (const entry of ['src', 'tests', 'scripts', 'tsconfig.json', 'tsconfig.tests.json', 'cordis.patch.yml', 'vitest.config.ts', 'LICENSE']) {
   cpSync(join(ROOT, entry), join(dir, entry), { recursive: true })
 }
 
-/**
- * Install the scratch tree's dependency set.
- * @param extraArgs - flags appended to the npm command line.
- * @param label - how the attempt is announced.
- */
-function install(extraArgs = [], label = 'exact') {
-  console.log(`verify-generation: npm install (${label}) in .scratch/verify-generation/${generation}`)
+/** Install the scratch tree's exact dependency set. */
+function install() {
+  console.log(`verify-generation: npm install (exact) in ${dir}`)
   // Captured, then replayed: the failure classifier below needs npm's text to
   // tell a PEER conflict from a registry/network failure, and the success path
   // still has to show what was installed.
-  const result = spawnSync('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', ...extraArgs], {
+  const result = spawnSync('npm', ['install', '--package-lock', '--no-audit', '--no-fund', '--ignore-scripts'], {
     cwd: dir,
     env: process.env,
     encoding: 'utf8',
@@ -192,7 +195,7 @@ try {
   install()
 } catch (error) {
   const output = `${error?.stdout ?? ''}${error?.stderr ?? ''}`
-  if (output.trim() !== '') process.stderr.write(output.endsWith('\n') ? output : `${output}\n`)
+  if (output.trim() === '') console.error(error.message)
   if (/ERESOLVE|Could not resolve dependency/.test(output)) {
     fail('peer conflict: this generation peers on framework packages other than this tree\'s. '
       + 'Pass them explicitly with --pin <name>@<range>; the ranges npm just named are in the '
@@ -201,6 +204,8 @@ try {
   }
   fail('npm install failed for a reason other than peer resolution — see the output above')
 }
+const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'))
+assertDshGeneration(lock.packages, generation)
 const unsatisfied = unsatisfiedPeers()
 if (unsatisfied.length > 0) {
   console.warn(

@@ -15,7 +15,7 @@ A standalone third-party [dsh](https://github.com/deepseek-ai/deepseek-harness) 
 
 dsh ships `@deepseek-ai/dsh-mcp-client`, which **bridges** MCP into the model; this plugin no longer maintains a connection layer of its own. **Every configured server is mounted as an official `McpClientHost` instance** — one isolated seat child fiber per definition (isolating `tools`/`systemPrompt`/`mcpResources`/`credentials`/`mcpClientHost` and installing four capture-only façades). Connection, `${credential:…}` templates, reconnect backoff, generation swap, instructions and the resource provider, plus OAuth grant read/refresh/redaction, all belong to the mounted official instance. The plugin keeps the **per-workspace injection gate**, the settings UI, status/action routes, the OAuth *attempt* flow and the transcript lanes.
 
-The Web profile (`dsh-web-app`) has also mounted the official `@deepseek-ai/dsh-mcp-manager` since 0.2.2-rc.2 (the 0.2.3-alpha.2 Web composition still carries the `mcp-manager` row) — but it manages the **host-global plane**:
+The dsh 0.3.0-alpha.1 Web profile still mounts the official `@deepseek-ai/dsh-mcp-manager` for host-wide servers.
 
 - an official-manager server applies to the whole Host: once enabled, **every** session carries all of its MCP tools — context cost plus misfire risk;
 - the official manager covers Settings edits, `${credential:…}` templates and status/restart/probe, but it has **no "workspace" dimension**;
@@ -38,23 +38,18 @@ This plugin supplies that missing piece: a **per-workspace injection gate** on t
 
 ## Quick start
 
-Prerequisites: a dsh instance of a supported generation, `dsh` on `PATH`, plus Node ≥ 24 and pnpm (the toolchain `dsh plugin` uses to install the package — not a runtime requirement of the plugin itself, which the dsh host loads).
+**v0.3.0 targets dsh 0.3.0-alpha.1**. Use Node.js `^24.22.3 || >=26.13.1`, pnpm and `dsh` on your PATH. For dsh 0.2.3-alpha.4 use [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9).
 
 ```sh
-# install from the GitHub Release asset (npm publishing is temporarily disabled; <version> = see Releases)
-dsh plugin --profile web add \
-  https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v<version>/dsh-chamber-mcp-<version>.tgz
-
-# or build and install the local package
-npm run pack:tgz
-dsh plugin --profile web add file:./.smoke/dsh-chamber-mcp-<version>.tgz
-
-# restart the instance afterwards (the profile bundle list changed)
+dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.0/dsh-chamber-mcp-0.3.0.tgz
+# Restart dsh after installation, then open Settings.
 ```
 
-1. Open *Settings → MCP servers* → **Add server**, or use **Import from clipboard** from the empty state. Two transports: **stdio** (name, command, arguments, optional working directory, env-key rows) and **Streamable HTTP** (URL and header rows). The editor accepts a full command line, `.env` lines, header lines, and single- or multi-server JSON (pick one when several are present); saving runs a connection test automatically.
+1. Open *Settings → MCP servers → Add server*. Enter a stdio command and arguments or a Streamable HTTP URL. **Import JSON or TOML…** lets you paste one or several servers and review one entry at a time. Saving and testing runs the command or connects to the remote endpoint.
 2. A list row shows **status, scope and tool count** only. Open it for the detail: **Workspaces** switches this server on or off per workspace (immediate and undoable), while **Allow to run** under **Availability** is the global switch (not allowed = not started and no tools anywhere; the configuration stays on disk). A new server is **off in every workspace** by default.
 3. The **Workspaces** tab answers the mirror question — which servers a workspace can use — and batches servers on or off. The detail also carries **Tools** (search and copy), **Configuration** (definition, credential references, copy JSON), live status / diagnostics, and a **Danger zone** removal that names the affected workspaces and credentials. The list supports name and state filters.
+
+**Importing from other clients.** Paste Codex `[mcp_servers.<name>]` tables from `config.toml` or Claude Code user and project servers from `.claude.json`. Project paths distinguish duplicate names and supply the working directory for local commands. Parsing stays in the browser. Import never scans files, changes the Host MCP settings or enables a workspace. Configure environment variables, headers, OAuth and tool restrictions separately for Codex TOML and Claude Code files with projects. Remove sensitive information from arguments, URLs and paths before pasting.
 
 ## What one session receives
 
@@ -101,19 +96,27 @@ The configuration *is* the plugin's own Loader-entry Config — one row in the p
 
 | | Version |
 | --- | --- |
-| Compile-time anchor / dev pin | dsh **0.2.3-alpha.4** (cordis **4.2.0-alpha.3**, `cordis-plugin-loader` **1.2.0-alpha.3**, schemastery **~3.20.0-alpha.3**) |
-| Declared line (peer range) | `^0.2.3-alpha.4`; cordis `~4.2.0-alpha.3` (`dsh-mcp-client` is a required peer) |
-| Live-verification anchor | that line only: `DSH_ANCHOR_CLI` / CI's `DSH_SMOKE_ANCHORS` must name a **0.2.3-alpha.4** CLI (one M0/M1 run per declared line) |
+| Compile-time anchor / dev pin | dsh **0.3.0-alpha.1** (cordis **4.2.0-alpha.4**, `cordis-plugin-loader` **1.2.0-alpha.4**, schemastery **~3.20.0-alpha.4**) |
+| Declared line (peer range) | `^0.3.0-alpha.1`; cordis `~4.2.0-alpha.4` (`dsh-mcp-client` is a required peer) |
+| Live-verification anchor | that line only: `DSH_ANCHOR_CLI` / CI's `DSH_SMOKE_ANCHORS` must name a **0.3.0-alpha.1** CLI (one M0/M1 run per declared line) |
 
-**A single-line support window.** The 0.2.9 line declares **one** supported line, `^0.2.3-alpha.4` (compile anchor, dev pin, CI guard and live smoke all name it; CI also asserts the anchor version is exactly 0.2.3-alpha.4); **0.2.5** is the frozen last release of the old line and no older-generation shims are kept.
+This checkout verifies one dsh line. M0 checks installation, settings and tool synchronization across a restart. M1 inspects requests to a local model fixture in two workspaces and fails on a missing request or incorrect tool visibility. See the [acceptance matrix](acceptance.md) for previous releases and the [changelog](../CHANGELOG.md) for version history.
 
-**0.2.9 gate (2026-12-07).** `npm ci`, `npm run check` 55 files / 1096 tests, coverage 93.36/87.18–87.21/89.89, `verify:package` PASS (70 entries/determinism 65), `verify-generation` PASS, `verify-workflow-action-pins` PASS (`.scratch/exec/release-0.2.9-check.log`, `alpha4-npm-ci.log`, `release-0.2.9-verify-gen.log`, `release-0.2.9-pins.log`); alpha.4 live smoke PASS (`.scratch/exec/release-0.2.9-smoke3.log`; M1 `R3-live-capture: not-captured` is the known headless limit); the real-browser pass was not re-run and needs a pass or an explicit maintainer waiver before a stable tag.
+## Development and tests
 
-**Historical gates and browser pass.** 0.2.8 gate: 46 files / 947 tests, coverage 93.15/86.31–86.32/89.90; the 18/18 browser run is a 0.2.8-branch recorded claim with a maintainer waiver (its raw log still exists at `.scratch/browser-pass/evidence/run.log`; the 0.2.9 tree has NOT been re-run). Evidence and known limitations: `docs/acceptance.md` §Gate evidence and §Known limitations.
+Use the Node.js version in `.nvmrc` and run `npm ci` first.
 
-**`0.2.9` completes the post-0.2.8 lifecycle fix round and hardens the release gate (two cleanup-recovery classes, bounded/recoverable OAuth owner/sign-out, host-side duplicate-key fail-closed, action fixed-code convergence, exact CI anchor pin); `0.2.8` added runtime action liveness (client budgets/ActionSession, per-server host lanes and seam budgets, action journal + additive wire), ships the package icon (`icon.svg`, Lucide `plug` ISC), and extends verify-package with the icon/lock contract plus the M0 icon assertion; `0.2.7` added the read-only official-plane Host MCP tab, long-poll status refresh, test/probe for globally disabled servers, probe duration/server identity, and host-log redaction.** The Host tab shows the official `dsh-mcp-manager` fleet (`RuntimeStatusView.host`, cap 200 rows) with no test/restart/authorize controls; **the remaining upstream differences are feature-positioning differences** (workspace gate, read-only official plane, token-free wire, no global/ACP/register/public API, bounded safety caps, local long-poll); the official `watch` is used only as a long-poll wake source, Test options exposes a fresh-probe checkbox, and a hidden `maxSyncTools` can raise the capture cap; web-app global management stays with the official `dsh-mcp-manager`; ACP is the official per-session plane; headless/CLI has **no** official MCP manager, and this plugin's headless host half exposes no management UI. A globally disabled server is now testable (official probe parity), the temporary probe seat is released afterwards, and OAuth rows/in-flight authorization attempts are never aborted by a probe.
+| Task | Command |
+| --- | --- |
+| Run the suite or one directory | `npm test` or `npm test -- tests/host` |
+| List the check plan and expected test files | `npm run check -- --list` |
+| Check workflows, types or coverage separately | `npm run check:static`, `npm run check:typecheck`, `npm run check:tests` |
+| Run the full gate with phase and file timings | `npm run check -- --profile` |
+| Run the live dsh smoke | Set `DSH_ANCHOR_CLI` as described in the [release guide](RELEASE.md#smoke--what-the-self-hosted-job-runs) and run `npm run test:smoke` |
 
-**`0.2.6` is the first stable release of the 0.2.6 line and the architecture-A landing.** The connection layer retires into the official `McpClientHost` instance (one isolated seat fiber per configured server + four capture-only façades + applier-owned fan-out), on-demand tool loading and OAuth browser authorization are new, and the browser half gains the official `settings.section.icon` seat, the OAuth panel, the catalog hint and the "Load tools" transcript row. The full behaviour-change ledger and the deferred register: `docs/design.md` §5(g); the known limitations: `docs/acceptance.md`.
+Temporary files, the Node compile cache and intermediate coverage reports live in RAM and are removed on exit. Linux uses `/dev/shm` or another tmpfs specified by `DSH_TEST_RAM_DIR`. macOS uses a 256 MiB temporary APFS RAM disk (512 MiB for the separate generation check). Set `DSH_TEST_RAM_MIB` to resize it. If RAM storage is unavailable the command fails. Set `DSH_TEST_RAM=0` to select the system temp directory explicitly.
+
+The job limit defaults to the smaller of 14 and the available CPU count. Set `DSH_TEST_JOBS` or override it with `--jobs 4`. The coverage summary is in `.coverage/coverage-summary.json` and profiles are under `.scratch/check-profiles/`. The full gate retains `lib/` and `.smoke/verify/dist/*.tgz`.
 
 ## Troubleshooting
 
@@ -145,9 +148,11 @@ Removing the package stops the servers and drops the settings section; the data 
 | --- | --- |
 | [`../README.md`](../README.md) | The Chinese README (primary) |
 | [`design.md`](design.md) | Architecture: host/browser halves, mounted-official-instance + per-workspace injection model, settings document, seat lifecycle, OAuth O2, wire vocabulary, behaviour-change ledger, UI layout reference |
-| [`acceptance.md`](acceptance.md) | Requirement/cut matrix (R1–R4 / E1–E15 / C1–C6), the shipped line's known limitations and the 0.2.7–0.2.9 gate evidence |
+| [`acceptance.md`](acceptance.md) | Requirement/cut matrix (R1–R4 / E1–E15 / C1–C6), known limitations and verification for 0.2.7–0.3.0 |
 | [`RELEASE.md`](RELEASE.md) | Release & CI runbook |
 
 ## License
 
 [MIT](../LICENSE). Adopted from the reference implementation `@deepseek-ai/dsh-mcp-client` (Copyright © 2026 DeepSeek, MIT) are the capture-façade/applier glue, the `mcp__` tool-naming contract and the OAuth credential-key / sign-out semantics; transport and sync/generation-swap are owned by the mounted official instance and are no longer mirrored here. See `LICENSE` for the attribution notice.
+
+The browser bundle includes `smol-toml` under BSD-3-Clause. See [LICENSE](../LICENSE) for the notice.

@@ -20,12 +20,15 @@
  *     lib/index.js and lib/client.js.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { iconProblems } from './icon-check.mjs'
+import { assertDshGeneration } from './lib/dsh-generation.mjs'
+import { inheritsTestRam } from './lib/test-ram.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
@@ -53,7 +56,7 @@ if (lock.version !== pkg.version) {
 // version were the only comparison, so widening a peer range (or adding
 // peerDependenciesMeta) without regenerating the lock stayed invisible — the
 // lock then records a contract the published tarball does not have.
-const surface = ['dependencies', 'devDependencies', 'peerDependencies', 'peerDependenciesMeta']
+const surface = ['engines', 'dependencies', 'devDependencies', 'peerDependencies', 'peerDependenciesMeta']
 // Key order is not part of the contract: npm rewrites the lock's root block in
 // alphabetical order on every install, so a correct lock written by hand (or by
 // a different npm build) would fail an order-sensitive comparison while
@@ -74,6 +77,21 @@ if (drifted.length > 0) {
     'package-lock root ' + drifted.join(' / ') + ' drifted from package.json — regenerate the lockfile',
   )
 }
+// A compatible peer graph can still contain two dsh generations. Compare
+// every direct pin, runtime peer and nested installation with the MCP client.
+const generation = pkg.devDependencies['@deepseek-ai/dsh-mcp-client']
+const isDsh = (name) => name.startsWith('@deepseek-ai/dsh-')
+for (const [name, pin] of Object.entries(pkg.devDependencies)) {
+  if (isDsh(name) && pin !== generation) throw new Error(`${name} is pinned to ${pin}, expected ${generation}`)
+}
+for (const [name, range] of Object.entries(pkg.peerDependencies)) {
+  if (isDsh(name) && (range !== '^' + generation || pkg.devDependencies[name] !== generation)) {
+    throw new Error(`${name} peer ${range} does not match the verified dsh line ${generation}`)
+  }
+}
+assertDshGeneration(lock.packages, generation)
+console.log('dsh generation OK (' + generation + ')')
+
 // Every non-link entry must pin the bytes it installs. A lock regenerated next
 // to node_modules/.package-lock.json copies that hidden lock's missing
 // resolved+integrity straight through (npm fills the entry from the tree's
@@ -81,33 +99,33 @@ if (drifted.length > 0) {
 // is configured — so this rejects an absent integrity too, not just an
 // unpinned resolved URL.
 const unpinned = Object.entries(lock.packages ?? {}).filter(([key, entry]) => (
-  key !== '' && entry.link !== true && entry.integrity === undefined
+  key !== '' && entry.link !== true && (!entry.integrity || !entry.resolved)
 ))
 if (unpinned.length > 0) {
   throw new Error(
-    String(unpinned.length) + ' package-lock entries have no integrity (e.g. '
+    String(unpinned.length) + ' package-lock entries lack resolved or integrity (e.g. '
     + unpinned[0][0] + ') — refresh the lockfile with `npm install --package-lock-only`',
   )
 }
 const scratch = join(root, '.smoke', 'verify')
+const staging = inheritsTestRam() ? mkdtempSync(join(tmpdir(), 'verify-')) : scratch
+const consumerDir = join(staging, 'consumer')
 const tsc = join(root, 'node_modules', 'typescript', 'bin', 'tsc')
 // npm must never write to the (possibly read-only) user HOME: redirect its
 // cache/logs into the scratch dir.
-const npmEnv = { ...process.env, npm_config_cache: join(scratch, 'npm-cache') }
+const npmEnv = { ...process.env, npm_config_cache: join(staging, 'npm-cache') }
 const run = (cmd, args, cwd = root, env = process.env) => execFileSync(cmd, args, { cwd, stdio: 'inherit', env })
 
 rmSync(scratch, { recursive: true, force: true })
 mkdirSync(join(scratch, 'dist'), { recursive: true })
-mkdirSync(join(scratch, 'consumer', 'node_modules'), { recursive: true })
+mkdirSync(join(consumerDir, 'node_modules'), { recursive: true })
+// Preserve NodeNext's upward peer lookup from the isolated consumer.
+if (staging !== scratch) symlinkSync(join(root, 'node_modules'), join(staging, 'node_modules'), 'junction')
 
-// 1. build, then pack. `npm pack` normally runs the `prepack` hook, but a pack
-// that runs without it (npm configuration, or the packed file list being
-// gathered before the hook) ships whatever `lib/` happens to hold — and the
-// determinism check at the end would then compare that STALE build against a
-// fresh one and report a false "not deterministic". Building here keeps the
-// whole gate self-sufficient and makes the packed artifact provably current.
-run(process.execPath, [join(root, 'scripts', 'build.mjs')], root)
-run('npm', ['pack', '--pack-destination', join(scratch, 'dist'), '--loglevel=error'], root, npmEnv)
+// Build explicitly, then pack those bytes without triggering the same build
+// again in prepack. A separate clean rebuild below checks determinism.
+run('npm', ['run', 'build'], root, npmEnv)
+run('npm', ['pack', '--ignore-scripts', '--pack-destination', join(scratch, 'dist'), '--loglevel=error'], root, npmEnv)
 const tgzName = readdirSync(join(scratch, 'dist')).filter((f) => f.endsWith('.tgz')).sort().at(-1)
 if (!tgzName) throw new Error('pack produced no tarball')
 console.log(`packed: ${tgzName}`)
@@ -141,7 +159,7 @@ if (orphans.length > 0) throw new Error(`tarball carries artifacts with no curre
 console.log(`tarball contents OK (${listing.length} entries)`)
 
 // 3. consumer typecheck against the extracted package
-const extractDir = join(scratch, 'consumer', 'node_modules', pkgName)
+const extractDir = join(consumerDir, 'node_modules', pkgName)
 mkdirSync(extractDir, { recursive: true })
 // npm tarballs root everything under `package/`; strip it so the consumer
 // resolves the module from the directory named after the package.
@@ -167,7 +185,6 @@ if (iconIssues.length > 0) {
   throw new Error('icon.svg failed the app-boot icon contract:\n  - ' + iconIssues.join('\n  - '))
 }
 console.log(`package icon OK (${iconBytes.length} bytes)`)
-const consumerDir = join(scratch, 'consumer')
 const consumer = join(consumerDir, 'consumer.ts')
 writeFileSync(consumer, `// Consumer-surface typecheck against the packed artifact.
 import type {} from '${pkgName}'
@@ -184,9 +201,7 @@ declare const props: McpScopeSectionProps
 declare const outcome: SaveOutcome
 export type Probe = [typeof face, typeof doc, typeof server, typeof snapshot, typeof props, typeof outcome, AddDraft]
 `)
-// NodeNext resolution: the consumer sits under .smoke/, so @deepseek-ai peer
-// types resolve from the repo's own node_modules on the upward walk.
-const consumerTsc = join(scratch, 'consumer', 'tsconfig.json')
+const consumerTsc = join(consumerDir, 'tsconfig.json')
 writeFileSync(consumerTsc, JSON.stringify({
   compilerOptions: {
     target: 'ES2023', module: 'NodeNext', moduleResolution: 'NodeNext',

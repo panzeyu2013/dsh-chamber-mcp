@@ -1,0 +1,9 @@
+#!/bin/sh
+# Deterministic fake GitHub CLI. The test PATH contains only this directory.
+case "$1:$MCP_GH_FIXTURE" in
+  api:body) printf '%s\n' '{"draft":false,"body":"upstream said (HTTP 404)"}' ;;
+  api:draft) printf 'HTTP/2.0 200 OK\n{"draft":true}\n' ;;
+  release:draft) test "$2 $3 $4 $5" = 'delete v9.9.9 --yes --cleanup-tag=false' ;;
+  api:missing) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  *) exit 2 ;;
+esac

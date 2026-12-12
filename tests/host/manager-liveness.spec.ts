@@ -14,7 +14,7 @@
  * @module
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { McpConnectionStatus } from '@deepseek-ai/dsh-mcp-client'
 import type { McpScopeDoc, ServerDef, StreamableHttpServerDef } from '../../src/shared/model.js'
 import { bootManager, stdioRow, waitFor, type BootedManager } from '../support/manager-kit.js'
@@ -44,14 +44,28 @@ function phaseOf(b: BootedManager, name: string): string {
   return b.manager.runtimeStatus(name).servers[0]?.phase ?? 'missing'
 }
 
-async function bootConnected(options: Parameters<typeof bootManager>[0]): Promise<BootedManager> {
-  const b = await bootManager(options)
-  b.manager.reconcile()
-  await waitFor(() => phaseOf(b, b.docs[0]!.servers[0]!.serverName) === 'connected', 'the first connection')
-  return b
-}
-
 describe('manager liveness: bounded teardown lets the lane advance', () => {
+  it('keeps an unconfirmed seat teardown latched across subsequent definition changes', async () => {
+    const name = 'throwing-seat'
+    const b = await bootManager({ doc: docOf([stdioRow(name)]), seat: { readyStatus: CONNECTED } })
+    try {
+      await b.manager.connect(name)
+      const seat = b.seats.get(name)!
+      const dispose = vi.spyOn(seat, 'disposeSeat').mockRejectedValueOnce(new Error('close failed'))
+      b.setDoc(docOf([stdioRow(name, { cwd: '/changed' })]))
+      b.manager.reconcile()
+      await waitFor(() => b.manager.runtimeStatus(name).servers[0]?.error?.code === 'cleanup', 'unconfirmed seat')
+      expect(dispose).toHaveBeenCalledTimes(1)
+      expect(b.applier.captures.has(name)).toBe(false)
+      b.setDoc(docOf([stdioRow(name, { cwd: '/again' })]))
+      b.manager.reconcile()
+      await expect(b.manager.connect(name)).rejects.toMatchObject({ code: 'cleanup' })
+      expect(b.seatHistory).toHaveLength(1)
+    } finally {
+      await b.dispose()
+    }
+  })
+
   it('settles a restart whose instance teardown is wedged and quarantines only that server (H1)', async () => {
     const gate = deferred<void>()
     const alpha = stdioRow('alpha1', { closeTimeoutMs: 5 })
@@ -114,6 +128,61 @@ describe('manager liveness: bounded teardown lets the lane advance', () => {
       await b.dispose()
     }
   }, 30_000)
+
+  it('aborts a wedged fresh probe at the combined deadline and leaves the live mount intact', async () => {
+    const gate = deferred<void>()
+    const b = await bootManager({
+      doc: docOf([stdioRow('probe-clock', { closeTimeoutMs: 500 })]),
+      seat: { readyStatus: CONNECTED, probeGate: gate.promise, ignoreAbortProbe: true },
+    })
+    try {
+      await b.manager.connect('probe-clock')
+      await waitFor(() => phaseOf(b, 'probe-clock') === 'connected', 'connected')
+      vi.useFakeTimers()
+      const probe = b.manager.test('probe-clock', { timeoutMs: 1_000 })
+      // Probe + close + the 5s host margin.
+      await vi.advanceTimersByTimeAsync(6_499)
+      const seat = b.seats.get('probe-clock')!
+      const signal = seat.probeCalls[0]?.options?.signal
+      expect(signal?.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      await expect(probe).resolves.toEqual({ ok: false, stage: 'connect', code: 'timeout' })
+      expect(signal?.aborted).toBe(true)
+      gate.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      await expect(b.manager.test('probe-clock')).resolves.toMatchObject({ ok: true })
+      expect(seat.mounts).toBe(1)
+      expect(seat.probeCalls).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+      gate.resolve()
+      await b.dispose()
+    }
+  })
+
+  it.each(['before', 'during'])('releases the disabled server’s temporary seat on caller abort (%s probe)', async mode => {
+    const gate = deferred<void>()
+    const b = await bootManager({
+      doc: { ...docOf([stdioRow('temporary')]), disabled: { temporary: true } },
+      seat: { probeGate: gate.promise },
+    })
+    const caller = new AbortController()
+    try {
+      if (mode === 'before') caller.abort()
+      const pending = b.manager.test('temporary', undefined, caller.signal)
+      const seat = await b.waitSeat('temporary')
+      await waitFor(() => seat.probeCalls.length === 1, 'temporary probe')
+      if (mode === 'during') caller.abort()
+      await expect(pending).resolves.toMatchObject({ ok: false, stage: 'connect' })
+      expect(seat.probeCalls[0]?.options?.signal?.aborted).toBe(true)
+      expect(seat.disposeSeatCalls).toBe(1)
+      expect(seat.mounts).toBe(0)
+      expect(b.applier.captures.size).toBe(0)
+    } finally {
+      gate.resolve()
+      await b.dispose()
+    }
+  })
 
   it('bounds the probe drain before a teardown even when the probe ignores abort (H3)', async () => {
     const probeGate = deferred<void>()
@@ -220,6 +289,40 @@ describe('manager liveness: sign-out seams are bounded (H6)', () => {
 })
 
 describe('manager action journal + chain projection (C1)', () => {
+  it.each(['queued', 'running'])('records a departed caller while a %s restart still executes only once', async state => {
+    const gate = deferred<void>()
+    const caller = new AbortController()
+    let now = 1_000
+    const b = await bootManager({
+      doc: docOf([stdioRow('abandon')]),
+      seat: { readyStatus: CONNECTED, disposeGate: gate.promise },
+      now: () => now,
+    })
+    try {
+      await b.manager.connect('abandon')
+      const seat = b.seats.get('abandon')!
+      const request = { action: 'restart', server: 'abandon', actionId: 'one-restart' } as const
+      if (state === 'queued') caller.abort()
+      const first = b.manager.runAction(request, { signal: caller.signal })
+      await waitFor(() => seat.instances[0]?.disposeCalls === 1, 'restart entered teardown')
+      now = 1_250
+      if (state === 'running') caller.abort()
+      const abandonedAt = state === 'queued' ? 1_000 : 1_250
+      expect(b.manager.runtimeStatus('abandon').servers[0]?.lastAction).toMatchObject({ state: 'running', abandonedAt })
+      const joined = b.manager.runAction(request)
+      gate.resolve()
+      const [left, right] = await Promise.all([first, joined])
+      expect(right).toEqual(left)
+      expect(b.manager.runtimeStatus('abandon').servers[0]?.lastAction).toMatchObject({ state: 'settled', abandonedAt })
+      await expect(b.manager.runAction(request)).resolves.toMatchObject({ outcome: 'replayed' })
+      expect(b.lines.filter(line => line.message.includes('reason=caller-gone'))).toHaveLength(1)
+      expect(seat.mounts).toBe(2)
+    } finally {
+      gate.resolve()
+      await b.dispose()
+    }
+  })
+
   it('journals settled actions, replays a settled id and rejects a rebound id', async () => {
     const b = await bootManager({ doc: docOf([stdioRow('journal')]), seat: { readyStatus: CONNECTED } })
     try {
@@ -377,6 +480,36 @@ describe('manager lanes: capacity, queue deadline and logging (C2)', () => {
     }
   }, 30_000)
 
+  it('logs a single heartbeat per blocked interval and stops after the queue drains', async () => {
+    const gate = deferred<void>()
+    const b = await bootManager({
+      doc: docOf([stdioRow('heartbeat')]),
+      seat: { readyStatus: CONNECTED, disposeGate: gate.promise },
+      budgets: { blockedQueueMs: 1_000, teardownMs: 5_000, queueDeadlineMs: 4_000 },
+    })
+    const warnings = () => b.lines.filter(line => line.message.includes('event=blocked'))
+    vi.useFakeTimers()
+    try {
+      await b.manager.connect('heartbeat')
+      const running = b.manager.restart('heartbeat')
+      await vi.advanceTimersByTimeAsync(0)
+      const queued = b.manager.connect('heartbeat')
+      await vi.advanceTimersByTimeAsync(999)
+      expect(warnings()).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(warnings()).toHaveLength(1)
+      expect(warnings()[0]?.message).toContain('queued=1 oldestQueuedAgeMs=1000 running=1')
+      gate.resolve()
+      await Promise.all([running, queued])
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(warnings()).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+      gate.resolve()
+      await b.dispose()
+    }
+  })
+
   it('abandons a job that sits queued past its deadline', async () => {
     const gate = deferred<void>()
     const b = await bootManager({
@@ -435,10 +568,21 @@ describe('manager process cleanup latch (I5)', () => {
       await waitFor(() => phaseOf(first, 'latch1') === 'connected', 'first connected')
       await first.manager.restart('latch1')
       expect(first.manager.runtimeStatus('latch1').servers[0]?.error?.code).toBe('cleanup')
+      // The plugin also waits on the seat's cached stop. Exercise its
+      // entire default budget without holding a real worker for seven seconds.
+      vi.useFakeTimers()
+      const closing = first.dispose()
+      // First the 40 ms instance retry, then the default 7 s seat budget.
+      await vi.advanceTimersByTimeAsync(40 + 6_999)
+      expect(first.applier.disposed).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(first.applier.disposed).toBe(true)
+      await closing
     } finally {
+      vi.useRealTimers()
+      gate.resolve()
       await first.dispose()
     }
-    gate.resolve()
     const second = await bootManager({ doc: docOf([stdioRow('latch1')]), seat: { readyStatus: CONNECTED } })
     try {
       second.manager.reconcile()
@@ -459,11 +603,78 @@ describe('manager process cleanup latch (I5)', () => {
 })
 
 describe('manager seat single-flight (M1)', () => {
+  it.each(['resolve', 'reject'])('retires a late factory result (%s) and retries on a fresh seat', async (outcome) => {
+    const name = 'late-seat'
+    const gate = deferred<void>()
+    let calls = 0
+    const b = await bootManager({
+      doc: docOf([stdioRow(name)]),
+      budgets: { mountMs: 250 },
+      seatFactory: async (deps) => {
+        if (++calls === 1) {
+          await gate.promise
+          if (outcome === 'reject') throw new Error('late factory failure')
+        }
+        return new FakeSeat(name, deps.epoch, { readyStatus: CONNECTED }, deps.onCaptureChanged)
+      },
+    })
+    vi.useFakeTimers()
+    try {
+      const first = b.manager.connect(name)
+      await vi.advanceTimersByTimeAsync(250)
+      await expect(first).resolves.toMatchObject({ phase: 'failed' })
+      gate.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      if (outcome === 'resolve') {
+        expect(b.seatHistory[0]).toMatchObject({ alive: false, mounts: 0, disposeSeatCalls: 1 })
+      } else {
+        expect(b.seatHistory).toHaveLength(0)
+      }
+      expect(b.applier.captures.has(name)).toBe(false)
+      await b.manager.connect(name)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls).toBe(2)
+      expect(b.seatHistory.at(-1)).toMatchObject({ alive: true, mounts: 1 })
+      expect(phaseOf(b, name)).toBe('connected')
+    } finally {
+      vi.useRealTimers()
+      gate.resolve()
+      await b.dispose()
+    }
+  })
+
+  it.each(['rejected', 'disposed'])('discards a %s seat creation before allowing another connect', async (failure) => {
+    const name = 'unusable'
+    let calls = 0
+    const b = await bootManager({
+      doc: docOf([stdioRow(name)]),
+      seatFactory: async (deps) => {
+        const seat = new FakeSeat(name, deps.epoch, { readyStatus: CONNECTED }, deps.onCaptureChanged)
+        if (++calls === 1) {
+          if (failure === 'rejected') throw new Error('failed')
+          await seat.disposeSeat()
+        }
+        return seat
+      },
+    })
+    try {
+      await expect(b.manager.connect(name)).resolves.toMatchObject({ phase: 'failed' })
+      expect(b.applier.captures.has(name)).toBe(false)
+      await b.manager.connect(name)
+      expect(calls).toBe(2)
+      await waitFor(() => phaseOf(b, name) === 'connected', 'fresh seat connected')
+    } finally {
+      await b.dispose()
+    }
+  })
+
   it('creates one seat when a probe lease and a lane mount race for the same name', async () => {
     const gate = deferred<void>()
+    const entered = deferred<void>()
     const b = await bootManager({
       doc: docOf([stdioRow('seatrace')]),
       seatFactory: async (deps) => {
+        entered.resolve()
         await gate.promise
         return new FakeSeat(deps.serverName, deps.epoch, { readyStatus: CONNECTED }, deps.onCaptureChanged)
       },
@@ -471,7 +682,7 @@ describe('manager seat single-flight (M1)', () => {
     try {
       const probe = b.manager.test('seatrace')
       const connect = b.manager.connect('seatrace')
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      await entered.promise
       gate.resolve()
       const [probeResult] = await Promise.all([probe, connect])
       expect(probeResult.ok).toBe(true)
@@ -600,9 +811,8 @@ describe('manager global slot queue (I2)', () => {
       b.manager.reconcile()
       await waitFor(() => phaseOf(b, 'slothog') === 'connected' && phaseOf(b, 'slotwait') === 'connected', 'both connected')
       const hog = b.manager.restart('slothog')
-      await new Promise((resolve) => setTimeout(resolve, 30))
+      await waitFor(() => b.seats.get('slothog')?.instance?.disposeCalls === 1, 'first lane acquired its slot')
       const waiting = b.manager.restart('slotwait')
-      await new Promise((resolve) => setTimeout(resolve, 20))
       // The waiter is still visible as queued while it waits for the slot.
       expect(b.manager.runtimeStatus().chain?.queued ?? 0).toBeGreaterThanOrEqual(1)
       // The queue deadline covers the slot wait (not just the lane wait).

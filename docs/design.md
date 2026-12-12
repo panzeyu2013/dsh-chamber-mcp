@@ -2,7 +2,7 @@
 
 Architecture, contracts and deliberate deviations for the plugin. Compile and
 verification target: the pinned `@deepseek-ai/*` devDependency generation, dsh
-**0.2.3-alpha.4** (the compile-time API surface and the CI guard); the peer
+**0.3.0-alpha.1** (the compile-time API surface and the CI guard); the peer
 range declares the ONE line the plugin supports and is verified against, and
 the live smoke installs and boots through an anchor CLI of that line
 (`DSH_ANCHOR_CLI`, read at run time; the CI smoke job requires
@@ -325,17 +325,19 @@ breaking a child's creation.
 | `src/schema.ts` | the entry's `Config` (schemastery, every field `.volatile()`; upstream-named knobs, the OAuth block, legacy read-compat fields) + `readDocument` |
 | `src/routes.ts` | three runtime routes on the Connection carrier: `status` / `action` / `tools` (fixed host codes only; §(d)) |
 | `src/shared/{model,defaults,wire,oauth}.ts` | pure shared model: canonical document + `validateDoc`, the ONE defaults table / field vocabulary / normalizer, the frozen host↔browser wire contract (zero imports), and the browser-safe OAuth vocabulary |
-| `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.2.3 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture and the section harnesses |
+| `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.3.0 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture and the section harnesses |
 | `tests/fixture/{mcp-fixture-server.mjs,oauth-auth-server.mjs}` | spawnable real MCP stdio fixture (add/greet/fail/image/crash/admin.reset/dyn_add/env_probe; instructions, one resource and one URI TEMPLATE; the unused oversized/no-resources experiment switches were removed) and the in-process fake OAuth authorization server |
-| `tests/tools.spec.ts`, `tests/host/*.spec.ts` | 26 host suites + `tests/tools.spec.ts`; browser half 24 client suites; 3 acceptance suites; `tests/delegation.spec.ts` — repo total **1096 tests / 55 files** |
+| `tests/tools.spec.ts`, `tests/host/*.spec.ts`, `tests/delegation.spec.ts` | host, capture, scope and delegation suites |
 
-Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, build and `verify:package` (pack contents, consumer types, bundle purity, client artifact, determinism) — fully green on 0.2.9 (2026-12-07): **55 spec files / 1096 tests**, coverage statements/lines **93.36 %**, branches **87.18–87.21 %**, functions **89.89 %** (floors 93 / 85 / 86 / 93). Evidence: `.scratch/exec/release-0.2.9-check.log` (EXIT 0). The branch ratio drifts by a few hundredths of a point between runs (v8 counts async paths as they are exercised), so the thresholds — not the second decimal — are the contract. `verify-generation 0.2.3-alpha.4` PASS on the same tree (`.scratch/exec/release-0.2.9-verify-gen.log`, EXIT 0; the scratch copy now includes `scripts/` for the gate specs' `.d.mts` imports) and `verify-workflow-action-pins` PASS (`.scratch/exec/release-0.2.9-pins.log`, EXIT 0); the alpha.4 live smoke PASSED (`.scratch/exec/release-0.2.9-smoke3.log`; M1 `R3-live-capture: not-captured` is the known headless limit); the real-browser pass remains a pre-tag maintainer gate.
+`npm run check` type-checks the host, browser and tests, runs Vitest with
+coverage floors, builds and verifies the packed artifact, consumer types,
+browser dependencies and determinism. The fresh dependency resolution and
+live CLI checks are described in [the runbook](RELEASE.md).
 
-**Deleted by this line:** `src/server.ts`, `src/transport.ts`, `src/server-context.ts`, `src/tools.ts` (the plugin's own connection layer) and `src/client/nav-icon.ts` (the retired DOM patch). The host half no longer owns a transport, a definition builder or a resource-provider registrar of its own.
 
 ### (a) API signatures and runtime assumptions
 
-1. **Cordis fiber/inject semantics are load-bearing** (measured on cordis 4.0.2; the pinned **4.2.0-alpha.3** keeps this recipe green):
+1. **Cordis fiber/inject semantics are load-bearing** (measured on cordis 4.0.2; the pinned **4.2.0-alpha.4** keeps this recipe green):
    a plugin function body does NOT run until every `inject` entry resolves
    (`ctx.plugin` stays pending), and service property reads are resolved per
    context through the context's *fiber parent chain*: a read of
@@ -356,19 +358,11 @@ Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, bu
      live in the shared events hook map keyed by ctx; untagged listeners are
      admitted for scoped carriers too). Earlier confusion was caused by a
      plugin body that never ran (missing injects), not by event routing.
-2. **ToolRuntime mount**: the tools service (`ToolRuntime`, renamed
-   `ToolsService` on the 0.2.2 line and re-exported under the old name, so the
-   imports here are source-compatible) declares
-   `static inject = ['systemPrompt']` and its constructor calls
-   `ctx.systemPrompt.tools(...)` unconditionally — the real
-   `@deepseek-ai/dsh-system-prompt` must be mounted first (a devDependency,
-   pinned to the `0.2.3-alpha.4` generation at HEAD). On `0.2.3-alpha.4` the
-   system-prompt plugin ALSO injects `sessionProjections`, so
-   `@deepseek-ai/dsh-session-projection` must be mounted before it or the fiber
-   stays PENDING and every downstream factory ctx is `undefined` — see (b).
-   `ctx.tools` only exists after that. The seat isolation relies on the same
-   semantics: `ctx.isolate('tools')` gives the mounted instance a fresh label,
-   so the capture façade is what its registrations reach.
+2. **ToolRuntime mount.** The tools service consumes `systemPrompt`, which
+   requires `sessionProjections`. On this line, the latter needs `sessionData`.
+   Use the real service order below and verify the tools injection runs.
+   `ctx.isolate('tools')` gives each seat a private label so its official
+   instance registers with the capture façade.
 3. **`SettingsForms` replaced the namespace seam (0.1.7).** There is no
    `installSection`/`settingsScope` any more: a Loader entry's own exported
    `Config` IS its settings form. Fields marked `.volatile()` are committed by
@@ -386,11 +380,11 @@ Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, bu
    agent scope ctx). `get(name, scopeKey?)` takes the scope key object
    (identity-compared) — the live Agent is its own key; omitted = global view.
 5. **Dev-tree consistency**: every `@deepseek-ai/*` devDependency is pinned to
-   the one resolved generation — `0.2.3-alpha.4` at HEAD, with cordis
-   `4.2.0-alpha.3` (the peer range is `~4.2.0-alpha.3`),
-   `@deepseek-ai/cordis-plugin-loader` `1.2.0-alpha.3` (the
+   the one resolved generation — `0.3.0-alpha.1` at HEAD, with cordis
+   `4.2.0-alpha.4` (the peer range is `~4.2.0-alpha.4`),
+   `@deepseek-ai/cordis-plugin-loader` `1.2.0-alpha.4` (the
    `loader/volatile-update` Events merge) and schemastery
-   `~3.20.0-alpha.3` — so a plain `npm install`/`npm ci` resolves the tree with
+   `~3.20.0-alpha.4` — so a plain `npm install`/`npm ci` resolves the tree with
    no peer relaxation and no union range (the 0.2.2-line
    `^3.18.4 || ~3.18.6-alpha.2` union existed only to bridge the old lines and
    is gone with the single-line window). Pinning the umbrella's own version
@@ -435,11 +429,11 @@ Run: `npm run check` — typecheck (both tsconfigs), `vitest run --coverage`, bu
 
 Every host suite builds on shared harnesses instead of hand-rolled mounts.
 
-- **Real-service mount** (`tests/support/mount-real.ts`): the 0.2.3 recipe
-  SessionProjections → SystemPrompt → ToolRuntime → the tools-injecting factory
-  ctx. Mounting SystemPrompt alone leaves it PENDING (its inject now includes
-  `sessionProjections`) and `fiber.await()` resolves for a pending fiber, so
-  every downstream factory ctx would be `undefined`.
+- **Real-service mount** (`tests/support/mount-real.ts`). Mount
+  `PersistedSessionDataService` → `SessionProjections` → `SystemPrompt` →
+  `ToolRuntime` → `NativeToolRegistry`, then inject `tools` into the factory.
+  Cordis can resolve `fiber.await()` for a pending fiber. The injection check
+  catches missing services before an agent scope is created.
 
 ```ts
 import { mountReal } from '../support/mount-real.js'
@@ -486,7 +480,7 @@ ctx.tools.get('mcp__files__read_file')         // ALWAYS undefined (global never
   are live references, malformed input is refused, the entry id is pinned, and
   the entry-wiring cases (volatile-update reconcile, auto-page suppression,
   route mount) hold. The full profile-patch → volatile-commit → reconcile path
-  is exercised by the M0 smoke on a real 0.2.3-alpha.4 anchor.
+  is exercised by the M0 smoke on a real 0.3.0-alpha.1 anchor.
 
 Typecheck note: `tsc -p tsconfig.json` compiles the whole `src/` tree — the
 browser half under `src/client/` must stay error-free for the shared gate, and
@@ -560,56 +554,27 @@ behaviour-change ledger and the deferred register.
    while the agent is still live (`agents.get(id) === agent`); capture
    notifications are contained and never throw into an upstream registration
    path.
-9. **One declared peer line: dsh 0.2.3-alpha.4.** The compile anchor, every
-   `@deepseek-ai/dsh-*` devDependency and the CI guard pin that ONE generation
-   (cordis 4.2.0-alpha.3, `cordis-plugin-loader` 1.2.0-alpha.3, schemastery
-   ~3.20.0-alpha.3); the peer range is the single line `^0.2.3-alpha.4` (cordis
-   `~4.2.0-alpha.3`) and the live smoke runs one anchor of that line. The
-   multi-line window (0.2.0/0.2.1/0.2.2) is closed: **0.2.5 is frozen as the
-   last release of the old line**, and this tree carries no compatibility shims
-   for older generations. Measured on 2026-12-07 on the 0.2.9 tree:
-   `npm run check` green (55 files / 1096 tests, coverage thresholds, packed
-   artifact + determinism) and `verify-generation 0.2.3-alpha.4` PASS with NO
-   `--pin` (the dev pin IS the generation under test); the alpha.4 live smoke
-   PASSED on the exact anchor (M0/M1; M1 `R3-live-capture: not-captured` is the
-   known headless limit). The mounted
-   client layer is still the v2 SDK, owned by the official instance: this
-   plugin imports no SDK itself and keeps `@modelcontextprotocol/server` and
-   `zod` as test-fixture-only devDependencies (its only runtime dependency is
-   `@deepseek-ai/schemastery`). `dsh-mcp-client`, `dsh-scope`,
-   `dsh-client-ui-slots` and `dsh-api-workspace-controller` are REQUIRED
-   peers now (the client peer was optional on the old line; the attachment,
-   subprocess and timeout peers are gone) and the host is
-   loaded through `src/upstream.ts`'s memoized dynamic import — a missing peer
-   degrades each server to `failed{load}` instead of failing plugin activation,
-   and a failed load is not cached. What the new line changed in this tree:
+9. **One verified generation.** The dev tree pins dsh `0.3.0-alpha.1`,
+   Cordis `4.2.0-alpha.4`, `cordis-plugin-loader` `1.2.0-alpha.4` and
+   schemastery `~3.20.0-alpha.4`. The dsh peer range is `^0.3.0-alpha.1`.
+   `verify:package` compares all dsh peers, direct pins and lockfile entries
+   against the MCP client pin. CI checks the same exact CLI version for smoke.
 
-   - **`ctx.root` is gone.** dsh 0.2.3-alpha.2 removed the property, so the
-     three reads in `src/index.ts` are written directly as
-     `ctx[Context.root]` (with a VALUE import of `Context`). No shim or
-     feature-detected accessor is kept: one line is supported, and a host
-     outside the peer range is refused by the runtime preflight before it can
-     load.
-   - **Test-mount recipe.** `@deepseek-ai/dsh-system-prompt` now injects
-     `sessionProjections`; a bare `ctx.plugin(SystemPrompt)` stays PENDING and
-     `fiber.await()` resolves for a pending fiber, so the tools-injecting
-     factory ctx came back `undefined` (25 suite failures in the unpatched
-     derived tree). The shared recipe `tests/support/mount-real.ts` mounts
-     `SessionProjectionRegistry` → `SystemPrompt` → `ToolRuntime` → the factory
-     ctx; `tests/host/agents.spec.ts` and `tests/host/applier-admission.spec.ts`
-     use it. The new devDep is
-     `@deepseek-ai/dsh-session-projection@0.2.3-alpha.4`.
-   - **Official manager.** The Web profile still mounts
-     `@deepseek-ai/dsh-mcp-manager` on this line, and it still maps no
-     Workspace, so the two planes coexist. A same-name configuration is now
-     the hard `failed{conflict}` described in item 4 — not shadowing and not
-     two registrations.
-   - **Live smoke.** One anchor of the declared line per run
-     (`DSH_ANCHOR_CLI`; in CI the smoke job requires `DSH_SMOKE_ANCHORS`). M1's
-     model-facing capture has recorded `not-captured` on every headless 0.2.x
-     anchor measured so far — transcript evidence, not a gate; the positive
-     evidence on every anchor is M0's synced tool list. The old lines are
-     retired with 0.2.5 and no longer run.
+   - The [upstream MCP packages](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-alpha.1/packages/mcp)
+     kept their runtime contract across this upgrade. The official instance
+     owns transport, SDK, OAuth and tool definitions. The plugin replays
+     definitions as supplied, including the new `host` execution context.
+     `src/upstream.ts` memoizes a successful import. A missing client peer
+     degrades to `failed{load}` and remains retryable.
+   - Web still mounts a host-wide `mcpManager`. Its experimental Connectors
+     import targets that namespace. The browser supports a local review step
+     for those client formats (§6), preserving workspace isolation and the
+     read-only Host tab.
+   - M0 verifies installation, settings and tool sync across a restart.
+     M1 waits for session snapshots over the remote mux and checks two
+     model turns on the loopback `/v1/messages` endpoint. The enabled
+     workspace must advertise both fixture tools. The disabled one must
+     advertise neither. Missing requests fail the run.
 
    `@deepseek-ai/dsh-mcp-resources` remains an optional peer: its absence only
    removes the shared resource tools (the capture/replay path degrades to no
@@ -653,13 +618,13 @@ behaviour-change ledger and the deferred register.
   its pieces are (settings spec resolves the Config schema and the live-field
   contract; `upstream-mount-gate` drives production modules end to end over the
   stdio fixture; the agents/applier specs drive the real gate). The M0/M1 smoke
-  (a real 0.2.3-alpha.4 anchor instance) remains the true end-to-end gate, and
+  (a real 0.3.0-alpha.1 anchor instance) remains the true end-to-end gate, and
   M0 exercises the settings write → volatile commit → reconcile → connect path
   through the real settings RPC.
 - `dsh-system-prompt` is a devDependency because the host suites mount the
   real service; the old cross-line matrix once added `dsh-atomic-write` /
   `dsh-home-paths` and required `--legacy-peer-deps`. The tree now pins the
-  whole `@deepseek-ai/*` set to `0.2.3-alpha.4` and the flag is gone.
+  whole `@deepseek-ai/dsh-*` set to `0.3.0-alpha.1` and the flag is gone.
   `dsh-settings-file` was dropped with the 0.1.7 move.
 - `tests/fixture/{mcp-fixture-server,oauth-auth-server}.mjs` child processes
   rely on repo `node_modules` resolution (spawned with `process.execPath` from
@@ -849,7 +814,7 @@ written — through the platform's own seams rather than a new channel:
   the build-generated `KNOWN_SESSION_EVENT_TYPES` set by construction), which is
   why the earlier `mcp-scope/injected` revision made the session unreadable to
   every reader. Upstream DOES expose a writer — `appendPluginRecord` (present
-  on the 0.2.2 line and the current 0.2.3-alpha.4 line; absent from 0.2.0-rc.1)
+  on the 0.2.2 line and the current 0.3.0-alpha.1 line; absent from 0.2.0-rc.1)
   — but this notice deliberately does not persist: it is a derived hint that
   needs no log entry, plugin records are best-effort across format migrations
   (the owner validates restored data, and a V3→V4 migration can re-home an
@@ -1216,7 +1181,7 @@ Non-functional divergences are sync work, not positioning cuts.
 `docs/acceptance.md` §Known limitations): the same-name hard conflict; OAuth's
 callback must be directly reachable by the browser (`webServer.getOrigin()`),
 OAuth exists only
-on the declared `0.2.3-alpha.4` line and only in compositions that mount
+on the declared `0.3.0-alpha.1` line and only in compositions that mount
 `authorization`+`webServer`; on-demand catalog text may name tools a
 subagent's `toolFilter` excludes (eager fan-out is filtered and `admit()`
 refuses the load, but the catalog is upstream-formatted); the template support
@@ -1406,11 +1371,7 @@ write superseded it (then the literal stays for Clear). Uncertain saves render
 a distinct “did not settle” copy. A legal restart whose seam exceeds the 30 s
 reply budget answers
 504 while the seam may keep running to its 60 s cap; the journal reconciles
-when it settles. The `0.2.3-alpha.3` line remains an out-of-line decision:
-its live smoke PASSes and the action route replays correctly, but
-`verify-generation` fails on the alpha.3 type surface (`dsh-tools` removed
-`ToolRegistrationOptions`), so widening the declared line needs a source/test
-migration first (`.scratch/verify/alpha3/report.md`).
+when it settles.
 
 ## 6. Browser half — section, forms and lane (overview)
 
@@ -1564,9 +1525,14 @@ migration first (`.scratch/verify/alpha3/report.md`).
   are persistent inline notices with Retry and a dismiss action; no failure
   auto-retires. The editor's submitted validation lists every problem and
   focuses the first invalid field instead of disabling Save silently.
-- Clipboard paste helpers and multi-server JSON import remain
-  (`src/client/import.ts`, pure and unit-tested); the editor offers a
-  candidate list when the snippet names more than one server.
+- The import dialog parses pasted data in the browser. Standalone JSON
+  retains its write-only credential inputs. Codex TOML and Claude Code files
+  containing projects use a narrower allowlist for the command, arguments,
+  directory, URL and availability flag. Authentication, environment and
+  tool-policy fields are omitted with warnings. Paths distinguish project
+  entries and supply the stdio working directory. Selection fills the draft
+  without creating a workspace override. Closing clears the pasted source and
+  invalidates pending clipboard reads.
 
 ### Files (browser half)
 
@@ -1586,8 +1552,9 @@ migration first (`.scratch/verify/alpha3/report.md`).
 | `src/client/draft.ts` | pure staged-draft model (validation, import prefill, wire materialization); stages the stable credential key (mint/derive/migration marker) and writes NO `oauth` block when OAuth is off |
 | `src/client/credential-key.ts` | stable OAuth record keys: mint a new key, derive the legacy key from the row's persisted server name (same `mcp-client/mcp-scope-*` namespace/grammar as the host; WebCrypto-unavailable degrades) |
 | `src/client/view-model.ts` | pure runtime-status, credential-sharing, scope and time helpers |
+| `src/client/import-sources.ts` | allowlisted Codex TOML and Claude Code project import. The browser bundles `smol-toml` and reads no host files. |
 | `src/client/import.ts` | tolerant JSON import with multi-server candidate selection and one shared scanner (`parseMcpSnippet` is the single-server derivation) (`mcpServers` / VS Code `servers` / opencode `mcp`, flat and array shapes → draft; tolerant of a brace-less or torn section (with or without the `mcp` wrapper, dangling separators/closers included), comments, trailing commas, fences and prose; candidates are tried until one resolves a server, so an example snippet above the real config cannot shadow it; discovery is iterative and bounded, so a deeply nested paste cannot throw; `env` takes a map or a `{name,value}` list; secrets land write-only) |
-| `src/client/runtime.ts` | wire-v2 runtime store over the three host routes: status/action/tool-list reads (`refresh`/`act`/`test`/`tools`), `authorize`/`cancelAuthorization`/`signOut`, the catalog marker and the silent `credentials/record-updated` refresh; a visible Retry/Refresh and a `tools` read re-arm the dead-base cache (`retryBases`), background polling does not; pending-action state lives in the detail view (§6) |
+| `src/client/runtime.ts` | wire-v1 runtime store over the three host routes: status/action/tool-list reads (`refresh`/`act`/`test`/`tools`), `authorize`/`cancelAuthorization`/`signOut`, the catalog marker and the silent `credentials/record-updated` refresh; a visible Retry/Refresh and a `tools` read re-arm the dead-base cache (`retryBases`), background polling does not; pending-action state lives in the detail view (§6) |
 | `src/client/styles.ts` | style seat: the plugin's stylesheet, its class-name map, and the `data-plugin-css` tag mount (§9) |
 | `src/client/workspaces.ts` | minimal workspace-row narrowing (typed items) |
 | `src/client/tool-card/{names,icon,row,view,register}.ts(x)` | transcript lane: MCP tool identity from the session's request header (including the on-demand loader marker and lossy-name detection), the keyed tool view and its registration lifecycle, plus the official icon-seat glyph (§6, §5(f), §9.4) |
@@ -1916,7 +1883,7 @@ tag exist?" check has two failure modes that matter here:
 
 Mirroring the primitive CSS rather than importing it also keeps the plugin
 working on the single declared peer line
-(`^0.2.3-alpha.4`; cordis `~4.2.0-alpha.3`) without a
+(`^0.3.0-alpha.1`; cordis `~4.2.0-alpha.4`) without a
 compile-time dependency on the primitives' JS API — the geometry is copied from
 the pinned generation, which §9.3 pins property by property.
 

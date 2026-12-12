@@ -37,10 +37,12 @@ const validWorkflow = () => [
   `      - name: ${FULL_GATE}`,
   '        run: npm run check',
   '      - name: Tag/version sanity',
+  '        env:',
+  '          REQUESTED_VERSION: ${{ inputs.version }}',
   '        run: |',
   '          pkg_ver=$(node -p "require(\'./package.json\').version")',
-  '          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then',
-  '            tag_ver="${{ inputs.version }}"',
+  '          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then',
+  '            tag_ver="$REQUESTED_VERSION"',
   '          else',
   '            tag_ver="${GITHUB_REF_NAME#v}"',
   '          fi',
@@ -246,6 +248,13 @@ describe('release workflow structure gate', () => {
     const overwrite = validWorkflow().replace('echo "PKG_VERSION=$pkg_ver" >> "$GITHUB_ENV"', 'echo "PKG_VERSION=$pkg_ver" > "$GITHUB_ENV"')
     expect(problemsOf(overwrite)).toContain('may only append PKG_VERSION=')
   })
+  it('keeps the manual version input out of shell source and binds the step environment', () => {
+    const text = validWorkflow()
+    expect(problemsOf(text.replace('tag_ver="$REQUESTED_VERSION"', 'tag_ver="${{ inputs.version }}"'))).toContain('REQUESTED_VERSION')
+    expect(problemsOf(text.replace('REQUESTED_VERSION: ${{ inputs.version }}', 'REQUESTED_VERSION: 0.0.0'))).toContain('REQUESTED_VERSION')
+    expect(problemsOf(text.replace('$GITHUB_EVENT_NAME', 'push'))).toContain('workflow_dispatch check')
+  })
+
   it('rejects a decoy PKG_VERSION value in Tag/version sanity', () => {
     const mutated = validWorkflow().replace('echo "PKG_VERSION=$pkg_ver" >> "$GITHUB_ENV"', 'echo "PKG_VERSION=decoy" >> "$GITHUB_ENV"')
     expect(problemsOf(mutated)).toContain('Tag/version sanity')

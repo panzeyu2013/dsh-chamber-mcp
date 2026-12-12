@@ -7,24 +7,22 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: 'inherit' })
+const tsc = (...args) => execFileSync(process.execPath, [
+  join(root, 'node_modules', 'typescript', 'bin', 'tsc'), ...args,
+], { cwd: root, stdio: 'inherit' })
 
-// 1. typecheck
-run('node', [join(root, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json'])
-
-// 1b. wipe the output directory FIRST: lib/ is the whole publish surface
+// 1. wipe the output directory FIRST: lib/ is the whole publish surface
 // (package.json files: ["lib"]) and every emitter only ADDS files, so a removed
 // or renamed source would otherwise keep shipping its last compiled copy — a
 // stale module that still documents behaviour the tree no longer has. Emit
 // everything from scratch instead.
 rmSync(join(root, 'lib'), { recursive: true, force: true })
 
-// 2. declarations for both entries
-mkdirSync(join(root, 'lib', 'types'), { recursive: true })
-run('node', [join(root, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.types.json'])
+// 2. Check the entire source tree once while emitting declarations for both entries.
+tsc('-p', 'tsconfig.types.json', '--noEmitOnError')
 
-// 3. host half: ESM JS for the node side (src/index.ts + shared)
-run('node', [join(root, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.host.json'])
+// 3. Emit only the checked host subset (src/index.ts + shared) as ESM.
+tsc('-p', 'tsconfig.host.json', '--noCheck')
 
 // 4. client half: esbuild CJS bundle wrapped for the browser module loader.
 // Externals = the official frozen platform table, mirrored verbatim from

@@ -1,5 +1,5 @@
 /**
- * Shared host-suite fixtures for the architecture-A tree (dsh 0.2.3-alpha.4).
+ * Shared host-suite fixtures for the architecture-A tree (dsh 0.3.0-alpha.1).
  *
  * The connection layer now belongs to the mounted official instance, so this
  * kit carries only document definitions, log/exec helpers, capture-snapshot

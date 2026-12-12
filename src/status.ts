@@ -147,11 +147,7 @@ export function capToolList(defs: ReadonlyMap<string, ToolDefinition>): ToolList
  * @returns the winning row, or undefined when the server is not configured.
  */
 export function lastDefinitionOf(defs: readonly ServerDef[], serverName: string): ServerDef | undefined {
-  let found: ServerDef | undefined
-  for (const def of defs) {
-    if (def.serverName === serverName) found = def
-  }
-  return found
+  return defs.findLast((def) => def.serverName === serverName)
 }
 
 /**

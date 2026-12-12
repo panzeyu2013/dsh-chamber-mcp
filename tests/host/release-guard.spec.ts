@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -53,47 +53,28 @@ describe('gh api status parsing (stdout + stderr)', () => {
   })
 })
 
-/** Run the real guard with a fake `gh` at the front of PATH. */
-const runWithFakeGh = (script: string): { ok: boolean; stdout: string; stderr: string; status: number | null } => {
-  const scratch = mkdtempSync(join(tmpdir(), 'release-guard-fake-'))
-  try {
-    const bin = join(scratch, 'bin')
-    mkdirSync(bin)
-    writeFileSync(join(bin, 'gh'), script, { mode: 0o755 })
-    try {
-      const stdout = execFileSync(process.execPath, [guardScript, '9.9.9'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, PATH: bin + ':' + (process.env.PATH ?? ''), GH_TOKEN: 'test' },
-      })
-      return { ok: true, stdout, stderr: '', status: 0 }
-    } catch (error) {
-      const failure = error as { status?: number; stdout?: string; stderr?: string }
-      return {
-        ok: false,
-        stdout: String(failure.stdout ?? ''),
-        stderr: String(failure.stderr ?? ''),
-        status: failure.status ?? null,
-      }
-    }
-  } finally {
-    rmSync(scratch, { recursive: true, force: true })
-  }
+// Keep the executable in the checkout. Linux tmpfs may be mounted noexec.
+// Never allow a missing fixture to fall through to a real gh on the user's PATH.
+const bin = fileURLToPath(new URL('../fixture/bin', import.meta.url))
+function runWithFakeGh(scenario: 'body' | 'draft' | 'missing', entry = guardScript) {
+  return spawnSync(process.execPath, [entry, '9.9.9'], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: bin, MCP_GH_FIXTURE: scenario, GH_TOKEN: 'test' },
+  })
 }
 
 describe('release-guard probe fail-closed (process level)', () => {
   // Success path: a 200 body WITHOUT a status line must not be read as 404,
   // even when the body text quotes "(HTTP 404)".
   it.skipIf(process.platform === 'win32')('fails closed when a 2xx stdout body mentions (HTTP 404)', () => {
-    const result = runWithFakeGh('#!/bin/sh\nprintf \'%s\\n\' \'{"draft":false,"body":"upstream said (HTTP 404)"}\'\nexit 0\n')
-    expect(result.ok).toBe(false)
+    const result = runWithFakeGh('body')
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('could not prove')
   })
 
   it.skipIf(process.platform === 'win32')('still proceeds on a real 200+draft status line', () => {
-    const result = runWithFakeGh('#!/bin/sh\nprintf \'HTTP/2.0 200 OK\\n{"draft":true}\\n\'\nexit 0\n')
-    expect(result.ok).toBe(true)
+    const result = runWithFakeGh('draft')
+    expect(result.status).toBe(0)
     expect(result.stdout).toContain('deleting it')
   })
 })
@@ -126,14 +107,8 @@ describe('release-guard entry-point detection (symlink-safe)', () => {
     try {
       const link = join(scratch, 'guard.mjs')
       symlinkSync(guardScript, link)
-      const bin = join(scratch, 'bin')
-      mkdirSync(bin)
-      const gh = join(bin, 'gh')
-      writeFileSync(gh, '#!/bin/sh\necho "gh: Not Found (HTTP 404)" >&2\nexit 1\n', { mode: 0o755 })
-      const stdout = execFileSync(process.execPath, [link, '9.9.9'], {
-        encoding: 'utf8',
-        env: { ...process.env, PATH: bin + ':' + (process.env.PATH ?? ''), GH_TOKEN: 'test' },
-      })
+      const { status, stdout } = runWithFakeGh('missing', link)
+      expect(status).toBe(0)
       expect(stdout).toContain('no release for v9.9.9; proceeding')
     } finally {
       rmSync(scratch, { recursive: true, force: true })

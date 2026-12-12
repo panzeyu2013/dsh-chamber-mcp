@@ -1,6 +1,8 @@
 # deps & builds
 node_modules/
 lib/
+!scripts/lib/
+!scripts/lib/**
 dist/
 *.tsbuildinfo
 .pnpm-store/

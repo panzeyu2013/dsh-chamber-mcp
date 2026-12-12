@@ -28,33 +28,10 @@ import {
   refFromHeaderName,
   splitCommandLine,
   type ImportCandidate,
+  type ImportCandidatesOutcome,
+  type ImportWarning,
 } from '../import.js'
 
-/**
- * One non-fatal import warning, structurally narrowed: the import layer owns
- * the codes and the field identity; the editor renders one localized line per
- * warning instead of silently dropping data.
- */
-interface EditorImportWarning {
-  code: 'mixed-template' | 'dropped-field' | 'invalid-value'
-  field: string
-}
-
-/** Warnings of one parsed candidate, across the in-flight import shape. */
-function warningsOf(server: unknown): readonly EditorImportWarning[] {
-  const warnings = (server as { warnings?: unknown } | null | undefined)?.warnings
-  if (!Array.isArray(warnings)) return []
-  const out: EditorImportWarning[] = []
-  for (const warning of warnings) {
-    if (warning === null || typeof warning !== 'object') continue
-    const code = (warning as { code?: unknown }).code
-    const field = (warning as { field?: unknown }).field
-    if (typeof field !== 'string') continue
-    if (code !== 'mixed-template' && code !== 'dropped-field' && code !== 'invalid-value') continue
-    out.push({ code, field })
-  }
-  return out
-}
 import { failureText, type SaveFailure, type SaveOutcome, type ServerSaveInput } from '../controller.js'
 import type { SectionT } from '../section.js'
 import { ConfirmDialog, InlineNotice, Modal } from '../components/ui.js'
@@ -83,6 +60,11 @@ interface ProblemEntry {
   id: string
   label: string
   message: string
+}
+
+function hasAdvancedFields(draft: AddDraft): boolean {
+  return draft.cwd !== '' || draft.startupTimeoutMs !== '' || draft.closeTimeoutMs !== '' ||
+    draft.toolCallTimeoutMs !== '' || draft.toolLoading !== 'eager' || draft.oauthEnabled
 }
 
 const STORAGE_PREFIX = 'mcp-scope.draft.v3:'
@@ -280,20 +262,15 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
   const [note, setNote] = useState<string | null>(null)
   const [importOpen, setImportOpen] = useState(props.autoImport === true)
   const [importText, setImportText] = useState('')
-  const [importError, setImportError] = useState<'empty' | 'invalid' | 'unsupported' | null>(null)
-  const [importCandidates, setImportCandidates] = useState<ImportCandidate[]>([])
-  const [importWarnings, setImportWarnings] = useState<readonly EditorImportWarning[]>([])
+  const [parsedImport, setParsedImport] = useState<ImportCandidatesOutcome>()
+  const importError = parsedImport?.ok === false ? parsedImport.reason : null
+  const [importWarnings, setImportWarnings] = useState<readonly ImportWarning[]>([])
+  const [imported, setImported] = useState(false)
+  const clipboardRead = useRef(0)
   // The advanced disclosure opens when the draft carries anything it owns: a
   // custom cwd, one of the three budgets, on-demand loading or OAuth. OAuth is
   // the one group inside it that is itself collapsed-but-enabled when set.
-  const [advancedOpen, setAdvancedOpen] = useState(
-    initialDraft.cwd !== '' ||
-      initialDraft.startupTimeoutMs !== '' ||
-      initialDraft.closeTimeoutMs !== '' ||
-      initialDraft.toolCallTimeoutMs !== '' ||
-      initialDraft.toolLoading !== 'eager' ||
-      initialDraft.oauthEnabled,
-  )
+  const [advancedOpen, setAdvancedOpen] = useState(() => hasAdvancedFields(initialDraft))
   const [revealed, setRevealed] = useState<Record<string, boolean>>({})
   const autoImported = useRef(false)
   const mounted = useRef(true)
@@ -633,33 +610,27 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
     setNote(t('paste.headersImported', { count: rows.length }))
   }
 
+  function changeImportText(text: string): void {
+    // An older clipboard read must never overwrite typing or reopen a cancelled paste.
+    clipboardRead.current++
+    setImportText(text)
+    setParsedImport(undefined)
+  }
+
   function closeImport(): void {
+    changeImportText('')
     setImportOpen(false)
     window.setTimeout(() => document.getElementById('mcp-scope-editor-name')?.focus(), 0)
   }
 
   function applyImport(candidate: ImportCandidate): void {
-    setDraft((prev) => {
-      const next = draftFromImport(prev, candidate.server)
-      // An imported definition can carry fields the disclosure owns: reveal
-      // them instead of silently staging values the user cannot see.
-      if (
-        next.cwd !== '' ||
-        next.startupTimeoutMs !== '' ||
-        next.closeTimeoutMs !== '' ||
-        next.toolCallTimeoutMs !== '' ||
-        next.toolLoading !== 'eager' ||
-        next.oauthEnabled
-      ) {
-        setAdvancedOpen(true)
-      }
-      return next
-    })
-    setImportWarnings(warningsOf(candidate.server))
+    const next = draftFromImport(draft, candidate.server)
+    setDraft(next)
+    if (hasAdvancedFields(next)) setAdvancedOpen(true)
+    setRevealed({})
+    setImported(true)
+    setImportWarnings(candidate.server.warnings)
     closeImport()
-    setImportText('')
-    setImportCandidates([])
-    setImportError(null)
     setNote(
       candidate.name !== undefined && candidate.name !== ''
         ? t('editor.importNote', { name: candidate.name })
@@ -669,22 +640,17 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
 
   function parseImport(): void {
     const outcome = parseMcpSnippetCandidates(importText)
-    if (!outcome.ok) {
-      setImportError(outcome.reason)
-      setImportCandidates([])
-      return
+    if (outcome.ok && outcome.candidates.length === 1 && !outcome.skipped && !outcome.candidates[0]!.project) {
+      applyImport(outcome.candidates[0]!)
+    } else {
+      setParsedImport(outcome)
     }
-    setImportError(null)
-    setImportCandidates(outcome.candidates)
-    if (outcome.candidates.length === 1) applyImport(outcome.candidates[0]!)
   }
 
   async function importFromClipboard(): Promise<void> {
+    const id = ++clipboardRead.current
     const text = await readClipboard()
-    if (text === null || !mounted.current) return
-    setImportText(text)
-    setImportError(null)
-    setImportCandidates([])
+    if (text !== null && mounted.current && id === clipboardRead.current) changeImportText(text)
   }
 
   useEffect(() => {
@@ -766,6 +732,9 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
         </InlineNotice>
       )}
       {note !== null && <p role="status" className={styles.editorNote}>{note}</p>}
+      {imported && draft.transport === 'stdio' && !availabilityDisabled && (
+        <InlineNotice tone="warn">{t('import.reviewCommand')}</InlineNotice>
+      )}
       {importWarnings.length > 0 && (
         <InlineNotice
           tone="warn"
@@ -816,13 +785,9 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
           type="button"
           className={cx(styles.button, styles.buttonOutline)}
           disabled={disabled}
-          onClick={() => {
-            setImportOpen(true)
-            setImportError(null)
-            setImportCandidates([])
-          }}
+          onClick={() => setImportOpen(true)}
         >
-          {t('add.importJson')}
+          {t('add.importConfig')}
         </button>
         {draft.transport === 'stdio' && (
           <button
@@ -1329,22 +1294,21 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
             value={importText}
             disabled={disabled}
             spellCheck={false}
-            onChange={(event) => {
-              setImportText(event.target.value)
-              setImportError(null)
-              setImportCandidates([])
-            }}
+            onChange={(event) => changeImportText(event.target.value)}
           />
           {importError !== null && (
             <span className={styles.fieldProblem}>
               {t(importError === 'unsupported' ? 'import.errorNoServer' : 'import.error')}
             </span>
           )}
-          {importCandidates.length > 1 && (
+          {parsedImport?.ok && (
             <div className={styles.field}>
+              {parsedImport.skipped !== undefined && parsedImport.skipped > 0 && (
+                <InlineNotice tone="warn">{t('import.skipped', { count: parsedImport.skipped })}</InlineNotice>
+              )}
               <span className={styles.fieldLabel}>{t('editor.importCandidates')}</span>
               <ul className={styles.candidateList}>
-                {importCandidates.map((candidate, index) => (
+                {parsedImport.candidates.map((candidate, index) => (
                   <li key={(candidate.name ?? '') + index}>
                     <button
                       type="button"
@@ -1352,6 +1316,8 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
                       onClick={() => applyImport(candidate)}
                     >
                       {t('editor.importUse', { name: candidate.name ?? t('add.ellipsis') })}
+                      {candidate.project && <span> · {candidate.project}</span>}
+                      {!candidate.server.enabled && <span> · {t('status.disabled')}</span>}
                     </button>
                   </li>
                 ))}

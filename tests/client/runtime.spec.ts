@@ -5,7 +5,7 @@
  * calls. Fetch is injected, so no browser or host is involved.
  */
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   RUNTIME_ACTION_PATH,
@@ -13,6 +13,7 @@ import {
   RUNTIME_TOOLS_PATH,
   RuntimeCallError,
   createRuntimeStore,
+  discoverShellBasePath,
   readBasePath,
   readShellBasePath,
 } from '../../src/client/runtime.js'
@@ -48,6 +49,36 @@ const view = (name: string, phase = 'connected') => ({
   attempts: 0,
   maxAttempts: 10,
   toolCount: 2,
+})
+
+describe('shell discovery cancellation', () => {
+  it.each(['before', 'during', 'deadline'])('stops an unresponsive discovery request (%s)', async mode => {
+    withLocation('https://local.test')
+    const caller = new AbortController()
+    const request = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', request)
+    vi.useFakeTimers()
+    try {
+      const timers = vi.getTimerCount()
+      if (mode === 'before') caller.abort()
+      const result = discoverShellBasePath(undefined, { signal: caller.signal, budgetMs: 100 })
+      if (mode === 'during') caller.abort()
+      if (mode === 'deadline') await vi.advanceTimersByTimeAsync(100)
+      await expect(result).resolves.toBeUndefined()
+      if (mode === 'before') {
+        expect(request).not.toHaveBeenCalled()
+      } else {
+        const [url, init] = request.mock.calls[0]!
+        expect(url).toBe('https://local.test/api/connections')
+        expect(init.credentials).toBe('same-origin')
+        expect(init.signal?.aborted).toBe(true)
+      }
+      expect(vi.getTimerCount()).toBe(timers)
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 describe('runtime store refresh', () => {

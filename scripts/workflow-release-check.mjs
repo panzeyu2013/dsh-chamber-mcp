@@ -42,7 +42,7 @@ const SIDECAR_STEP = 'Write tgz sha256 sidecar'
 /** The Tag/version sanity block must keep these exact content lines. */
 const TAG_SANITY_LINES = {
   pkg: 'pkg_ver=$(node -p "require(\'./package.json\').version")',
-  input: 'tag_ver="${{ inputs.version }}"',
+  input: 'tag_ver="$REQUESTED_VERSION"',
   ref: 'tag_ver="${GITHUB_REF_NAME#v}"',
   test: 'test "$pkg_ver" = "$tag_ver"',
   testBlock: 'test "$pkg_ver" = "$tag_ver" || {',
@@ -679,7 +679,14 @@ function tagSanityProblems(step) {
     if (count !== 1) problems.push('release.yml: the Tag/version sanity step must contain exactly one ' + label + ' line (found ' + String(count) + ')')
   }
   requireOnce(TAG_SANITY_LINES.pkg, 'pkg_ver=$(node -p ...)')
-  requireOnce(TAG_SANITY_LINES.input, 'tag_ver="${{ inputs.version }}"')
+  const env = attribute(step, 'env')
+  if (env.length !== 1 || env[0].value !== '' ||
+      env[0].lines.join('\n').trim() !== 'REQUESTED_VERSION: ${{ inputs.version }}' ||
+      lines.some(line => line.includes('${{'))) {
+    problems.push('release.yml: Tag/version sanity must pass inputs.version through REQUESTED_VERSION in env')
+  }
+  requireOnce(TAG_SANITY_LINES.input, TAG_SANITY_LINES.input)
+  requireOnce('if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then', 'workflow_dispatch check')
   requireOnce(TAG_SANITY_LINES.ref, 'tag_ver="${GITHUB_REF_NAME#v}"')
   const tests = countLine(lines, TAG_SANITY_LINES.test) + countLine(lines, TAG_SANITY_LINES.testBlock)
   if (tests !== 1) problems.push('release.yml: the Tag/version sanity step must contain exactly one test "$pkg_ver" = "$tag_ver" line (found ' + String(tests) + ')')

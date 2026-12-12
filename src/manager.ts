@@ -1828,8 +1828,8 @@ export function createManager(options: ManagerOptions): ManagerHandle {
    * the editor-only `validateDoc` check. True when another row's EFFECTIVE key
    * resolves to the same credential record.
    */
-  function hasDuplicateCredentialKey(serverName: string): boolean {
-    const def = oauthDefinitionOf(liveDefinition(serverName))
+  function hasDuplicateCredentialKey(serverName: string, doc = options.getDoc()): boolean {
+    const def = oauthDefinitionOf(lastDefinitionOf(doc.servers, serverName))
     if (def === undefined) return false
     let key: string
     try {
@@ -1838,7 +1838,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       // A malformed explicit key is the adapter's own fixed refusal.
       return false
     }
-    for (const other of options.getDoc().servers) {
+    for (const other of doc.servers) {
       if (other.serverName === serverName || other.transport !== 'streamable-http') continue
       const otherDef = oauthDefinitionOf(other)
       if (otherDef === undefined) continue
@@ -1865,7 +1865,8 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     serverName: string,
     guard: { allowQuarantined?: boolean } = {},
   ): StreamableHttpServerDef {
-    const def = liveDefinition(serverName)
+    const doc = options.getDoc()
+    const def = lastDefinitionOf(doc.servers, serverName)
     if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
     const oauthDef = oauthDefinitionOf(def)
     if (oauthDef === undefined) {
@@ -1878,7 +1879,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (explicitKey !== undefined && !PLUGIN_CREDENTIAL_KEY_PATTERN.test(explicitKey)) {
       throw new RuntimeActionError('config', 'oauth.credentialKey must match ' + String(PLUGIN_CREDENTIAL_KEY_PATTERN))
     }
-    if (hasDuplicateCredentialKey(serverName)) {
+    if (hasDuplicateCredentialKey(serverName, doc)) {
       throw new RuntimeActionError('config', 'duplicate oauth.credentialKey')
     }
     // The quarantine bypass is the OWNER-budget recovery channel only. An
@@ -1975,7 +1976,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   async function mountLive(serverName: string): Promise<void> {
     if (disposed) return
     const doc = options.getDoc()
-    const def = liveDefinition(serverName)
+    const def = lastDefinitionOf(doc.servers, serverName)
     if (def === undefined || isServerDisabled(doc, serverName) || manualStopped.has(serverName)) return
     const rec = records.get(serverName)
     if (rec === undefined || cleanupBlocked(rec.serverName) || rec.instance !== undefined) return
@@ -2313,7 +2314,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (!clean) return
     if (disposed) return
     const doc = options.getDoc()
-    const live = doc.servers.find((entry) => entry.serverName === rec.serverName)
+    const live = lastDefinitionOf(doc.servers, rec.serverName)
     if (live === undefined || isServerDisabled(doc, rec.serverName)) return
     await beginMount(rec, live)
   }
@@ -2364,9 +2365,9 @@ export function createManager(options: ManagerOptions): ManagerHandle {
 
   /** Guard shared by every action: configured, not globally disabled, cleanup confirmed. */
   function assertActionable(serverName: string): ServerDef {
-    const def = liveDefinition(serverName)
-    if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
     const doc = options.getDoc()
+    const def = lastDefinitionOf(doc.servers, serverName)
+    if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
     if (isServerDisabled(doc, serverName)) throw new RuntimeActionError('disabled', 'server is disabled')
     cleanupGuard(serverName)
     return def
@@ -2378,13 +2379,14 @@ export function createManager(options: ManagerOptions): ManagerHandle {
    * parity: test before enabling). Connect/restart keep {@link assertActionable}.
    */
   function assertProbeable(serverName: string): ServerDef {
-    const def = liveDefinition(serverName)
+    const doc = options.getDoc()
+    const def = lastDefinitionOf(doc.servers, serverName)
     if (def === undefined) throw new RuntimeActionError('not-found', 'server is not configured')
     cleanupGuard(serverName)
     // A probe opens the seat host and reads/refreshes the row's grant: the
     // duplicate-key refusal must cover Test too, or a shared record stays
     // usable through a second row even though mount/authorize refuse it.
-    if (hasDuplicateCredentialKey(serverName)) {
+    if (hasDuplicateCredentialKey(serverName, doc)) {
       logger.warn('mcp-scope(' + serverName + '): duplicate oauth.credentialKey; the probe is refused')
       throw new RuntimeActionError('config', 'duplicate oauth.credentialKey')
     }
@@ -2441,13 +2443,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
    * including the additive action journal: `lastAction` on every row and the
    * bounded `actions` ring only on a `?server=` (single) view.
    */
-  function projectRow(
-    serverName: string,
-    oauthConfigured: boolean,
-    disabled: boolean,
-    configured: boolean,
-    includeActions = false,
-  ): ServerRuntimeView {
+  function projectServer(doc: McpScopeDoc, serverName: string, def?: ServerDef, includeActions = false): ServerRuntimeView {
+    const oauthConfigured = def?.transport === 'streamable-http' && def.oauth !== undefined
+    const configured = def !== undefined
+    const disabled = configured && isServerDisabled(doc, serverName)
     const row = projectStatus({
       serverName,
       record: statusRecordOf(records.get(serverName)),
@@ -2475,27 +2474,25 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   function runtimeStatus(serverName?: string): RuntimeStatusView {
     const doc = options.getDoc()
     const servers: ServerRuntimeView[] = []
+    // Action polling requests one journal. Avoid projecting every unrelated
+    // OAuth attempt and action ring only to discard those rows.
+    if (serverName !== undefined) {
+      const def = lastDefinitionOf(doc.servers, serverName)
+      if (def !== undefined || records.has(serverName)) servers.push(projectServer(doc, serverName, def, true))
+      return { v: 1, at: now(), servers }
+    }
     const inDoc = new Set<string>()
-    const single = serverName !== undefined
     for (const def of doc.servers) {
       inDoc.add(def.serverName)
-      const oauthConfigured = def.transport === 'streamable-http' && def.oauth !== undefined
-      servers.push(projectRow(def.serverName, oauthConfigured, isServerDisabled(doc, def.serverName), true, single))
+      servers.push(projectServer(doc, def.serverName, def))
     }
     for (const rec of records.values()) {
       if (inDoc.has(rec.serverName)) continue
       // Retained orphan row: no longer named by the document, kept only while
       // its teardown is unconfirmed (E7/D6).
-      servers.push(projectRow(rec.serverName, false, false, false, single))
+      servers.push(projectServer(doc, rec.serverName))
     }
-    const filtered = single ? servers.filter((entry) => entry.name === serverName) : servers
-    return {
-      v: 1,
-      at: now(),
-      servers: filtered,
-      // Additive chain health is a full-view field only (payload stays bounded).
-      ...(single ? {} : { chain: chainView() }),
-    }
+    return { v: 1, at: now(), servers, chain: chainView() }
   }
 
   /**
@@ -2771,7 +2768,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     },
     wantsInstance(serverName: string): boolean {
       const doc = options.getDoc()
-      return liveDefinition(serverName) !== undefined
+      return lastDefinitionOf(doc.servers, serverName) !== undefined
         && !isServerDisabled(doc, serverName)
         && !manualStopped.has(serverName)
     },
@@ -2850,7 +2847,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
           }
           if (disposed) return
           const doc = options.getDoc()
-          const def = doc.servers.find((entry) => entry.serverName === serverName)
+          const def = lastDefinitionOf(doc.servers, serverName)
           if (def === undefined || isServerDisabled(doc, serverName)) return
           await beginMount(rec, def)
         })
@@ -2887,7 +2884,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
           if (disposed) return
           manualStopped.delete(serverName)
           const doc = options.getDoc()
-          const live = doc.servers.find((entry) => entry.serverName === serverName)
+          const live = lastDefinitionOf(doc.servers, serverName)
           if (live === undefined || isServerDisabled(doc, serverName)) return
           const rec = ensureRecord(serverName)
           if (cleanupBlocked(serverName)) {

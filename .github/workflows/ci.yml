@@ -18,17 +18,13 @@ jobs:
   check:
     name: typecheck + tests + build + package verify (Node 24)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ['24']
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Verify workflow action pins & release structure
         run: node scripts/verify-workflow-action-pins.mjs
 
-      - name: Setup Node ${{ matrix.node }}
+      - name: Setup Node 24
         # NOTE: do NOT add a job-level npm_config_cache env — job-level env
         # cannot reference the `runner` context ("context runner is not
         # allowed here"), which fails the whole workflow at job creation
@@ -37,12 +33,12 @@ jobs:
         # is needed.
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: ${{ matrix.node }}
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Install dependencies
         # No --legacy-peer-deps: every @deepseek-ai devDep is pinned to the
-        # SAME resolved generation (0.2.3-alpha.4), so the peer graph is
+        # SAME resolved generation (0.3.0-alpha.1), so the peer graph is
         # internally consistent and npm resolves it unaided. The plugin
         # declares ONE support line; a pin that reopens a conflict fails here
         # loudly — fix the pins, not the flag.
@@ -54,36 +50,38 @@ jobs:
       - name: Assert lockfile not rewritten
         run: git diff --exit-code -- package-lock.json
 
-      - name: Typecheck (src + tests)
-        run: npm run typecheck
-
-      - name: Unit & integration tests + coverage gate
-        run: npm run test:coverage
+      - name: Full gate with test timings
+        run: npm run check -- --profile
 
       - name: Upload coverage summary
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: coverage-${{ matrix.node }}-${{ github.sha }}
+          name: coverage-24-${{ github.sha }}
           path: .coverage/coverage-summary.json
+          include-hidden-files: true
           if-no-files-found: error
         if: always()
 
-      - name: Full build
-        run: npm run build
-
-      - name: Verify packed artifact + consumer types + determinism
-        run: npm run verify:package
+      - name: Upload check and test timings
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: check-profile-24-${{ github.sha }}
+          path: .scratch/check-profiles/*.json
+          include-hidden-files: true
+          if-no-files-found: error
+        if: always()
 
       - name: Upload packed tarball
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dsh-chamber-mcp-${{ matrix.node }}-${{ github.sha }}
+          name: dsh-chamber-mcp-24-${{ github.sha }}
           path: .smoke/verify/dist/*.tgz
+          include-hidden-files: true
           if-no-files-found: error
         if: always()
 
   # Declared support window = ONE line: the dev tree's own generation
-  # (dsh 0.2.3-alpha.4). There is deliberately no cross-line compat matrix:
+  # (dsh 0.3.0-alpha.1). There is deliberately no cross-line compat matrix:
   # the plugin does not maintain legacy-generation compatibility. A future
   # generation move re-pins this single line here and in package.json.
 
@@ -101,31 +99,23 @@ jobs:
       - name: Setup Node 24
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Build & pack
-        run: npm run build && mkdir -p .smoke && npm run pack:tgz
-
-      # ONE declared line (dsh 0.2.3-alpha.4). DSH_SMOKE_ANCHORS is a REQUIRED
-      # comma-separated list of anchor CLI paths for that line (repository
-      # variable); an empty value fails the job instead of silently falling
-      # back to an out-of-range chamber anchor. The driver accepts any CLI
-      # satisfying the declared peer RANGE, so this job also asserts each
-      # anchor's installed @deepseek-ai/dsh version is EXACTLY 0.2.3-alpha.4 (an
-      # older alpha.3 or a newer alpha.5 is not the declared line); each run
-      # gets its own ports.
+      # The anchor must match the exact dev pin, even when another prerelease
+      # would satisfy the runtime peer range. Each run gets its own ports.
       - name: Run M0/M1 live smoke (declared line)
         env:
           DSH_SMOKE_ANCHORS: ${{ vars.DSH_SMOKE_ANCHORS }}
         run: |
           set -euo pipefail
+          expected=$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-mcp-client']")
           anchors="${DSH_SMOKE_ANCHORS:-}"
           if [ -z "$anchors" ]; then
-            echo "::error::DSH_SMOKE_ANCHORS must name a 0.2.3-alpha.4 CLI (the declared line); the driver's default anchor is not guaranteed to be the exact line."
+            echo "::error::DSH_SMOKE_ANCHORS must name a dsh@$expected CLI (the declared line); the driver's default anchor is not guaranteed to be the exact line."
             exit 1
           fi
           IFS=',' read -r -a list <<< "$anchors"
@@ -134,8 +124,8 @@ jobs:
             cli="${cli//[[:space:]]/}"
             [ -n "$cli" ] || continue
             anchor_version=$(node -e "const p=require('node:path');const pkg=require(p.resolve(process.argv[1],'..','..','package.json'));process.stdout.write(pkg.version)" "$cli" 2>/dev/null || true)
-            if [ "$anchor_version" != "0.2.3-alpha.4" ]; then
-              echo "::error::anchor $cli resolves to '${anchor_version:-unreadable}', not the declared 0.2.3-alpha.4"
+            if [ "$anchor_version" != "$expected" ]; then
+              echo "::error::anchor $cli resolves to '${anchor_version:-unreadable}', expected dsh@$expected"
               exit 1
             fi
             i=$((i + 1))

@@ -16,8 +16,6 @@ const MANAGER_SPEC = /[\\/]tests[\\/](?:host[\\/]|acceptance[\\/]host-route\.)/
  * scripts/ only; keep them independent of the host module graph. */
 const GATE_SPEC = /[\\/](?:release-guard|release-workflow|icon-check)\.spec\.ts$/
 
-// The known ~7.3s cleanup-latch case gives itself a 20s timeout
-// (tests/host/lifecycle-regressions.spec.ts); this setup adds none.
 beforeEach(async (context) => {
   const file = context.task.file.filepath
   if (GATE_SPEC.test(file) || !MANAGER_SPEC.test(file)) return

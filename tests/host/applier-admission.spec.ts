@@ -188,6 +188,57 @@ describe('applier fan-out and on-demand admission', () => {
     }
   })
 
+  it('drops a stale loaded name after an instance replacement while the gate was closed', async () => {
+    const { h, agent, ws } = await bootEnabled()
+    try {
+      h.sync(SERVER, capture([toolDef(LOADER)]), 1)
+      const disposeOld = h.admit(agent, toolDef(LOADED))
+      h.overrides = {}
+      h.applier.reconcile()
+      h.sync(SERVER, capture([toolDef(LOADER)]), 2)
+      h.overrides = { [ws.id]: { [SERVER]: true } }
+      h.applier.reconcile()
+      expect(h.ctx.tools.get(LOADED, agent)).toBeUndefined()
+      const fresh = toolDef(LOADED, 'new instance')
+      h.admit(agent, fresh)
+      disposeOld()
+      expect(h.ctx.tools.get(LOADED, agent)).toBe(fresh)
+      expect(h.ctx.tools.get(LOADED)).toBeUndefined()
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('keeps unaffected loaded tools when a scoped foreign registration blocks one restore', async () => {
+    const { h, agent, ws } = await bootEnabled()
+    try {
+      h.sync(SERVER, capture([toolDef(LOADER)]))
+      h.admit(agent, toolDef(LOADED))
+      const other = toolDef(TOOL_B)
+      h.admit(agent, other)
+      h.overrides = {}
+      h.applier.reconcile()
+      const foreign = toolDef(LOADED, 'foreign')
+      const release = agent.ctx.tools.register(foreign)
+      h.overrides = { [ws.id]: { [SERVER]: true } }
+      h.applier.reconcile()
+      expect(h.ctx.tools.get(LOADED, agent)).toBe(foreign)
+      expect(h.ctx.tools.get(TOOL_B, agent)).toBe(other)
+      expect(h.ctx.tools.get(LOADER, agent)).toBeDefined()
+      expect(h.lines.filter(line => line.message.includes('could not restore loaded tool'))).toHaveLength(1)
+      release()
+      h.overrides = {}
+      h.applier.reconcile()
+      h.overrides = { [ws.id]: { [SERVER]: true } }
+      h.applier.reconcile()
+      expect(h.ctx.tools.get(LOADED, agent)).toBeUndefined()
+      expect(h.ctx.tools.get(TOOL_B, agent)).toBe(other)
+      expect(h.ctx.tools.get(TOOL_B)).toBeUndefined()
+    } finally {
+      h.cleanup()
+    }
+  })
+
   it('revokes admitted names on workspace loss, server removal and plugin teardown', async () => {
     const { h, agent, ws } = await bootEnabled()
     try {

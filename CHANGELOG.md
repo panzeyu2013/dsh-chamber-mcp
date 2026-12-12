@@ -13,6 +13,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
+## [0.3.0] - 2026-12-12
+
+**Compatibility change.** This release targets dsh `0.3.0-alpha.1` and
+Node.js `^24.22.3 || >=26.13.1`. If your host runs dsh `0.2.3-alpha.4`,
+stay on [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9).
+
+Install the matching package with pnpm available on PATH, then restart dsh.
+
+```sh
+dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.0/dsh-chamber-mcp-0.3.0.tgz
+```
+
+### Added
+
+- Paste Codex TOML and Claude Code project configurations in the server
+  editor. Review each server and any skipped fields before saving. Project
+  paths distinguish duplicate names. Configure credentials and tool policies
+  separately. All workspaces remain off by default.
+
+### Changed
+
+- Run local and CI checks through a shared, bounded worker pool. Test scratch
+  and caches default to RAM, with `DSH_TEST_RAM=0` for system temp. The full
+  gate checks test discovery, raises coverage thresholds and retains both
+  independent builds for byte comparison. M1 and M0 share one fresh package.
+- Host tests mount persisted session data and the official native tool registry.
+- Single-server status polls now project just the requested server. Action
+  guards reuse the same settings snapshot within each synchronous check.
+- Check the whole locked dsh dependency graph and require an exact CLI match
+  in the manual CI smoke job. The live run checks real model-facing tool lists
+  in both workspaces through a local Messages endpoint and fails on missing
+  requests or a mismatch.
+
+### Fixed
+
+- Closing the import dialog clears pasted text. Late clipboard reads can no
+  longer overwrite manual input.
+- The release workflow passes the requested version through a dedicated
+  environment variable and verifies it against the package version.
+
 ## [0.2.9] - 2026-12-07
 
 Lifecycle correctness after 0.2.8 plus a fail-closed release gate: cleanup-latch recovery is now two explicit classes, OAuth owner/base cleanup and sign-out are bounded and retry-safe, duplicate credential keys fail closed on the host, and the action retry/definition-change path uses the additive `stale` 409. The wire stays `v:1` and additive; the declared support line moves to `0.2.3-alpha.4` (framework pins and the façade/root adaptations are under Changed).

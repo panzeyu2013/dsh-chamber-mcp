@@ -1,17 +1,17 @@
-import { describe, expect, it } from 'vitest'
-import { bootManager, stdioRow, waitFor } from '../support/manager-kit.js'
+import { describe, expect, it, vi } from 'vitest'
+import { FakeSeat } from '../support/fake-seat.js'
+import { bootManager, stdioRow, waitFor, type BootedManager } from '../support/manager-kit.js'
 import { deriveInstBudget, deriveSeatBudgets } from '../../src/manager.js'
 
 const CONNECTED = { state: 'connected' as const, toolCount: 0, connectedAt: 1 }
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 const never = () => new Promise<void>(() => {})
 const deferred = (): { promise: Promise<void>; resolve: () => void } => {
   let resolve!: () => void
   const promise = new Promise<void>((r) => { resolve = r })
   return { promise, resolve }
 }
-const phaseOf = (b: any, name: string): string => b.manager.runtimeStatus(name).servers[0]?.phase ?? 'missing'
-const codeOf = (b: any, name: string): string | undefined => (b.manager.runtimeStatus(name).servers[0] as any)?.error?.code
+const phaseOf = (b: BootedManager, name: string): string => b.manager.runtimeStatus(name).servers[0]?.phase ?? 'missing'
+const codeOf = (b: BootedManager, name: string): string | undefined => b.manager.runtimeStatus(name).servers[0]?.error?.code
 
 describe('lifecycle regressions (M1/M2/M3)', () => {
   it('derives budgets from the definition, not from the live document', () => {
@@ -25,37 +25,44 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
   })
 
   it('does not quarantine a slow close with the deleted-row fallback budget', async () => {
+    const gate = deferred()
     const boot = await bootManager({
       doc: { servers: [stdioRow('slow', { closeTimeoutMs: 9_000 })], overrides: {} },
-      seat: { readyStatus: CONNECTED, disposeGate: never() },
+      seat: { readyStatus: CONNECTED, disposeGate: gate.promise },
       budgets: { pluginDisposeMs: 300 },
     })
     try {
       boot.manager.reconcile()
       const seat = await boot.waitSeat('slow')
       await waitFor(() => phaseOf(boot, 'slow') === 'connected', 'connected')
+      vi.useFakeTimers()
       boot.setDoc({ servers: [], overrides: {} })
-      void boot.manager.reconcile()
-      await waitFor(() => (seat.instance?.disposeCalls ?? 0) === 1, 'teardown started')
-      await sleep(7_300) // > the 7 s fallback, < the mounted 11 s budget
+      boot.manager.reconcile()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(seat.instance?.disposeCalls).toBe(1)
+      // The live document now implies 7 s. The mounted instance still owns 11 s.
+      await vi.advanceTimersByTimeAsync(10_999)
       expect(codeOf(boot, 'slow')).not.toBe('cleanup')
       expect(phaseOf(boot, 'slow')).not.toBe('failed')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(codeOf(boot, 'slow')).toBe('cleanup')
     } finally {
+      gate.resolve()
+      vi.useRealTimers()
       await boot.dispose()
     }
-  }, 20_000)
+  })
 
   it('never reports stopped for a disconnect the queue abandoned (intent lives in the lane)', async () => {
-    let seat: any
+    let seat: FakeSeat | undefined
     let factoryEntered = false
-    const gate = (() => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r }); return { promise, resolve } })()
+    const gate = deferred()
     const boot = await bootManager({
       doc: { servers: [stdioRow('alpha')], overrides: {} },
       budgets: { queueDeadlineMs: 60, mountMs: 2_000, pluginDisposeMs: 500 },
       seatFactory: async (deps) => {
         factoryEntered = true
         await gate.promise
-        const { FakeSeat } = await import('../support/fake-seat.js')
         seat = new FakeSeat(deps.serverName, deps.epoch, { readyStatus: CONNECTED }, deps.onCaptureChanged)
         return seat
       },
@@ -64,17 +71,17 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       boot.manager.reconcile()
       await waitFor(() => factoryEntered, 'seat factory entered')
       const disconnect = boot.manager.disconnect('alpha').then(() => 'resolved', (error: any) => error.code)
-      await sleep(150) // let the 60 ms queue deadline abandon the job
+      await waitFor(() => boot.lines.some(({ message }) => message.includes('reason=queue-timeout')), 'queue deadline')
       gate.resolve()
       expect(await disconnect).toBe('timeout')
       await waitFor(() => (seat?.instances.length ?? 0) === 1, 'instance mounted')
       expect(phaseOf(boot, 'alpha')).not.toBe('stopped')
-      expect(seat.instances[0].disposeCalls).toBe(0)
+      expect(seat!.instances[0]!.disposeCalls).toBe(0)
       expect(boot.applier.removals).toHaveLength(0)
       // A real retry now runs and stops the server.
       await boot.manager.disconnect('alpha')
       await waitFor(() => phaseOf(boot, 'alpha') === 'stopped', 'stopped after retry')
-      expect(seat.instances[0].disposeCalls).toBeGreaterThan(0)
+      expect(seat!.instances[0]!.disposeCalls).toBeGreaterThan(0)
     } finally {
       await boot.dispose()
     }
@@ -82,7 +89,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
 
 
   it('budgets an activation-failure instance disposal and latches the unconfirmed close', async () => {
-    const gate = (() => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r }); return { promise, resolve } })()
+    const gate = deferred()
     const boot = await bootManager({
       doc: { servers: [stdioRow('actfail')], overrides: {} },
       seat: { readyError: new Error('boom'), disposeGate: gate.promise },
@@ -93,8 +100,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       await boot.waitSeat('actfail')
       await waitFor(() => phaseOf(boot, 'actfail') === 'failed', 'activation failed')
       // Keep the disposal gated past its 100 ms budget: the breach must latch.
-      await sleep(300)
-      expect(codeOf(boot, 'actfail')).toBe('cleanup')
+      await waitFor(() => codeOf(boot, 'actfail') === 'cleanup', 'activation cleanup latch')
       gate.resolve()
     } finally {
       await boot.dispose()
@@ -122,16 +128,15 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
 
 
   it('does not report stopped when the lane rejects the disconnect', async () => {
-    let seat: any
+    let seat: FakeSeat | undefined
     let factoryEntered = false
-    const gate = (() => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r }); return { promise, resolve } })()
+    const gate = deferred()
     const boot = await bootManager({
       doc: { servers: [stdioRow('queued')], overrides: {} },
       budgets: { laneCapacity: 1, mountMs: 2_000, pluginDisposeMs: 300 },
       seatFactory: async (deps) => {
         factoryEntered = true
         await gate.promise
-        const { FakeSeat } = await import('../support/fake-seat.js')
         seat = new FakeSeat(deps.serverName, deps.epoch, { readyStatus: CONNECTED }, deps.onCaptureChanged)
         return seat
       },
@@ -156,7 +161,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
     const boot = await bootManager({
       doc: { servers: [stdioRow('readd')], overrides: {} },
       seat: { readyStatus: CONNECTED, disposeGate: never() },
-      budgets: { teardownMs: 100, pluginDisposeMs: 300 },
+      budgets: { teardownMs: 100, seatDisposeMs: 50, pluginDisposeMs: 300 },
     })
     try {
       boot.manager.reconcile()
@@ -167,7 +172,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       await waitFor(() => codeOf(boot, 'readd') === 'cleanup', 'removal latch')
       boot.setDoc({ servers: [stdioRow('readd')], overrides: {} })
       boot.manager.reconcile()
-      await sleep(250)
+      await waitFor(() => boot.manager.runtimeStatus().chain?.queued === 0 && boot.manager.runtimeStatus().chain?.running.length === 0, 're-add settled')
       expect(codeOf(boot, 'readd')).toBe('cleanup')
       expect(boot.seatHistory).toHaveLength(1)
     } finally {
@@ -177,14 +182,13 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
 
   it('rejects a journaled action whose definition changed while it waited', async () => {
     let factoryEntered = false
-    const gate = (() => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r }); return { promise, resolve } })()
+    const gate = deferred()
     const boot = await bootManager({
       doc: { servers: [stdioRow('bound', { args: ['one.mjs'] })], overrides: {} },
       budgets: { mountMs: 2_000, pluginDisposeMs: 300 },
       seatFactory: async (deps) => {
         factoryEntered = true
         await gate.promise
-        const { FakeSeat } = await import('../support/fake-seat.js')
         return new FakeSeat(deps.serverName, deps.epoch, { readyStatus: CONNECTED }, deps.onCaptureChanged)
       },
     })
@@ -205,7 +209,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
   }, 15_000)
 
   it('releases a budget latch only after quiescence, then remounts the changed definition', async () => {
-    const gate = (() => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r }); return { promise, resolve } })()
+    const gate = deferred()
     const boot = await bootManager({
       doc: { servers: [stdioRow('gamma', { args: ['one.mjs'] })], overrides: {} },
       seat: { readyStatus: CONNECTED, disposeGate: gate.promise },
@@ -221,7 +225,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       // Held gate: a further definition change must NOT mount.
       boot.setDoc({ servers: [stdioRow('gamma', { args: ['three.mjs'] })], overrides: {} })
       boot.manager.reconcile()
-      await sleep(200)
+      await waitFor(() => (boot.manager.runtimeStatus().chain?.running.length ?? 0) > 0, 'waiting for quiescence')
       expect(codeOf(boot, 'gamma')).toBe('cleanup')
       expect(boot.seatHistory).toHaveLength(1)
       // Quiescence: the abandoned teardown confirms, the scheduled reconcile mounts.
@@ -234,7 +238,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
   }, 15_000)
 
   it('withdraws the wire phase at revoke time, before the slow teardown settles', async () => {
-    const gate = (() => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r }); return { promise, resolve } })()
+    const gate = deferred()
     const boot = await bootManager({
       doc: { servers: [stdioRow('stopwindow')], overrides: {} },
       seat: { readyStatus: CONNECTED, disposeGate: gate.promise },
@@ -260,13 +264,12 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
   }, 15_000)
 
   it('re-arms a reconcile wake that lands while the intent waits for a global slot', async () => {
-    const disposeGate = (() => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r }); return { promise, resolve } })()
-    const seatGate = (() => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r }); return { promise, resolve } })()
-    const wakeSeats = (boot: any): any[] => boot.seatHistory.filter((seat: any) => seat.serverName === 'wake')
+    const disposeGate = deferred()
+    const seatGate = deferred()
+    const wakeSeats = () => boot.seatHistory.filter((seat) => seat.serverName === 'wake')
     const boot = await bootManager({
       doc: { servers: [stdioRow('wake', { args: ['one.mjs'] })], overrides: {} },
       seatFactory: async (deps) => {
-        const { FakeSeat } = await import('../support/fake-seat.js')
         if (deps.serverName === 'hog') await seatGate.promise
         return new FakeSeat(
           deps.serverName,
@@ -281,7 +284,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
     })
     try {
       boot.manager.reconcile()
-      await waitFor(() => wakeSeats(boot).length === 1, 'the first wake seat')
+      await waitFor(() => wakeSeats().length === 1, 'the first wake seat')
       await waitFor(() => phaseOf(boot, 'wake') === 'connected', 'wake connected')
       await boot.manager.restart('wake')
       await waitFor(() => codeOf(boot, 'wake') === 'cleanup', 'the teardown-budget latch')
@@ -290,13 +293,13 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       const hog = boot.manager.connect('hog')
       await waitFor(() => (boot.manager.runtimeStatus().chain?.running.length ?? 0) === 1, 'hog holds the slot')
       boot.manager.reconcile()
-      await sleep(100) // the queued wake intent passes its queue deadline
+      await waitFor(() => (boot.manager.runtimeStatus().chain?.oldestQueuedAgeMs ?? 0) >= 60, 'wake deadline')
       // Late quiescence: the abandoned instance teardown confirms while the
       // intent is still queued behind the slot (its queue entry is not consumed).
       disposeGate.resolve()
-      await sleep(30)
+      await new Promise<void>((resolve) => setImmediate(resolve))
       seatGate.resolve()
-      await waitFor(() => wakeSeats(boot).length >= 2, 'the re-armed reconcile remounts', 5_000)
+      await waitFor(() => wakeSeats().length >= 2, 'the re-armed reconcile remounts', 5_000)
       await hog
       expect(codeOf(boot, 'wake')).toBeUndefined()
     } finally {
@@ -342,11 +345,10 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
   it('retries an abandoned reconcile intent after the queue deadline (SF5)', async () => {
     const disposeGate = deferred()
     const seatGate = deferred()
-    const wakeSeats = (boot: any): any[] => boot.seatHistory.filter((seat: any) => seat.serverName === 'wake')
+    const wakeSeats = () => boot.seatHistory.filter((seat) => seat.serverName === 'wake')
     const boot = await bootManager({
       doc: { servers: [stdioRow('wake', { args: ['one.mjs'] })], overrides: {} },
       seatFactory: async (deps) => {
-        const { FakeSeat } = await import('../support/fake-seat.js')
         if (deps.serverName === 'hog') await seatGate.promise
         return new FakeSeat(
           deps.serverName,
@@ -361,23 +363,23 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
     })
     try {
       boot.manager.reconcile()
-      await waitFor(() => wakeSeats(boot).length === 1, 'the first wake seat')
+      await waitFor(() => wakeSeats().length === 1, 'the first wake seat')
       await waitFor(() => phaseOf(boot, 'wake') === 'connected', 'wake connected')
       await boot.manager.restart('wake')
       await waitFor(() => codeOf(boot, 'wake') === 'cleanup', 'the teardown-budget latch')
       // Quiescence proves BEFORE the retried pass is enqueued, so the coalesced
       // re-arm has nothing left to deliver: only the bounded retry can remount.
       disposeGate.resolve()
-      await sleep(80)
-      expect(wakeSeats(boot)).toHaveLength(1)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(wakeSeats()).toHaveLength(1)
       boot.setDoc({ servers: [stdioRow('wake', { args: ['two.mjs'] }), stdioRow('hog')], overrides: {} })
       const hog = boot.manager.connect('hog')
       await waitFor(() => (boot.manager.runtimeStatus().chain?.running.length ?? 0) === 1, 'hog holds the slot')
       boot.manager.reconcile()
-      await sleep(140) // the wake intent passes its queue deadline while waiting
+      await waitFor(() => (boot.manager.runtimeStatus().chain?.oldestQueuedAgeMs ?? 0) >= 60, 'wake deadline')
       seatGate.resolve()
       await hog
-      await waitFor(() => wakeSeats(boot).length >= 2, 'the bounded retry remounts', 5_000)
+      await waitFor(() => wakeSeats().length >= 2, 'the bounded retry remounts', 5_000)
       expect(codeOf(boot, 'wake')).toBeUndefined()
     } finally {
       seatGate.resolve()
@@ -414,7 +416,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       // quiescence, then release without a further edit.
       boot.setDoc({ servers: [stdioRow('preseat', { args: ['B.mjs'] })], overrides: {} })
       boot.manager.reconcile()
-      await sleep(120)
+      await waitFor(() => (boot.manager.runtimeStatus().chain?.running.length ?? 0) > 0, 'waiting for old seat')
       expect(boot.seatHistory).toHaveLength(1)
       seatGate.resolve()
       await waitFor(() => boot.seatHistory.length >= 2, 'the released mount on definition B', 5_000)

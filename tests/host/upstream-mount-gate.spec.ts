@@ -212,7 +212,7 @@ function waitTool(ctx: Context, name: string, agent: Agent, present: boolean, wh
   )
 }
 
-describe('upstream mount seam (alpha.4 gate)', () => {
+describe('upstream mount seam (native tool registry)', () => {
   it('keeps the global tool layer empty after an eager mount', async () => {
     const b = await boot()
     try {

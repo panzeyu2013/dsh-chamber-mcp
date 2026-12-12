@@ -12,11 +12,9 @@ import { RUNTIME_ACTION_PATH, RUNTIME_STATUS_PATH, RUNTIME_TOOLS_PATH, createRun
 import { cleanupSections } from '../support/section-harness.tsx'
 import {
   buttonByText,
-  buttonsOf,
   dialog,
   mountSection,
   openServer,
-  serverRow,
   t,
   WS,
   flush,

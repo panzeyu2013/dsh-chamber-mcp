@@ -7,11 +7,12 @@
  * list, locale registration, the settings.section options/inject face, and the
  * keyed tool-row registration at shadowing rank 1.
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { Context } from '@deepseek-ai/cordis'
-import { apply, inject } from '../../src/client/index.ts'
-import { McpScopeSection } from '../../src/client/section.tsx'
+import { apply, inject, type McpScopeFace } from '../../src/client/index.ts'
+import { McpScopeSection, type McpScopeSectionProps } from '../../src/client/section.tsx'
+import { RUNTIME_ACTION_PATH, RUNTIME_STATUS_PATH, RUNTIME_TOOLS_PATH } from '../../src/client/runtime.ts'
 import { McpSectionGlyph } from '../../src/client/tool-card/icon.tsx'
 import { en } from '../../src/client/locales.ts'
 import type { McpScopeDoc } from '../../src/shared/model.ts'
@@ -20,6 +21,21 @@ const noop = (): void => {}
 
 function source<T>(get: () => T) {
   return { getSnapshot: get, subscribe: () => noop }
+}
+
+function sessionWithTools(names: string[]) {
+  const tools = names.map(name => ({ name }))
+  const entries = [{ type: 'event', event: { type: 'request/header', data: { header: { tools } } } }]
+  return {
+    list: source(() => ({
+      ids: ['s1'],
+      byId: { s1: { retainedBy: { mainView: 1 } } },
+      phase: 'ready',
+      projectionsBySession: {},
+    })),
+    binding: (id: string) => (id === 's1' ? { eventSource: source(() => ({ entries })) } : undefined),
+    retainInfo: () => source(() => ({ retainedBy: { mainView: 1 } })),
+  }
 }
 
 function makeCtx(options: { doc: McpScopeDoc; sessions?: unknown; failRegistrations?: readonly string[] }) {
@@ -32,7 +48,7 @@ function makeCtx(options: { doc: McpScopeDoc; sessions?: unknown; failRegistrati
   const scope = {
     getSnapshot: () => ({ status: 'ready', value: options.doc, revision: 1, writable: true }),
     subscribe: () => noop,
-    mutate: async () => undefined,
+    mutate: vi.fn(async () => undefined),
   }
   const ctx = {
     effect(fn: () => void | (() => void)) {
@@ -87,6 +103,8 @@ function makeCtx(options: { doc: McpScopeDoc; sessions?: unknown; failRegistrati
     effects,
     warns,
     remoteEvents,
+    credentials: ctx.remote.credentials,
+    mutate: scope.mutate,
     dictionaries: () => dictionaries,
   }
 }
@@ -109,6 +127,74 @@ afterEach(() => {
 })
 
 describe('browser entry composition', () => {
+  it('forwards section actions, probe options and OAuth attempt IDs to the right runtime routes', async () => {
+    const harness = makeCtx({ doc: doc() })
+    const requests: Array<{ action: string; actionId: string; server: string }> = []
+    const reads: string[] = []
+    const reply = (value: unknown) => Response.json({ ok: true, value })
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (input === RUNTIME_ACTION_PATH && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        requests.push(body)
+        return reply(body.action === 'test' ? { ok: true, toolCount: 2 } : { name: body.server, phase: 'connected' })
+      }
+      reads.push(input)
+      if (input.startsWith(RUNTIME_TOOLS_PATH)) return reply({ mode: 'catalog', tools: [], truncated: false, total: 2 })
+      return reply({ v: 1, at: 5, servers: [] })
+    })
+    try {
+      mounted.push({ effects: harness.effects })
+      apply(harness.ctx)
+      await flush()
+      const section = harness.specs.find(entry => entry.spec['name'] === 'settings.section')!
+      const face = (section.spec['inject'] as () => McpScopeSectionProps)()
+      await face.refreshRuntime()
+      await face.connectServer('fixture')
+      await face.disconnectServer('fixture')
+      await face.restartServer('fixture')
+      expect(await face.testServer('fixture', { fresh: true })).toEqual({ ok: true, toolCount: 2 })
+      await face.authorizeServer('fixture')
+      await face.cancelAuthorization('fixture', 'attempt-3')
+      await face.signOutServer('fixture')
+      expect(await face.loadTools('fixture')).toMatchObject({ mode: 'catalog', total: 2 })
+      expect(reads).toContain(RUNTIME_STATUS_PATH)
+      expect(requests.map(body => body.action)).toEqual([
+        'connect', 'disconnect', 'restart', 'test', 'authorize', 'cancel-authorization', 'sign-out',
+      ])
+      expect(requests.every(body => body.server === 'fixture' && !!body.actionId)).toBe(true)
+      expect(new Set(requests.map(body => body.actionId)).size).toBe(requests.length)
+      expect(requests[3]).toMatchObject({ probe: { fresh: true } })
+      expect(requests[5]).toMatchObject({ attemptId: 'attempt-3' })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('routes remote credential failures through the settings face without leaking diagnostics or committing', async () => {
+    const harness = makeCtx({ doc: doc() })
+    const describeRefs = vi.spyOn(harness.credentials, 'describe')
+    const write = vi.spyOn(harness.credentials, 'set').mockResolvedValue({ ok: false, value: undefined })
+    const refused = { ok: false, error: { message: 'upstream detail', code: 'refused' }, value: undefined }
+    const unset = vi.spyOn(harness.credentials, 'unset').mockResolvedValueOnce(refused)
+    mounted.push({ effects: harness.effects })
+    apply(harness.ctx)
+    await flush()
+    const section = harness.specs.find(entry => entry.spec['name'] === 'settings.section')!
+    const face = (section.spec['inject'] as () => McpScopeFace)()
+    const rejected = { ok: false, reason: 'secret-write-failed', refs: ['TOKEN'] }
+    expect(await face.addServer({
+      server: { serverName: 'other', transport: 'stdio', command: 'node', env: { TOKEN: '${credential:TOKEN}' } },
+      secrets: [{ ref: 'TOKEN', value: 'fixture-secret' }],
+    })).toEqual(rejected)
+    expect(describeRefs).toHaveBeenCalledWith(['TOKEN'])
+    expect(write).toHaveBeenCalledExactlyOnceWith('TOKEN', 'fixture-secret')
+    expect(harness.mutate).not.toHaveBeenCalled()
+    expect(await face.unsetCredential('TOKEN')).toEqual(rejected)
+    expect(await face.unsetCredential('TOKEN')).toEqual({ ok: true })
+    expect(unset).toHaveBeenCalledTimes(2)
+    expect(harness.warns.join(' ')).not.toMatch(/fixture-secret|upstream detail/)
+  })
+
   it('declares the services it calls and registers the settings section with its face', async () => {
     const harness = makeCtx({ doc: doc() })
     mounted.push({ effects: harness.effects })
@@ -253,26 +339,20 @@ describe('browser entry composition', () => {
     expect(document.querySelector('style[data-plugin-css]')).not.toBeNull()
   })
 
+  it.each([true, false])('falls back to generic rows with one warning when the slot is occupied (%s) or capped', async occupied => {
+    const sessions = sessionWithTools(Array.from({ length: occupied ? 3 : 258 }, (_, i) => 'mcp__fixture__tool' + i))
+    const harness = makeCtx({ doc: doc(), sessions, failRegistrations: occupied ? ['tool.call.toolview'] : [] })
+    mounted.push({ effects: harness.effects })
+    apply(harness.ctx)
+    await flush()
+    const rows = harness.specs.filter(entry => entry.spec['name'] === 'tool.call.toolview')
+    expect(rows).toHaveLength(occupied ? 0 : 256)
+    expect(harness.warns.filter(message => message.includes('generic'))).toHaveLength(1)
+    expect(harness.specs.some(entry => entry.spec['name'] === 'settings.section')).toBe(true)
+  })
+
   it('registers one keyed tool.call.toolview per discovered MCP name at rank 1', async () => {
-    const entries = [
-      {
-        type: 'event',
-        event: {
-          type: 'request/header',
-          data: { header: { tools: [{ name: 'mcp__fixture__greet' }, { name: 'bash' }] } },
-        },
-      },
-    ]
-    const sessions = {
-      list: source(() => ({
-        ids: ['s1'],
-        byId: { s1: { retainedBy: { mainView: 1 } } },
-        phase: 'ready',
-        projectionsBySession: {},
-      })),
-      binding: (id: string) => (id === 's1' ? { eventSource: source(() => ({ entries })) } : undefined),
-      retainInfo: () => source(() => ({ retainedBy: { mainView: 1 } })),
-    }
+    const sessions = sessionWithTools(['mcp__fixture__greet', 'bash'])
     const harness = makeCtx({ doc: doc(), sessions })
     mounted.push({ effects: harness.effects })
     apply(harness.ctx)

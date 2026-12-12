@@ -22,7 +22,8 @@
  * comments, trailing commas, fenced blocks and surrounding prose are accepted —
  * including a paste that carries example snippets above the real config, since
  * the first NAMED server wins.
- * The text is parsed with `JSON.parse` only — pasted text is never evaluated.
+ * Codex TOML and project-aware Claude Code files have dedicated allowlists.
+ * Pasted text is parsed as data and never evaluated.
  *
  * Credential templates (capability boundary, upgrade plan §8): an env/header
  * value that is EXACTLY one ${credential:REF} token becomes a ref row (blank
@@ -36,6 +37,7 @@
  * @module
  */
 
+import { readClaudeProjects, readCodex } from './import-sources.js'
 import {
   CREDENTIAL_TOKEN_SOURCE,
   TEMPLATE_OCCURRENCE_SOURCE,
@@ -312,11 +314,12 @@ export function stripTrailingCommas(text: string): string {
 function fencedBody(text: string): string | undefined {
   let cursor = 0
   while (cursor < text.length) {
-    const tick = text.indexOf('`', cursor)
-    const tilde = text.indexOf('~', cursor)
-    const start = tick < 0 ? tilde : tilde < 0 ? tick : Math.min(tick, tilde)
-    if (start < 0) return undefined
-    const marker = text[start]!
+    const marker = text[cursor]!
+    if (marker !== '`' && marker !== '~') {
+      cursor++
+      continue
+    }
+    const start = cursor
     let run = start
     while (run < text.length && text[run] === marker) run += 1
     if (run - start >= 3) {
@@ -536,7 +539,7 @@ function readLooseSection(text: string): string | undefined {
  * a fenced block, a brace-less section, a torn section, then the balanced
  * regions of a prose-wrapped paste. Nothing here evaluates the text.
  */
-function* jsonCandidates(text: string): Generator<string> {
+function* jsonCandidates(text: string, fence: string | undefined): Generator<string> {
   const seen = new Set<string>()
   function* emit(candidate: string | undefined): Generator<string> {
     if (candidate === undefined) return
@@ -545,19 +548,24 @@ function* jsonCandidates(text: string): Generator<string> {
     seen.add(value)
     yield value
   }
-  for (const source of [text, fencedBody(text)]) {
+  for (const source of [text, fence]) {
     if (source === undefined) continue
     // Whole-document strategies always run; extraction is skipped on huge pastes.
     yield* emit(source)
     if (source.length > MAX_CANDIDATE_LENGTH) continue
-    const normalized = stripTrailingCommas(stripJsonComments(source))
-    yield* emit(stripJsonComments(source))
+    const uncommented = stripJsonComments(source)
+    yield* emit(uncommented)
+    const normalized = stripTrailingCommas(uncommented)
     yield* emit(normalized)
-    yield* emit(wrappedFragment(source))
-    yield* emit(stripTrailingCommas(wrappedFragment(source) ?? ''))
+    // A broken full project config must not fall through to an isolated
+    // command or header map with the project and its disabled list lost.
+    if (normalized.trimStart().startsWith('{') && /"projects"\s*:\s*\{/.test(normalized)) continue
+    const fragment = wrappedFragment(source)
+    yield* emit(fragment)
+    if (fragment !== undefined) yield* emit(stripTrailingCommas(fragment))
     yield* emit(readLooseSection(source))
     yield* emit(readLooseSection(normalized))
-    for (const region of balancedRegions(stripJsonComments(source))) {
+    for (const region of balancedRegions(uncommented)) {
       yield* emit(region)
       yield* emit(stripTrailingCommas(region))
     }
@@ -1086,12 +1094,13 @@ function convert(name: string | undefined, raw: Record<string, unknown>): Import
 /** One server extracted from a pasted snippet (name optional when unnamed). */
 export interface ImportCandidate {
   name?: string
+  project?: string
   server: ImportedServer
 }
 
 /** Outcome of a candidate-list parse (business failure, never a throw). */
 export type ImportCandidatesOutcome =
-  | { ok: true; candidates: ImportCandidate[] }
+  | { ok: true; candidates: ImportCandidate[]; skipped?: number }
   | { ok: false; reason: 'empty' | 'invalid' | 'unsupported' }
 
 /**
@@ -1099,17 +1108,19 @@ export type ImportCandidatesOutcome =
  * names servers (an example snippet above the real config must not shadow it),
  * else the first candidate that holds any server entry at all.
  */
-type SnippetScan =
-  | { ok: true; entries: [string | undefined, Record<string, unknown>][] }
-  | { ok: false; reason: 'empty' | 'invalid' | 'unsupported' }
-
-function scanServerSnippet(text: string): SnippetScan {
+export function parseMcpSnippetCandidates(text: string): ImportCandidatesOutcome {
   const trimmed = normalizeInput(text).trim()
   if (trimmed === '') return { ok: false, reason: 'empty' }
   try {
+    const fence = trimmed.length <= MAX_CANDIDATE_LENGTH ? fencedBody(trimmed) : undefined
+    const source = fence ?? trimmed
+    if (source.length <= MAX_CANDIDATE_LENGTH) {
+      const codex = readCodex(source)
+      if (codex) return codex
+    }
     let parsedAny = false
-    let unnamed: [string | undefined, Record<string, unknown>][] | undefined
-    for (const candidate of jsonCandidates(trimmed)) {
+    let unnamed: ImportCandidate[] | undefined
+    for (const candidate of jsonCandidates(trimmed, fence)) {
       let value: unknown
       try {
         value = JSON.parse(candidate) as unknown
@@ -1117,12 +1128,17 @@ function scanServerSnippet(text: string): SnippetScan {
         continue
       }
       parsedAny = true
+      const claude = readClaudeProjects(value)
+      if (claude) return claude
       const entries = findServerEntries(value)
       if (entries.length === 0) continue
-      if (entries.some(([name]) => name !== undefined)) return { ok: true, entries }
-      unnamed ??= entries
+      const named = entries.filter(([name]) => name !== undefined)
+      if (named.length > 0) {
+        return { ok: true, candidates: named.map(([name, row]) => ({ name, server: convert(name, row) })) }
+      }
+      unnamed ??= entries.map(([, row]) => ({ server: convert(undefined, row) }))
     }
-    if (unnamed !== undefined) return { ok: true, entries: unnamed }
+    if (unnamed !== undefined) return { ok: true, candidates: unnamed }
     return { ok: false, reason: parsedAny ? 'unsupported' : 'invalid' }
   } catch {
     // Contract: nothing a clipboard can hold may throw into the settings UI.
@@ -1130,36 +1146,14 @@ function scanServerSnippet(text: string): SnippetScan {
   }
 }
 
-/**
- * Parse EVERY server in one MCP JSON snippet, in discovery order, so the editor
- * can offer a real candidate list instead of silently taking the first entry.
- * Pasted text is never evaluated.
- */
-export function parseMcpSnippetCandidates(text: string): ImportCandidatesOutcome {
-  const scan = scanServerSnippet(text)
-  if (!scan.ok) return scan
-  const named = scan.entries.filter(([name]) => name !== undefined)
-  const list = named.length > 0 ? named : scan.entries
-  return { ok: true, candidates: list.map(([name, entry]) => ({ name, server: convert(name, entry) })) }
-}
-
-/**
- * Parse ONE server out of a snippet: the winning group's FIRST entry wins (a
- * named entry shadows the unnamed example above it, exactly like the editor's
- * candidate list) and the other names are reported. Kept as the single-server
- * derivation over {@link scanServerSnippet}, so the tolerant JSONC reading
- * exists once.
- */
+/** Single-server callers see the same first choice as the editor. */
 export function parseMcpSnippet(text: string): ImportOutcome {
-  const scan = scanServerSnippet(text)
+  const scan = parseMcpSnippetCandidates(text)
   if (!scan.ok) return scan
-  const [firstName, firstEntry] = scan.entries[0]!
+  const [first, ...others] = scan.candidates
   return {
     ok: true,
-    server: convert(firstName, firstEntry),
-    others: scan.entries
-      .slice(1)
-      .map(([name]) => name)
-      .filter((name): name is string => name !== undefined),
+    server: first!.server,
+    others: others.flatMap(({ name }) => name === undefined ? [] : [name]),
   }
 }

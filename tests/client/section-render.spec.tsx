@@ -42,6 +42,25 @@ beforeEach(() => {
 })
 
 describe('servers list', () => {
+  it('wraps keyboard focus across tabs and keeps a single active tab stop', async () => {
+    const mounted = mountSection({ servers: [stdioServer('alpha')], overrides: {} }, {}, { wsItems: WS })
+    await flush()
+    const tabs = Array.from(mounted.host.querySelectorAll<HTMLButtonElement>('[role=tab]'))
+    expect(tabs.length).toBeGreaterThan(1)
+    const first = tabs[0]!
+    const last = tabs.at(-1)!
+    first.focus()
+    for (const [key, target] of [['ArrowLeft', last], ['ArrowRight', first], ['Escape', first]] as const) {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+      document.activeElement!.dispatchEvent(event)
+      await flush()
+      expect(event.defaultPrevented).toBe(key !== 'Escape')
+      expect(document.activeElement).toBe(target)
+      expect(target.getAttribute('aria-selected')).toBe('true')
+      expect(tabs.filter(tab => tab.tabIndex === 0)).toEqual([target])
+    }
+  })
+
   it('renders an empty state with the add affordance', async () => {
     const mounted = mountSection({ servers: [], overrides: {} })
     await flush()
@@ -171,11 +190,16 @@ describe('servers list', () => {
     await flush()
     expect(mounted.host.querySelector('[data-server="alpha"]')).toBeNull()
     expect(mounted.host.querySelector('[data-server="beta"]')).not.toBeNull()
-    const clear = buttonsOf(mounted.host).find((button) => button.textContent === t('empty.clearFilter'))
-    if (clear !== undefined) {
-      clear.click()
-      await flush()
-    }
+    // alpha exists, but the active "unused" filter hides it. Clearing must
+    // reset both the search and the filter, even when they disagree.
+    setValue(search, 'alpha')
+    await flush()
+    expect(mounted.text()).toContain(t('empty.filterTitle'))
+    buttonByText(mounted.host, t('empty.clearFilter'))!.click()
+    await flush()
+    expect(search.value).toBe('')
+    expect(mounted.host.querySelectorAll('[data-server]')).toHaveLength(servers.length)
+    expect(buttonByText(mounted.host, t('filter.all'))!.getAttribute('aria-pressed')).toBe('true')
   })
 })
 
@@ -543,6 +567,64 @@ describe('server detail', () => {
 })
 
 describe('workspaces view', () => {
+  it('filters batch targets, skips disabled matches and undoes only the mixed selection', async () => {
+    const toggle = vi.fn(async () => ({ ok: true as const }))
+    const restore = vi.fn(async () => ({ ok: true as const }))
+    const mounted = mountSection(
+      {
+        servers: ['db-one', 'db-two', 'db-paused', 'api', 'docs'].map((name) => stdioServer(name)),
+        overrides: overridesOf({ 'ws-a': ['db-one', 'db-paused', 'api'] }),
+        disabled: { 'db-paused': true },
+      },
+      { toggleWorkspaceServers: toggle, restoreScopeValues: restore },
+      { wsItems: WS, runtime: { phase: 'unavailable', servers: {} } },
+    )
+    await flush()
+    await openWorkspacesTab(mounted)
+    mounted.host.querySelector<HTMLElement>('[data-workspace="ws-a"] button')!.click()
+    await flush()
+    const detail = mounted.host.querySelector<HTMLElement>('[data-mcp-workspace-detail]')!
+    const search = detail.querySelector<HTMLInputElement>('input[type=search]')!
+    setValue(search, 'no-match')
+    await flush()
+    expect(detail.textContent).toContain(t('list.emptyFiltered'))
+    expect(buttonByText(detail, t('row.allOnShown', { count: 0 }))!.disabled).toBe(true)
+    setValue(search, ' DB- ')
+    await flush()
+    expect(detail.textContent).toContain(t('server.statusUnavailable'))
+    expect(detail.querySelectorAll('input[role=switch]')).toHaveLength(3)
+    expect(detail.querySelectorAll('input[role=switch]:disabled')).toHaveLength(1)
+    buttonByText(detail, t('row.allOffShown', { count: 2 }))!.click()
+    await flush()
+    expect(toggle).toHaveBeenCalledExactlyOnceWith('ws-a', ['db-one', 'db-two'], false)
+    buttonByText(mounted.host, t('toast.undo'))!.click()
+    await flush()
+    expect(restore).toHaveBeenCalledExactlyOnceWith([
+      { workspaceId: 'ws-a', serverName: 'db-one', enabled: true },
+      { workspaceId: 'ws-a', serverName: 'db-two', enabled: false },
+    ])
+    buttonByText(detail, t('workspace.back'))!.click()
+    await flush()
+    expect(mounted.host.querySelector('[data-mcp-workspace-detail]')).toBeNull()
+  })
+
+  it.each([true, false])('offers Add in an empty workspace only when writable=%s', async (writable) => {
+    const mounted = mountSection({ servers: [], overrides: {} }, {}, { wsItems: WS, writable })
+    await flush()
+    await openWorkspacesTab(mounted)
+    mounted.host.querySelector<HTMLElement>('[data-workspace="ws-a"] button')!.click()
+    await flush()
+    const detail = mounted.host.querySelector('[data-mcp-workspace-detail]')!
+    expect(detail.textContent).toContain(t('workspace.noServers'))
+    const add = buttonByText(detail, t('add.add'))
+    expect(Boolean(add)).toBe(writable)
+    if (add) {
+      add.click()
+      await flush()
+      expect(mounted.text()).toContain(t('editor.backTo', { target: 'alpha' }))
+    }
+  })
+
   it('lists workspaces and toggles one server from the workspace detail', async () => {
     const calls: unknown[][] = []
     const mounted = mountSection(
@@ -1177,9 +1259,11 @@ describe('server detail: actions and authorization (wire v2)', () => {
   })
 
   it('renders the attempt phases: authorizing with Cancel, authorized with Sign out', async () => {
+    const cancelAuthorization = vi.fn(async () => {})
+    const signOutServer = vi.fn(async () => {})
     const authorizing = mountSection(
       { servers: [httpAuthServer()], overrides: {} },
-      {},
+      { cancelAuthorization },
       {
         wsItems: WS,
         runtime: runtimeWithView('remote', {
@@ -1192,12 +1276,14 @@ describe('server detail: actions and authorization (wire v2)', () => {
     let detail = await openServer(authorizing, 'remote')
     expect(detail.textContent).toContain(t('auth.status.authorizing'))
     expect(detail.textContent).toContain('https://auth.example/start')
-    expect(buttonByText(detail, t('auth.cancel'))).toBeDefined()
+    buttonByText(detail, t('auth.cancel'))!.click()
+    await flush()
+    expect(cancelAuthorization).toHaveBeenCalledExactlyOnceWith('remote', 'attempt-1')
     authorizing.unmount()
 
     const authorized = mountSection(
       { servers: [httpAuthServer()], overrides: {} },
-      {},
+      { signOutServer },
       {
         wsItems: WS,
         runtime: runtimeWithView('remote', {
@@ -1215,6 +1301,55 @@ describe('server detail: actions and authorization (wire v2)', () => {
     buttonByText(detail, t('auth.signOut'))!.click()
     await flush()
     expect(dialog().textContent).toContain(t('auth.signOutConfirm'))
+    expect(signOutServer).not.toHaveBeenCalled()
+    buttonByText(dialog(), t('action.cancel'))!.click()
+    await flush()
+    expect(signOutServer).not.toHaveBeenCalled()
+    buttonByText(detail, t('auth.signOut'))!.click()
+    await flush()
+    buttonByText(dialog(), t('auth.signOut'))!.click()
+    await flush()
+    expect(signOutServer).toHaveBeenCalledExactlyOnceWith('remote')
+  })
+
+  it.each(['navigate', 'closed', 'no-url', 'failed'])('isolates the authorization popup and handles %s', async (outcome) => {
+    const url = 'https://auth.example/consent'
+    const popup = { opener: window as Window | null, location: { href: '' }, close: vi.fn() }
+    if (outcome === 'closed') Object.freeze(popup.location)
+    const open = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window)
+    try {
+      const mounted = mountSection(
+        { servers: [httpAuthServer()], overrides: {} },
+        {
+          authorizeServer: async (name) => {
+            if (outcome === 'failed') throw new Error('authorization failed')
+            if (outcome === 'no-url') return { name, phase: 'connected' }
+            return {
+              name, phase: 'waiting-authorization',
+              authorization: { id: 'attempt', phase: 'waiting-browser', authorizationUrl: url },
+            }
+          },
+        },
+        { runtime: runtimeWithView('remote', { phase: 'waiting-authorization', authReason: 'missing' }) },
+      )
+      await flush()
+      const detail = await openServer(mounted, 'remote')
+      buttonByText(detail, t('auth.authorize'))!.click()
+      // The user gesture must open a blank window and detach the opener synchronously.
+      expect(open).toHaveBeenCalledExactlyOnceWith('', '_blank')
+      expect(popup.opener).toBeNull()
+      await flush()
+      expect(popup.location.href).toBe(outcome === 'navigate' ? url : '')
+      if (outcome === 'failed' || outcome === 'no-url') {
+        expect(popup.close).toHaveBeenCalledOnce()
+        expect(mounted.text()).not.toContain(url)
+      } else {
+        expect(popup.close).not.toHaveBeenCalled()
+        expect(mounted.text()).toContain(url)
+      }
+    } finally {
+      open.mockRestore()
+    }
   })
 
   it('falls back to a copyable authorization URL when the popup is blocked', async () => {

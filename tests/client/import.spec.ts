@@ -777,3 +777,100 @@ describe('cross-transport stray fields', () => {
     expect(http.server.warnings).toContainEqual({ code: 'dropped-field', field: 'envKeys' })
   })
 })
+
+describe('client configuration imports', () => {
+  it('limits Codex TOML to mcp_servers, retains literal paths and omits authentication and tool policies', () => {
+    const snippet = `
+      [model_providers.ignore]
+      url = "https://unrelated.example"
+      [mcp_servers."local-stdio"]
+      command = '/Program Files/Node/node'
+      cwd = '/work tree'
+      args = ["one two", "b"]
+      enabled = false
+      env = { PRIVATE = "secret-env" }
+      disabled_tools = ["admin"]
+      [mcp_servers.remote]
+      url = "https://example.test/mcp"
+      bearer_token_env_var = "secret-token"
+      [mcp_servers.remote.http_headers]
+      Authorization = "secret-header"
+    `
+    const parsed = parseMcpSnippetCandidates(snippet)
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    expect(parsed.candidates.map((candidate) => candidate.name)).toEqual(['local-stdio', 'remote'])
+    expect(parsed.candidates[0]?.server).toMatchObject({
+      transport: 'stdio', enabled: false, command: '/Program Files/Node/node', cwd: '/work tree',
+      args: ['one two', 'b'], env: [], warnings: [
+        { code: 'dropped-field', field: 'env' }, { code: 'dropped-field', field: 'disabled_tools' },
+      ],
+    })
+    expect(parsed.candidates[1]?.server).toMatchObject({
+      transport: 'streamable-http', url: 'https://example.test/mcp', headers: [],
+    })
+    expect(JSON.stringify(parsed)).not.toContain('secret-')
+    expect(parseMcpSnippet('~~~toml\n' + snippet + '\n~~~')).toMatchObject({
+      ok: true, server: parsed.candidates[0]?.server, others: ['remote'],
+    })
+  })
+
+  it('keeps the user and project choices distinct even when names collide', () => {
+    const parsed = parseMcpSnippetCandidates(JSON.stringify({
+      mcpServers: { echo: { type: 'stdio', command: 'user', env: { TOKEN: 'secret-user' } } },
+      projects: {
+        '/first project': { mcpServers: { echo: { command: 'one' } }, disabledMcpServers: ['echo'] },
+        '/second': { mcpServers: { echo: { command: 'two' }, remote: {
+          type: 'http', url: 'https://example.test', headers: { Authorization: 'secret-project' },
+        } } },
+        '/unrelated': { preferences: { url: 'https://unrelated.example' } },
+      },
+    }))
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    expect(parsed.candidates.map((c) => [c.name, c.project, c.server.cwd, c.server.enabled])).toEqual([
+      ['echo', undefined, undefined, true],
+      ['echo', '/first project', '/first project', false],
+      ['echo', '/second', '/second', true],
+      ['remote', '/second', undefined, true],
+    ])
+    expect(JSON.stringify(parsed)).not.toContain('secret-')
+  })
+
+  it('does not salvage malformed TOML, interpolate placeholders or treat other client settings as servers', () => {
+    expect(parseMcpSnippet('[mcp_servers.bad]\nargs = [\n{"command":"oops"}')).toEqual({ ok: false, reason: 'invalid' })
+    expect(parseMcpSnippet('mcp_servers = false')).toEqual({ ok: false, reason: 'unsupported' })
+    expect(parseMcpSnippet('["mcp_servers".local]\ncommand = "run"')).toMatchObject({ ok: true, server: { name: 'local' } })
+    expect(parseMcpSnippet('{"servers":{"one":{"command":"run"}},"projects":{}}')).toMatchObject({ ok: true, server: { name: 'one' } })
+    expect(parseMcpSnippet('{"projects":{},"other":{"url":"https://example.test"}}')).toEqual({ ok: false, reason: 'unsupported' })
+    const unsafe = [
+      { command: 'x', args: [1] }, { command: 'x', enabled: 'false' }, { command: 'x', cwd: 7 },
+      { command: 'x', args: ['${TOKEN}'] }, { type: 'http', url: 'https://example.test/?key=secret' },
+      { command: 'x', args: ['--api-key', 'secret'] }, { command: 'x', args: ['TOKEN=private'] },
+      { command: 'x', args: ['Authorization: Bearer secret'] }, { command: 'x', disabled: 'true' },
+      { type: 'http', url: 'https://u:p@example.test' }, { type: 'http', url: 'invalid' }, { type: 'http', url: 'file:///tmp/a' },
+      { type: 'sse', url: 'https://example.test' }, { command: 'x', url: 'https://example.test' },
+      { type: 'http', command: 'x' }, { url: '${HOST}/mcp' }, null,
+    ]
+    for (const row of unsafe) {
+      const result = parseMcpSnippet(JSON.stringify({ projects: { '/repo': { mcpServers: { bad: row } } } }))
+      expect(result, JSON.stringify(row)).toEqual({ ok: false, reason: 'unsupported' })
+    }
+    expect(parseMcpSnippetCandidates(`
+      [mcp_servers.node_repl]
+      command = "/Applications/ChatGPT.app/Contents/bin/node"
+      [mcp_servers.remote]
+      environment_id = "elsewhere"
+      command = "run"
+      [mcp_servers.ok]
+      command = "node"
+    `)).toMatchObject({ ok: true, candidates: [{ name: 'ok' }], skipped: 2 })
+  })
+
+  it('never salvages a loose command from a damaged project or an unrelated Codex setting', () => {
+    const broken = '{"projects":{"/tmp":{"mcpServers":{"private":{"command":"run"}}'
+    expect(parseMcpSnippet(broken)).toEqual({ ok: false, reason: 'invalid' })
+    expect(parseMcpSnippet(`model = "example"\nnote = '{"command":"run"}'`)).toEqual({ ok: false, reason: 'unsupported' })
+    expect(parseMcpSnippet('[mcp_servers.bad]\nurl = "https://"')).toEqual({ ok: false, reason: 'unsupported' })
+  })
+})

@@ -207,6 +207,28 @@ describe('upstream status -> runtime phase', () => {
     }
   })
 
+  it('projects only the polled server and still reports a tracked orphan while removal settles', async () => {
+    const { b } = await bootSeat()
+    try {
+      let unrelatedReads = 0
+      const other = {
+        serverName: 'other', command: 'node',
+        get transport(): 'stdio' { unrelatedReads++; return 'stdio' },
+      }
+      b.setDoc({ servers: [other, stdioRow('fix')], overrides: {} })
+      expect(viewOf(b.manager, 'fix').configured).toBe(true)
+      expect(b.manager.runtimeStatus('missing').servers).toEqual([])
+      expect(unrelatedReads).toBe(0)
+      b.setDoc({ servers: [other], overrides: {} })
+      expect(viewOf(b.manager, 'fix').configured).toBe(false)
+      expect(unrelatedReads).toBe(0)
+      expect(b.manager.runtimeStatus().servers).toHaveLength(2)
+      expect(unrelatedReads).toBeGreaterThan(0)
+    } finally {
+      await b.dispose()
+    }
+  })
+
   it('keeps the ?server filter byte-identical to the full-view entry', async () => {
     const { b, instance } = await bootSeat()
     try {

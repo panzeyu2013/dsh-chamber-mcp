@@ -66,12 +66,12 @@ jobs:
       - name: Setup Node 24
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Install dependencies
         # No --legacy-peer-deps: every @deepseek-ai devDep is pinned to the
-        # SAME resolved generation (0.2.3-alpha.4), so
+        # SAME resolved generation (0.3.0-alpha.1), so
         # npm resolves the peer graph unaided — the release gate must resolve
         # exactly like the CI gate in ci.yml (see its comment for the rationale).
         run: npm ci --no-audit --no-fund
@@ -83,10 +83,12 @@ jobs:
         run: npm run check
 
       - name: Tag/version sanity
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           pkg_ver=$(node -p "require('./package.json').version")
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            tag_ver="${{ inputs.version }}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag_ver="$REQUESTED_VERSION"
           else
             tag_ver="${GITHUB_REF_NAME#v}"
           fi
