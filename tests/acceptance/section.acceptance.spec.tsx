@@ -95,7 +95,7 @@ describe('acceptance correctness: off-by-default and optimistic writes', () => {
       wsItems: WS,
       runtime: runtimeWith([SERVER]),
     })
-    await flush()
+    // mountSection must return a committed list even when the worker is busy.
     expect(rowOf(mounted, SERVER).textContent).toContain(
       text('server.scopeCount', { enabled: 0, total: WS.length }),
     )

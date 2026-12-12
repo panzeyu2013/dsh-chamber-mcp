@@ -7,6 +7,7 @@
  * shipped dictionaries so a missing key fails loudly instead of silently
  * matching English literals.
  */
+import { flushSync } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { McpScopeSection, type McpScopeSectionProps } from '../../src/client/section.tsx'
 // pull the slot/locale module augmentations (register-site decls) into this program
@@ -390,11 +391,13 @@ export function mountSection(options: MountOptions): Harness {
   const host = document.createElement('div')
   document.body.appendChild(host)
   const root: Root = createRoot(host)
-  root.render(<McpScopeSection {...propsOf()} />)
   const unsubscribe = store?.subscribe(() => {
     live.runtime = store.getSnapshot()
     root.render(<McpScopeSection {...propsOf()} />)
   })
+  // Subscribe before mount effects publish. A timer can fire before React
+  // commits the first list on a busy worker. Keep later updates asynchronous.
+  flushSync(() => root.render(<McpScopeSection {...propsOf()} />))
 
   let unmounted = false
   const harness: Harness = {
