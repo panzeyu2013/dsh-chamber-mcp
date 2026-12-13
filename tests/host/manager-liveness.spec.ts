@@ -15,33 +15,22 @@
  */
 
 import { describe, expect, it, vi } from 'vitest'
-import type { McpConnectionStatus } from '@deepseek-ai/dsh-mcp-client'
-import type { McpScopeDoc, ServerDef, StreamableHttpServerDef } from '../../src/shared/model.js'
-import { bootManager, stdioRow, waitFor, type BootedManager } from '../support/manager-kit.js'
+import type { StreamableHttpServerDef } from '../../src/shared/model.js'
+import {
+  bootManager,
+  CONNECTED,
+  docOf,
+  phaseOf,
+  stdioRow,
+  waitFor,
+} from '../support/manager-kit.js'
 import { FakeSeat } from '../support/fake-seat.js'
 import { makeLogger } from '../support/fixture-kit.js'
-
-const CONNECTED: McpConnectionStatus = { state: 'connected', toolCount: 0, connectedAt: 1_000 }
-
-interface Deferred<T> { promise: Promise<T>; resolve(value: T): void }
-
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((onResolve) => { resolve = onResolve })
-  return { promise, resolve }
-}
-
-function docOf(servers: ServerDef[]): McpScopeDoc {
-  return { servers, overrides: {} }
-}
+import { deferred } from '../support/wait.js'
 
 /** One streamable-http OAuth row (explicit block enables authorization). */
 function oauthRow(serverName: string): StreamableHttpServerDef {
   return { serverName, transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp', headers: [], oauth: {} }
-}
-
-function phaseOf(b: BootedManager, name: string): string {
-  return b.manager.runtimeStatus(name).servers[0]?.phase ?? 'missing'
 }
 
 describe('manager liveness: bounded teardown lets the lane advance', () => {

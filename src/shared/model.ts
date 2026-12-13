@@ -1,5 +1,5 @@
 /**
- * Shared pure model of the dsh-chamber-mcp settings namespace. No runtime
+ * Shared pure model of the @dsh-chamber/mcp settings namespace. No runtime
  * dependencies beyond the zero-import defaults table — imported by both the
  * host half and the browser half.
  *
@@ -375,6 +375,9 @@ export const RESERVED_OVERRIDE_KEYS: ReadonlySet<string> = new Set(['__proto__',
 export function credentialRefsOf(server: ServerDef): string[] {
   const refs: string[] = []
   for (const { value } of templatedValuesOf(server)) {
+    // A canonicalDoc-kept unclassifiable row can carry missing/non-string
+    // transport fields; it must never crash credential bookkeeping.
+    if (typeof value !== 'string') continue
     for (const ref of credentialRefsIn(value)) {
       if (ref !== '' && !refs.includes(ref)) refs.push(ref)
     }

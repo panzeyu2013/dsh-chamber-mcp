@@ -2,14 +2,17 @@
 /**
  * Package-content and consumer verification (CI gate `verify:package`):
  *  1. explicit build, then npm pack into a scratch dir;
- *  2. assert the tarball carries exactly the publish surface (no src/tests/
- *     .smoke/node_modules leakage; lib + cordis.patch.yml + LICENSE + README);
+ *  2. assert the tarball carries ONLY the publish allowlist (package.json,
+ *     README.md, LICENSE, cordis.patch.yml, icon.svg, lib/**) while still
+ *     requiring the expected entries — any entry outside the allowlist fails;
+ *     the packed package.json name/version/icon must equal the source manifest;
  *     the packed bytes must also satisfy the app-boot package-icon contract
  *     (manifest icon, one well-formed <svg> root with xmlns, the four plug
  *     paths, 256 KiB cap) and the lock's top-level version must match;
- *  3. extract the tarball and typecheck a small consumer against BOTH
- *     entry points (`dsh-chamber-mcp` host types and `dsh-chamber-mcp/client`)
- *     with peer types resolved from the repo tree;
+ *  3. extract the tarball, typecheck a small consumer against BOTH entry points
+ *     (`@dsh-chamber/mcp` host types and `@dsh-chamber/mcp/client`) with peer
+ *     types resolved from the repo tree, then import the EXTRACTED host entry
+ *     (`node_modules/@dsh-chamber/mcp/lib/index.js`) and assert its exports;
  *  4. assert the shipped browser half requires ONLY the React platform
  *     modules (the client-bundle purity invariant — every `@deepseek-ai/*`
  *     import must be type-only and erased);
@@ -130,11 +133,15 @@ const tgzName = readdirSync(join(scratch, 'dist')).filter((f) => f.endsWith('.tg
 if (!tgzName) throw new Error('pack produced no tarball')
 console.log(`packed: ${tgzName}`)
 
-// 2. contents whitelist
+// 2. contents allowlist: a tarball entry is publishable ONLY when it appears on
+// the explicit publish surface below (a denylist misses any new stray path).
 const listing = execFileSync('tar', ['-tzf', join(scratch, 'dist', tgzName)], { encoding: 'utf8' })
   .split('\n').filter(Boolean).map((l) => l.replace(/^package\//, ''))
-const banned = listing.filter((l) => /^(src|tests|\.smoke|node_modules|scripts|docs|\.github)\//.test(l))
-if (banned.length > 0) throw new Error(`tarball leaks non-publish paths: ${banned.join(', ')}`)
+const allowedEntries = new Set(['package.json', 'README.md', 'LICENSE', 'cordis.patch.yml', 'icon.svg'])
+const outsideAllowlist = listing.filter((entry) => !allowedEntries.has(entry) && !entry.startsWith('lib/'))
+if (outsideAllowlist.length > 0) {
+  throw new Error(`tarball contains entries outside the publish allowlist: ${outsideAllowlist.join(', ')}`)
+}
 for (const required of ['lib/index.js', 'lib/client.js', 'cordis.patch.yml', 'LICENSE', 'README.md', 'package.json', 'icon.svg']) {
   if (!listing.includes(required)) throw new Error(`tarball missing required entry: ${required}`)
 }
@@ -164,6 +171,17 @@ mkdirSync(extractDir, { recursive: true })
 // npm tarballs root everything under `package/`; strip it so the consumer
 // resolves the module from the directory named after the package.
 run('tar', ['-xzf', join(scratch, 'dist', tgzName), '-C', extractDir, '--strip-components=1'], root)
+// 2a. the packed manifest must describe the same package identity/icon as the
+// source manifest (a mutated/foreign package.json is a packaging defect).
+const packedPkg = JSON.parse(readFileSync(join(extractDir, 'package.json'), 'utf8'))
+for (const field of ['name', 'version', 'icon']) {
+  if (packedPkg[field] !== pkg[field]) {
+    throw new Error(
+      `packed package.json ${field} (${String(packedPkg[field])}) != source package.json ${field} (${String(pkg[field])})`,
+    )
+  }
+}
+console.log(`packed package.json matches source (${pkgName}@${pkg.version}, icon ${String(pkg.icon)})`)
 // 2b. package icon: app-boot's iconOf() reads package.json.icon (a relative
 // path inside the package), converts the bytes to a data URL and the Plugins
 // page renders it as an <img>. A parse failure there is a SILENT fallback to
@@ -213,21 +231,22 @@ writeFileSync(consumerTsc, JSON.stringify({
 run(process.execPath, [tsc, '-p', consumerTsc], consumerDir)
 console.log('consumer typecheck OK (host + ./client entry types)')
 
-// Execute the BUILT host entry against repo node_modules (runtime analog of
-// chamber's installed-binary smoke): import failure or a missing export here
-// is a packaging defect the typecheck cannot see.
-const probe = await import(pathToFileURL(join(root, 'lib', 'index.js')).href)
+// Execute the EXTRACTED host entry (the installed package's lib/index.js)
+// rather than the repo build: dependencies resolve upward through the repo or
+// test-ram node_modules, so an import failure, an unresolved runtime dependency
+// or a missing export is asserted on the bytes that will actually ship.
+const probe = await import(pathToFileURL(join(extractDir, 'lib', 'index.js')).href)
 for (const key of ['name', 'inject', 'Config', 'apply']) {
-  if (!(key in probe)) throw new Error(`built lib/index.js is missing the ${key} export`)
+  if (!(key in probe)) throw new Error(`extracted lib/index.js is missing the ${key} export`)
 }
-console.log('built lib/index.js imports OK (exports: ' + Object.keys(probe).join(', ') + ')')
+console.log('extracted package host entry imports OK (exports: ' + Object.keys(probe).join(', ') + ')')
 
-// Client-bundle purity (repo invariant): the shipped browser half is served
-// from the loader's frozen platform table, so the ONLY specifiers it may
+// Client-bundle purity (repo invariant): the shipped browser half packed in the
+// tarball is served from the loader's frozen platform table, so the ONLY specifiers it may
 // require are the React modules. Every `@deepseek-ai/*` import in the client
 // sources must be type-only and erased by the bundle step; a runtime import
 // that slipped through would resolve nowhere in the browser.
-const clientBundle = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
+const clientBundle = readFileSync(join(extractDir, 'lib', 'client.js'), 'utf8')
 const allowed = new Set(['react', 'react/jsx-runtime'])
 const required = new Set(Array.from(clientBundle.matchAll(/require\("([^"]+)"\)/g), (match) => match[1]))
 const impure = [...required].filter((name) => !allowed.has(name))

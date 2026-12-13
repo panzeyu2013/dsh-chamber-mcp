@@ -1,7 +1,8 @@
 /**
- * Pure paste/import parser tests (src/client/import.ts). These cover the
- * clipboard→draft mapping the staged form uses: command splitting, .env and
- * header line parsing, ref normalization, and MCP JSON snippets.
+ * Paste/import parser and flow tests (src/client/import.ts and
+ * src/client/import-flow.ts): command splitting, .env/header line parsing, ref
+ * normalization, MCP JSON snippets/candidates, the official manager config-map
+ * shape, and the import-flow model.
  */
 
 import { describe, expect, it } from 'vitest'
@@ -16,6 +17,35 @@ import {
   stripJsonComments,
   stripTrailingCommas,
 } from '../../src/client/import.js'
+import {
+  blockedMessage,
+  defaultImportPicks,
+  importGroupsOf,
+  importItemsOf,
+  importServerInputsOf,
+  isImportable,
+  projectFolderOf,
+  riskCommandsOf,
+  sameNameItemIds,
+  saveFailureKey,
+  scanErrorKey,
+  skipKey,
+  sourceLabelKey,
+  sourceStateMessage,
+  summarizeImportResults,
+  toggleImportPick,
+  workspaceCountOf,
+} from '../../src/client/import-flow.js'
+import { en, zh } from '../../src/client/locales.js'
+import type {
+  ImportBlockKind,
+  ImportClientFailureCode,
+  ImportDefinitionView,
+  ImportItemView,
+  ImportSourceView,
+  ImportSkipCode,
+} from '../../src/shared/wire.js'
+import { IMPORT_BLOCK_KINDS, IMPORT_CLIENT_FAILURE_CODES, IMPORT_SKIP_CODES } from '../../src/shared/wire.js'
 
 describe('splitCommandLine', () => {
   it('splits plain words', () => {
@@ -541,13 +571,14 @@ describe('parseMcpSnippetCandidates', () => {
   })
 
   it('reports empty, invalid and unsupported snippets without throwing', () => {
-    expect(parseMcpSnippetCandidates('')).toEqual({ ok: false, reason: 'empty' })
-    expect(parseMcpSnippetCandidates('not json at all')).toEqual({ ok: false, reason: 'invalid' })
-    expect(parseMcpSnippetCandidates('{"hello":"world"}')).toEqual({ ok: false, reason: 'unsupported' })
+    expect(parseMcpSnippetCandidates('   ')).toEqual({ ok: false, reason: 'empty' })
+    expect(parseMcpSnippetCandidates('{nope')).toEqual({ ok: false, reason: 'invalid' })
+    expect(parseMcpSnippetCandidates('{"hello":1}')).toEqual({ ok: false, reason: 'unsupported' })
+    expect(parseMcpSnippetCandidates('[]')).toEqual({ ok: false, reason: 'unsupported' })
   })
 })
 
-describe('official manager config map (alpha.2 Config shape)', () => {
+describe('official manager config map (Config shape)', () => {
   it('reads servers{name:{transport,enabled,knobs,toolLoading,oauth}}', () => {
     const outcome = parseMcpSnippet(JSON.stringify({
       servers: {
@@ -872,5 +903,159 @@ describe('client configuration imports', () => {
     expect(parseMcpSnippet(broken)).toEqual({ ok: false, reason: 'invalid' })
     expect(parseMcpSnippet(`model = "example"\nnote = '{"command":"run"}'`)).toEqual({ ok: false, reason: 'unsupported' })
     expect(parseMcpSnippet('[mcp_servers.bad]\nurl = "https://"')).toEqual({ ok: false, reason: 'unsupported' })
+  })
+})
+
+const ID = (n: number): string => 'imp_' + String(n).padStart(32, '0')
+const DIGEST = 'a'.repeat(64)
+
+const stdio = (command = 'node', args: readonly string[] = ['server.js'], cwd?: string): ImportDefinitionView => ({
+  transport: 'stdio',
+  command,
+  ...(args.length === 0 ? {} : { args }),
+  ...(cwd === undefined ? {} : { cwd }),
+})
+const http = (url = 'https://example.test/mcp'): ImportDefinitionView => ({ transport: 'streamable-http', url })
+
+const item = (over: Partial<ImportItemView> & { id: string; name: string }): ImportItemView => ({
+  digest: DIGEST,
+  disabled: false,
+  definition: http(),
+  ...over,
+})
+
+const readSource = (kind: ImportSourceView['kind'], servers: ImportItemView[]): ImportSourceView => ({
+  kind,
+  path: '/home/u/' + kind,
+  state: 'read',
+  servers,
+})
+
+describe('import flow model', () => {
+  const items: ImportItemView[] = [
+    item({ id: ID(1), name: 'alpha', definition: stdio('node', ['a.js'], '/work') }),
+    item({ id: ID(2), name: 'beta', disabled: true }),
+    item({ id: ID(3), name: 'blocked', blocked: { kind: 'credential' }, definition: undefined }),
+    item({ id: ID(4), name: 'project', project: '/repo/one', definition: stdio('python', ['-m', 'srv']) }),
+    item({ id: ID(5), name: 'gamma' }),
+    item({ id: ID(6), name: 'alpha', definition: stdio('other') }),
+  ]
+  const sources = [readSource('codex', items.slice(0, 3)), readSource('claude-code', items.slice(3))]
+
+  it('flattens sources in Codex then Claude Code order', () => {
+    expect(importItemsOf(sources).map((it) => it.name)).toEqual([
+      'alpha',
+      'beta',
+      'blocked',
+      'project',
+      'gamma',
+      'alpha',
+    ])
+  })
+
+  it('defaults to importable, user-scope, enabled entries and first exact name wins', () => {
+    const picks = defaultImportPicks(sources)
+    expect([...picks].sort()).toEqual([ID(1), ID(5)].sort())
+    expect(isImportable(items[1]!)).toBe(true)
+    expect(isImportable(items[2]!)).toBe(false)
+  })
+
+  it('keeps same-name picks mutually exclusive and ignores blocked items', () => {
+    const picks = defaultImportPicks(sources)
+    const secondAlpha = toggleImportPick(sources, picks, ID(6))
+    expect(secondAlpha.has(ID(1))).toBe(false)
+    expect(secondAlpha.has(ID(6))).toBe(true)
+    expect(toggleImportPick(sources, picks, ID(2)).has(ID(2))).toBe(true)
+    const blocked = toggleImportPick(sources, picks, ID(3))
+    expect(blocked).toBe(picks)
+    expect(toggleImportPick(sources, secondAlpha, ID(6)).has(ID(6))).toBe(false)
+  })
+
+  it('groups user entries first, then projects in first-seen order', () => {
+    const grouped = importGroupsOf(
+      readSource('claude-code', [
+        item({ id: ID(7), name: 'p1', project: '/a/one' }),
+        item({ id: ID(8), name: 'u1' }),
+        item({ id: ID(9), name: 'p2', project: '/b/two' }),
+        item({ id: ID(10), name: 'p3', project: '/a/one' }),
+      ]),
+    )
+    expect(grouped.map((group) => [group.project ?? null, group.label, group.items.map((it) => it.name)])).toEqual([
+      [null, '', ['u1']],
+      ['/a/one', 'one', ['p1', 'p3']],
+      ['/b/two', 'two', ['p2']],
+    ])
+    expect(projectFolderOf('C:\\repo\\app\\')).toBe('app')
+    expect(projectFolderOf('/')).toBe('/')
+  })
+
+  it('lists duplicate exact names across sources', () => {
+    expect([...sameNameItemIds(sources)].sort()).toEqual([ID(1), ID(6)].sort())
+  })
+
+  it('collects complete stdio risk commands and HTTP inputs', () => {
+    const picks = new Set([ID(1), ID(4), ID(5)])
+    expect(riskCommandsOf(sources, picks)).toEqual([
+      { id: ID(1), name: 'alpha', command: 'node', args: ['a.js'], cwd: '/work' },
+      { id: ID(4), name: 'project', command: 'python', args: ['-m', 'srv'] },
+    ])
+    expect(importServerInputsOf(sources, picks)).toEqual([
+      { id: ID(1), name: 'alpha', definition: stdio('node', ['a.js'], '/work') },
+      { id: ID(4), name: 'project', definition: stdio('python', ['-m', 'srv']) },
+      { id: ID(5), name: 'gamma', definition: http() },
+    ])
+  })
+
+  it('summarizes result counts', () => {
+    expect(
+      summarizeImportResults([
+        { id: ID(1), name: 'alpha', status: 'imported' },
+        { id: ID(2), name: 'beta', status: 'skipped', code: 'changed' },
+      ]),
+    ).toEqual({ imported: 1, skipped: 1 })
+    expect(workspaceCountOf(['ws-a', 'ws-a', 'ws-b'])).toBe(2)
+    expect(workspaceCountOf([])).toBe(0)
+  })
+
+  it('maps every closed enum through existing locale keys in both dictionaries', () => {
+    const present = (key: string): void => {
+      expect(en[key as keyof typeof en], 'en ' + key).toBeTypeOf('string')
+      expect(zh[key as keyof typeof zh], 'zh ' + key).toBeTypeOf('string')
+    }
+    for (const kind of Object.keys(IMPORT_BLOCK_KINDS) as ImportBlockKind[]) {
+      present(blockedMessage({ kind }).key)
+      const detail = blockedMessage({ kind, detail: 'field' })
+      present(detail.key)
+      expect(detail.params).toEqual({ detail: 'field' })
+    }
+    for (const code of Object.keys(IMPORT_SKIP_CODES) as ImportSkipCode[]) present(skipKey(code))
+    for (const code of Object.keys(IMPORT_CLIENT_FAILURE_CODES) as ImportClientFailureCode[]) {
+      present(scanErrorKey(code))
+    }
+    for (const reason of ['invalid', 'conflict', 'save-failed', 'transport'] as const) {
+      present(saveFailureKey(reason))
+    }
+    expect(saveFailureKey('save-failed', true)).toBe('importScan.error.uncertain')
+    expect(sourceLabelKey('codex')).toBe('importScan.source.codex')
+    expect(sourceLabelKey('claude-code')).toBe('importScan.source.claudeCode')
+  })
+
+  it('maps source states and missing/empty files', () => {
+    expect(sourceStateMessage({ kind: 'codex', path: '/c', state: 'missing' })).toEqual({
+      key: 'importScan.file.missing',
+      params: { path: '/c' },
+    })
+    expect(sourceStateMessage({ kind: 'codex', path: '/c', state: 'unreadable', reason: 'syntax' })).toEqual({
+      key: 'importScan.file.syntax',
+      params: { path: '/c' },
+    })
+    expect(sourceStateMessage({ kind: 'codex', path: '/c', state: 'unreadable', reason: 'access' })?.key).toBe(
+      'importScan.file.access',
+    )
+    expect(sourceStateMessage({ kind: 'codex', path: '/c', state: 'unreadable', reason: 'limit' })?.key).toBe(
+      'importScan.file.limit',
+    )
+    expect(sourceStateMessage(readSource('codex', []))).toEqual({ key: 'importScan.file.empty' })
+    expect(sourceStateMessage(sources[0]!)).toBeUndefined()
   })
 })

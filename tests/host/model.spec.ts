@@ -374,7 +374,7 @@ describe('credentialRefsOf', () => {
   })
 })
 
-describe('model defaults parity with the installed alpha.2 packages', () => {
+describe('model defaults parity with the installed packages', () => {
   it('pins the single defaults table against the upstream constants', () => {
     expect(RECONNECT_DEFAULTS).toEqual({ enabled: true, initialDelayMs: 500, maxDelayMs: 30_000, maxAttempts: 10 })
     expect(MAX_TIMER_DELAY_MS).toBe(UPSTREAM_MAX_TIMER_DELAY_MS)

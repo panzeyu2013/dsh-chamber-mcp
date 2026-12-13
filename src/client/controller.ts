@@ -45,6 +45,13 @@ import {
   type WorkspaceOverrides,
 } from '../shared/model.js'
 import type { SettingsKey } from './locales.js'
+import {
+  IMPORT_LIMITS,
+  boundImportDisplayName,
+  validateImportServerInput,
+  validateWorkspaceIds,
+} from '../shared/import-rules.js'
+import type { ImportResultView, ImportSaveOutcome, ImportServerInput } from '../shared/wire.js'
 
 export { MCP_SCOPE_NAMESPACE }
 export type { CredentialInfo }
@@ -532,6 +539,27 @@ export interface ServerSaveInput {
   enabled?: boolean
 }
 
+/** Input of one atomic host-file import write (the controller validates it). */
+export interface ImportServersInput {
+  servers: readonly ImportServerInput[]
+  workspaceIds: readonly string[]
+}
+
+/** Build the canonical document row for one validated import input. */
+function importServerDef(input: Pick<ImportServerInput, 'name' | 'definition'>): ServerDef {
+  const definition = input.definition
+  if (definition.transport === 'stdio') {
+    return {
+      serverName: input.name,
+      transport: 'stdio',
+      command: definition.command,
+      ...(definition.args === undefined || definition.args.length === 0 ? {} : { args: [...definition.args] }),
+      ...(definition.cwd === undefined ? {} : { cwd: definition.cwd }),
+    }
+  }
+  return { serverName: input.name, transport: 'streamable-http', url: definition.url }
+}
+
 /** Face the section registration injects (hooks → `useDoc` + actions). */
 export interface McpScopeFace {
   hooks: {
@@ -572,6 +600,13 @@ export interface McpScopeFace {
   setServerEnabled(serverName: string, enabled: boolean): Promise<SaveOutcome>
   /** Clear one stored credential literal (badge "Clear" affordance). */
   unsetCredential(ref: string): Promise<SaveOutcome>
+  /**
+   * Import scanned servers in ONE revision-fenced mutation: append the valid
+   * rows, enable each in every fresh workspace, and clear their stale global
+   * off-switches. No credentials are written; blocked/invalid inputs become
+   * per-item skipped results in input order.
+   */
+  importServers(input: ImportServersInput): Promise<ImportSaveOutcome>
 }
 
 const EMPTY_CREDENTIALS: Readonly<Record<string, CredentialInfo>> = Object.freeze({})
@@ -704,6 +739,7 @@ export class McpScopeController {
       restoreScopeValues: (entries) => self.restoreScopeValues(entries),
       setServerEnabled: (serverName, enabled) => self.setServerEnabled(serverName, enabled),
       unsetCredential: (ref) => self.unsetCredential(ref),
+      importServers: (input) => self.importServers(input),
     }
   }
 
@@ -802,6 +838,95 @@ export class McpScopeController {
   /** Save one staged server: secrets first, then ONE atomic doc mutation. */
   async addServer(input: ServerSaveInput): Promise<SaveOutcome> {
     return this.enqueueWrite(() => this.addServerNow(input))
+  }
+
+  /** Import scanned servers atomically (one revision-fenced mutate). */
+  async importServers(input: ImportServersInput): Promise<ImportSaveOutcome> {
+    return this.enqueueWrite(() => this.importServersNow(input))
+  }
+
+  private async importServersNow(input: ImportServersInput): Promise<ImportSaveOutcome> {
+    const base = this.snapshot
+    if (base.status === 'loading') return { ok: false, reason: 'invalid' }
+    if (base.status === 'unavailable') return { ok: false, reason: 'save-failed' }
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+      return { ok: false, reason: 'invalid' }
+    }
+    const workspaceIds = validateWorkspaceIds((input as { workspaceIds?: unknown }).workspaceIds)
+    if (!workspaceIds.ok) return { ok: false, reason: 'invalid' }
+    const rawServers = (input as { servers?: unknown }).servers
+    if (!Array.isArray(rawServers) || rawServers.length > IMPORT_LIMITS.totalItems) {
+      return { ok: false, reason: 'invalid' }
+    }
+    const existingNames = new Set(base.doc.servers.map((server) => server.serverName))
+    const claimedNames = new Set<string>()
+    const accepted: { server: ServerDef; name: string }[] = []
+    const results: ImportResultView[] = []
+    for (const raw of rawServers) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, reason: 'invalid' }
+      }
+      const rawId = (raw as { id?: unknown }).id
+      const rawName = (raw as { name?: unknown }).name
+      if (typeof rawId !== 'string' || typeof rawName !== 'string') {
+        return { ok: false, reason: 'invalid' }
+      }
+      const displayName = boundImportDisplayName(rawName)
+      const validated = validateImportServerInput(raw)
+      if (!validated.ok) {
+        results.push({ id: rawId, name: displayName, status: 'skipped', code: 'invalid' })
+        continue
+      }
+      const value = validated.value
+      if (existingNames.has(value.name)) {
+        results.push({ id: value.id, name: displayName, status: 'skipped', code: 'name-taken' })
+        continue
+      }
+      if (claimedNames.has(value.name)) {
+        results.push({ id: value.id, name: displayName, status: 'skipped', code: 'duplicate' })
+        continue
+      }
+      claimedNames.add(value.name)
+      accepted.push({ name: value.name, server: importServerDef(value) })
+      results.push({ id: value.id, name: displayName, status: 'imported' })
+    }
+    if (accepted.length === 0) {
+      return { ok: true, results, enabledWorkspaces: 0 }
+    }
+    const importedNames = accepted.map((entry) => entry.name)
+    const rows = new Map<string, Map<string, true>>()
+    for (const [workspaceId, row] of Object.entries(base.doc.overrides)) {
+      rows.set(workspaceId, new Map(Object.entries(row)))
+    }
+    for (const workspaceId of workspaceIds.ids) {
+      const row = rows.get(workspaceId) ?? new Map<string, true>()
+      for (const name of importedNames) row.set(name, true)
+      rows.set(workspaceId, row)
+    }
+    const overrides = Object.fromEntries(
+      [...rows].map(([workspaceId, row]) => [workspaceId, Object.fromEntries(row)]),
+    ) as WorkspaceOverrides
+    let disabled = base.doc.disabled
+    for (const name of importedNames) disabled = setDisabledKey(disabled, name, false)
+    const next: McpScopeDoc = {
+      servers: [...base.doc.servers, ...accepted.map((entry) => entry.server)],
+      overrides,
+      disabled,
+    }
+    const plan = buildSaveOps(base.doc, next)
+    if (plan.ops.length === 0) {
+      return { ok: true, results, enabledWorkspaces: workspaceIds.ids.length }
+    }
+    const written = await this.applyOps(plan.ops, base.revision, next)
+    if (!written.ok) {
+      const reason = written.reason === 'secret-write-failed' ? 'save-failed' : written.reason
+      return {
+        ok: false,
+        reason,
+        ...(written.uncertain === true ? { uncertain: true } : {}),
+      }
+    }
+    return { ok: true, results, enabledWorkspaces: workspaceIds.ids.length }
   }
 
   private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {

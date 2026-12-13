@@ -1,6 +1,6 @@
-# dsh-chamber-mcp bundle layer: one loader row naming this package.
+# @dsh-chamber/mcp bundle layer (repository dsh-chamber-mcp): one loader row naming this package.
 # - host half (lib/index.js) runs the MCP bridge + the mcp-scope Config form;
 # - the browser half (lib/client.js) is discovered via dsh.client/exports["./client"].
 - insert:
     - id: mcp-scope
-      name: dsh-chamber-mcp
+      name: '@dsh-chamber/mcp'

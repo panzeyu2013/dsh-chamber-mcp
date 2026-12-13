@@ -12,18 +12,24 @@
  * write and DOM counts). Copy is read from the shipped dictionaries.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import { t as text } from '../support/section-fixtures.ts'
 import {
-  buttonsOf,
-  cleanupSections,
+  buttonByText,
   flush,
-  mountSection,
+  openServer,
+  openWorkspacesTab,
   overridesOf,
+  runtimeWith,
+  serverRow,
+  setValue,
   stdioServer,
+  t as text,
+} from '../support/section-kit.ts'
+import {
+  cleanupSections,
+  mountSection,
   viewOf,
   type Harness,
 } from '../support/section-harness.tsx'
-import type { RuntimeSnapshot } from '../../src/client/runtime.ts'
 
 afterEach(() => {
   cleanupSections()
@@ -36,42 +42,6 @@ const WS = [
   { workspaceId: 'ws-3', title: 'gamma' },
 ]
 
-function runtimeWith(names: readonly string[], phase: RuntimeSnapshot['phase'] = 'ready'): RuntimeSnapshot {
-  const servers: Record<string, ReturnType<typeof viewOf>> = {}
-  for (const name of names) servers[name] = viewOf(name)
-  return { phase, servers }
-}
-
-function buttonWith(root: ParentNode, label: string): HTMLButtonElement {
-  const button = buttonsOf(root).find((candidate) => (candidate.textContent ?? '').includes(label))
-  if (button === undefined) throw new Error('missing button: ' + label)
-  return button
-}
-
-function rowOf(mounted: Harness, name: string): HTMLElement {
-  const row = mounted.host.querySelector<HTMLElement>('[data-server="' + name + '"]')
-  if (row === null) throw new Error('missing row ' + name)
-  return row
-}
-
-async function openServer(mounted: Harness, name: string): Promise<HTMLElement> {
-  rowOf(mounted, name).querySelector('button')!.click()
-  await flush()
-  const detail = mounted.host.querySelector<HTMLElement>('[data-mcp-server-detail]')
-  if (detail === null) throw new Error('missing detail for ' + name)
-  return detail
-}
-
-async function openWorkspaces(mounted: Harness): Promise<void> {
-  const tab = buttonsOf(mounted.host).find(
-    (button) =>
-      button.getAttribute('role') === 'tab' && (button.textContent ?? '').includes(text('tab.workspaces')),
-  )
-  if (tab === undefined) throw new Error('missing workspaces tab')
-  tab.click()
-  await flush()
-}
-
 async function openWorkspace(mounted: Harness, id: string): Promise<HTMLElement> {
   const row = mounted.host.querySelector<HTMLElement>('[data-workspace="' + id + '"]')
   if (row === null) throw new Error('missing workspace row ' + id)
@@ -82,21 +52,15 @@ async function openWorkspace(mounted: Harness, id: string): Promise<HTMLElement>
   return detail
 }
 
-function setValue(input: HTMLInputElement, value: string): void {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
-  setter.call(input, value)
-  input.dispatchEvent(new Event('input', { bubbles: true }))
-}
-
 describe('acceptance correctness: off-by-default and optimistic writes', () => {
   it('[correctness] a configured server is off in every workspace by default', async () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     // mountSection must return a committed list even when the worker is busy.
-    expect(rowOf(mounted, SERVER).textContent).toContain(
+    expect(serverRow(mounted, SERVER).textContent).toContain(
       text('server.scopeCount', { enabled: 0, total: WS.length }),
     )
     const detail = await openServer(mounted, SERVER)
@@ -116,7 +80,7 @@ describe('acceptance correctness: off-by-default and optimistic writes', () => {
       {
         doc: { servers: [stdioServer(SERVER)], overrides: {} },
         wsItems: WS,
-        runtime: runtimeWith([SERVER]),
+        runtime: runtimeWith(SERVER),
         actions: {
           toggleWorkspace: async () => {
             await gate
@@ -146,7 +110,7 @@ describe('acceptance correctness: off-by-default and optimistic writes', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
     const detail = await openServer(mounted, SERVER)
@@ -179,15 +143,15 @@ describe('acceptance correctness: off-by-default and optimistic writes', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
     await openServer(mounted, SERVER)
-    buttonWith(mounted.host, text('server.back')).click()
+    buttonByText(mounted.host, text('server.back'))!.click()
     await flush()
-    await openWorkspaces(mounted)
+    await openWorkspacesTab(mounted)
     await openWorkspace(mounted, 'ws-1')
-    buttonWith(mounted.host, text('workspace.back')).click()
+    buttonByText(mounted.host, text('workspace.back'))!.click()
     await flush()
     expect(mounted.calls.writes).toEqual([])
   })
@@ -197,7 +161,7 @@ describe('acceptance correctness: off-by-default and optimistic writes', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
       actions: {
         toggleWorkspaces: () =>
           new Promise((resolve) => {
@@ -212,7 +176,7 @@ describe('acceptance correctness: off-by-default and optimistic writes', () => {
       mounted.host.querySelector<HTMLInputElement>(
         'input[aria-label="' + text('server.workspacesTitle') + ': ' + title + '"]',
       )!
-    buttonWith(detail, text('row.allOn')).click()
+    buttonByText(detail, text('row.allOn'))!.click()
     await flush()
     // A newer per-row write on beta lands TWICE while the batch is in flight:
     // its target (on) differs from the committed value (off), so a naive
@@ -228,7 +192,7 @@ describe('acceptance correctness: off-by-default and optimistic writes', () => {
     expect(scopeSwitch('beta').checked).toBe(true)
     expect(scopeSwitch('gamma').checked).toBe(false)
     expect(mounted.text()).toContain(text('error.conflict'))
-    expect(buttonWith(mounted.host, text('action.retry'))).toBeDefined()
+    expect(buttonByText(mounted.host, text('action.retry'))).toBeDefined()
   })
 })
 
@@ -237,12 +201,12 @@ describe('acceptance completeness: user-visible capabilities', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
     const detail = await openServer(mounted, SERVER)
     const before = mounted.calls.refresh.length
-    buttonWith(detail, text('runtime.refresh')).click()
+    buttonByText(detail, text('runtime.refresh'))!.click()
     await flush()
     const added = mounted.calls.refresh.slice(before)
     // A user-visible per-server Refresh is NOT silent: only a non-silent pass
@@ -255,14 +219,14 @@ describe('acceptance completeness: user-visible capabilities', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
     const detail = await openServer(mounted, SERVER)
-    buttonWith(detail, text('action.disconnect')).click()
+    buttonByText(detail, text('action.disconnect'))!.click()
     await flush()
     expect(mounted.calls.disconnect).toEqual([SERVER])
-    buttonWith(detail, text('action.test')).click()
+    buttonByText(detail, text('action.test'))!.click()
     await flush()
     expect(mounted.calls.test).toEqual([SERVER])
   })
@@ -276,7 +240,7 @@ describe('acceptance completeness: user-visible capabilities', () => {
     })
     await flush()
     const detail = await openServer(mounted, SERVER)
-    buttonWith(detail, text('action.connect')).click()
+    buttonByText(detail, text('action.connect'))!.click()
     await flush()
     expect(mounted.calls.connect).toEqual([SERVER])
   })
@@ -285,7 +249,7 @@ describe('acceptance completeness: user-visible capabilities', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
     const detail = await openServer(mounted, SERVER)
@@ -298,7 +262,7 @@ describe('acceptance completeness: user-visible capabilities', () => {
       action: 'toggleWorkspace',
       args: ['ws-2', SERVER, true],
     })
-    buttonWith(detail, text('row.allOn')).click()
+    buttonByText(detail, text('row.allOn'))!.click()
     await flush()
     expect(mounted.calls.writes).toEqual(['toggleWorkspace', 'toggleWorkspaces'])
     expect(mounted.calls.writeArgs[1]).toEqual({
@@ -312,7 +276,7 @@ describe('acceptance completeness: user-visible capabilities', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: overridesOf({ 'ws-2': [SERVER] }) },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
     const detail = await openServer(mounted, SERVER)
@@ -326,7 +290,7 @@ describe('acceptance completeness: user-visible capabilities', () => {
       action: 'toggleWorkspace',
       args: ['ws-2', SERVER, false],
     })
-    buttonWith(detail, text('row.allOff')).click()
+    buttonByText(detail, text('row.allOff'))!.click()
     await flush()
     expect(mounted.calls.writeArgs[1]).toEqual({
       action: 'toggleWorkspaces',
@@ -342,10 +306,10 @@ describe('acceptance completeness: user-visible capabilities', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: items,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
-    await openWorkspaces(mounted)
+    await openWorkspacesTab(mounted)
     const search = mounted.host.querySelector<HTMLInputElement>(
       'input[aria-label="' + text('wsFilter.placeholder') + '"]',
     )!
@@ -359,13 +323,13 @@ describe('acceptance completeness: user-visible capabilities', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER], 'error'),
+      runtime: { ...runtimeWith(SERVER), phase: 'error' },
     })
     await flush()
     expect(mounted.text()).toContain(text('runtime.stale'))
     expect(mounted.host.querySelector('[data-server="' + SERVER + '"]')).not.toBeNull()
     const before = mounted.calls.refresh.length
-    buttonWith(mounted.host, text('action.retry')).click()
+    buttonByText(mounted.host, text('action.retry'))!.click()
     await flush()
     const added = mounted.calls.refresh.slice(before)
     expect(added.length).toBe(1)
@@ -387,7 +351,7 @@ describe('acceptance completeness: user-visible capabilities', () => {
     expect(mounted.text()).toContain(text('runtime.stale'))
     expect(mounted.text()).toContain(text('status.unavailable'))
     const before = mounted.calls.refresh.length
-    buttonWith(mounted.host, text('action.retry')).click()
+    buttonByText(mounted.host, text('action.retry'))!.click()
     await flush()
     expect(mounted.calls.refresh.slice(before)).toEqual([{ silent: false, server: undefined }])
   })
@@ -401,7 +365,7 @@ describe('acceptance completeness: user-visible capabilities', () => {
     await flush()
     const detail = await openServer(mounted, SERVER)
     expect(detail.textContent).toContain(text('runtime.unavailable'))
-    buttonWith(detail, text('action.test')).click()
+    buttonByText(detail, text('action.test'))!.click()
     await flush()
     expect(mounted.calls.test).toEqual([SERVER])
   })
@@ -412,7 +376,7 @@ describe('acceptance optimality: writes, requests and DOM', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: {} },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
     const writes = mounted.calls.writes.length
@@ -427,7 +391,7 @@ describe('acceptance optimality: writes, requests and DOM', () => {
     const mounted = mountSection({
       doc: { servers: [stdioServer(SERVER)], overrides: overridesOf({ 'ws-1': [SERVER] }) },
       wsItems: WS,
-      runtime: runtimeWith([SERVER]),
+      runtime: runtimeWith(SERVER),
     })
     await flush()
     expect(mounted.host.querySelectorAll('input[role="switch"]')).toHaveLength(0)

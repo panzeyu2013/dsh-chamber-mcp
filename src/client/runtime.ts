@@ -63,6 +63,7 @@
 import {
   MCP_CLIENT_KEY_PREFIX,
   MCP_SCOPE_ACTION_PATH,
+  MCP_SCOPE_IMPORTS_PATH,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
   RUNTIME_ACTION_KINDS,
@@ -73,6 +74,8 @@ import {
   RUNTIME_PHASES,
   type HostFleetView,
   type HostServerView,
+  type ImportClientFailureCode,
+  type ImportScanView,
   type RuntimeActionKind,
   type RuntimeActionState,
   type RuntimeActionView,
@@ -87,17 +90,22 @@ import {
   type RuntimeProbeOptions,
   type RuntimeStatusView,
   type RuntimeTestResult,
+  type ScanResult,
   type ServerRuntimeView,
   type ToolListView,
 } from '../shared/wire.js'
+import { IMPORT_LIMITS, isImportScanView } from '../shared/import-rules.js'
 
 export {
   MCP_CLIENT_KEY_PREFIX,
   MCP_SCOPE_ACTION_PATH,
+  MCP_SCOPE_IMPORTS_PATH,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
 }
 export type {
+  ImportClientFailureCode,
+  ImportScanView,
   RuntimeActionErrorCode,
   RuntimeActionKind,
   RuntimeActionState,
@@ -119,6 +127,7 @@ export type {
   RuntimeStatusView,
   RuntimeTestResult,
   RuntimeToolEntry,
+  ScanResult,
   ServerRuntimeView,
   ToolListMode,
   ToolListView,
@@ -128,6 +137,7 @@ export type {
 export const RUNTIME_STATUS_PATH = MCP_SCOPE_STATUS_PATH
 export const RUNTIME_ACTION_PATH = MCP_SCOPE_ACTION_PATH
 export const RUNTIME_TOOLS_PATH = MCP_SCOPE_TOOLS_PATH
+export const RUNTIME_IMPORTS_PATH = MCP_SCOPE_IMPORTS_PATH
 
 /** Client-side single-flight lane of one server (never crosses the wire). */
 export type RuntimeActionLane = 'control' | 'test' | 'oauth' | 'tools' | 'refresh'
@@ -238,6 +248,8 @@ export interface RuntimeStore {
   signOut(name: string): Promise<RuntimeActionResult>
   /** Tool list of the live generation (on-demand servers carry a catalog marker). */
   tools(name: string): Promise<ToolListView>
+  /** Read-only Codex/Claude config scan; never throws raw host text. */
+  scanImports(): Promise<ScanResult>
   /**
    * Silent refresh after a credential RECORD changed. Only keys in this plugin's
    * mcp-client/ namespace are considered; anything else is an inert no-op. The
@@ -624,6 +636,8 @@ export interface RuntimeBudgets {
   wait: number
   /** on-demand tool-list GET. */
   tools: number
+  /** one host-file import scan GET (read-only, no session state). */
+  scan: number
   /** one shell instance-prefix discovery probe. */
   discovery: number
 }
@@ -636,6 +650,7 @@ const DEFAULT_BUDGETS: RuntimeBudgets = Object.freeze({
   status: 15_000,
   wait: 35_000,
   tools: 20_000,
+  scan: IMPORT_LIMITS.scanTimeoutMs,
   discovery: 8_000,
 }) as RuntimeBudgets
 
@@ -1320,12 +1335,31 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
    * delivered twice by accident. The base that answered is remembered and
    * re-validated on every call, so a stale guess self-heals.
    */
-  async function call<T>(path: string, init?: RequestInit, retryBases = false): Promise<T> {
+  /** Options that parameterize the shared candidate-base request loop. */
+  interface CallPolicy<T> {
+    /** Read-only additive route: route-missing answers must not poison the base. */
+    keepRouteMissingBases?: boolean
+    /** Validate/normalize the decoded value before accepting it. */
+    normalize?: (value: unknown) => T
+    /** Fixed failure when every candidate was route-missing and no discovery ran. */
+    missing?: () => RuntimeCallError
+  }
+
+  async function call<T>(path: string, init?: RequestInit, retryBases = false, policy: CallPolicy<T> = {}): Promise<T> {
+    return callAttempted<T>(path, init, retryBases, policy, new Set<string>())
+  }
+
+  async function callAttempted<T>(
+    path: string,
+    init: RequestInit | undefined,
+    retryBases: boolean,
+    policy: CallPolicy<T>,
+    attempted: Set<string>,
+  ): Promise<T> {
     let last: RuntimeCallError | undefined
     let answered: T | undefined
     let delivered = false
     const generation = baseGeneration
-    const killedHere = new Set<string>()
     // A never-delivered request may re-try a dead-cached base once: without
     // this, a user Retry after a transient 404 issues ZERO requests (the dead
     // set suppressed every candidate) and fails locally. A POST is safe by
@@ -1338,8 +1372,11 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
       candidates = candidateBases()
     }
     for (const base of candidates) {
+      if (attempted.has(base)) continue
+      attempted.add(base)
       try {
-        answered = await callOnce<T>(base + path, init)
+        const raw = await callOnce<unknown>(base + path, init)
+        answered = policy.normalize === undefined ? (raw as T) : policy.normalize(raw)
         if (generation === baseGeneration) {
           basePath = base === '' ? undefined : base
           hasBase = true
@@ -1350,10 +1387,11 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         const failure = error instanceof RuntimeCallError ? error : new RuntimeCallError('error', String(error))
         last = failure
         if (!failure.routeMissing) throw failure
-        killedHere.add(base)
         if (generation !== baseGeneration) continue
-        deadBases.add(base)
-        if (base === recoveredBase) recoveredBase = undefined
+        if (policy.keepRouteMissingBases !== true) {
+          deadBases.add(base)
+          if (base === recoveredBase) recoveredBase = undefined
+        }
       }
     }
     if (delivered) return answered as T
@@ -1380,14 +1418,54 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         discoveryInFlight = undefined
         discoveryAbort = undefined
       }
-      if (generation !== baseGeneration) return call<T>(path, init, retryBases)
-      if (found !== undefined && !killedHere.has(found)) {
+      if (generation !== baseGeneration) {
+        return callAttempted<T>(path, init, retryBases, policy, new Set<string>())
+      }
+      if (found !== undefined && !attempted.has(found)) {
         recoveredBase = found
         deadBases.delete(found)
-        return call<T>(path, init, retryBases)
+        return callAttempted<T>(path, init, retryBases, policy, attempted)
       }
     }
-    throw last ?? new RuntimeCallError('error', 'runtime route failed')
+    throw last ?? (policy.missing?.() ?? new RuntimeCallError('error', 'runtime route failed'))
+  }
+
+  /**
+   * One read-only scan attempt across candidate bases through the SAME request
+   * loop as `call`: unlike the runtime routes, a no-envelope 404 (old host /
+   * route not mounted) maps to fixed unavailable WITHOUT marking the base dead,
+   * so status/action/tools keep using it.
+   */
+  async function callScanRoute(signal: AbortSignal): Promise<ImportScanView> {
+    return call<ImportScanView>(MCP_SCOPE_IMPORTS_PATH, { method: 'GET', signal }, true, {
+      keepRouteMissingBases: true,
+      normalize: (value) => {
+        if (!isImportScanView(value)) {
+          throw new RuntimeCallError('internal', 'malformed import scan response')
+        }
+        return value
+      },
+      missing: () => new RuntimeCallError('unavailable', 'import scan route is not mounted'),
+    })
+  }
+
+  function scanFailureCode(error: unknown): ImportClientFailureCode {
+    const failure = asRuntimeCallError(error)
+    if (failure.code === 'timeout') return 'timeout'
+    if (failure.routeMissing) return 'unavailable'
+    // A non-envelope answer from an answered request (e.g. an HTML gateway
+    // page) is a malformed scan response, not a missing route: fail closed as
+    // internal instead of blaming availability.
+    if (failure.envelopeMissing) return 'internal'
+    if (
+      failure.code === 'bad-request' ||
+      failure.code === 'unavailable' ||
+      failure.code === 'too-many' ||
+      failure.code === 'internal'
+    ) {
+      return failure.code
+    }
+    return 'internal'
   }
 
   /**
@@ -2102,6 +2180,15 @@ export function createRuntimeStore(options: RuntimeStoreOptions = {}): RuntimeSt
         run: ({ signal }) =>
           call<ToolListView>(RUNTIME_TOOLS_PATH + '?server=' + encodeURIComponent(name), { signal }, true),
       })
+    },
+    async scanImports() {
+      if (disposed) return { ok: false, code: 'unavailable' }
+      try {
+        const value = await withBudget(budgets.scan, (signal) => callScanRoute(signal))
+        return { ok: true, value }
+      } catch (error) {
+        return { ok: false, code: scanFailureCode(error) }
+      }
     },
     onCredentialRecordUpdated(key) {
       if (typeof key !== 'string' || !key.startsWith(MCP_CLIENT_KEY_PREFIX)) return

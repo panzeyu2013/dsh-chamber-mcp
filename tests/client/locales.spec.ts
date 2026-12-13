@@ -63,7 +63,7 @@ describe('locales: en/zh parity', () => {
     expect(keys.filter((key) => /new workspaces?/i.test(enDict[key] ?? '') && /default/i.test(enDict[key] ?? ''))).toEqual([])
   })
 
-  it('carries the alpha.2 phase, authorization, on-demand and config key sets', () => {
+  it('carries the phase, authorization, on-demand and config key sets', () => {
     // Phase vocabulary: the two waiting phases are part of the frozen wire.
     expect(en['status.waitingAuthorization']).toBe('Waiting for authorization')
     expect(zh['status.waitingAuthorization']).toBe('等待授权')
@@ -79,8 +79,6 @@ describe('locales: en/zh parity', () => {
     expect(en['auth.authorizeAgain']).toBe('Authorize again')
     expect(en['auth.signOut']).toBe('Sign out')
     expect(en['auth.popupBlocked']).toContain('authorization')
-    expect(zh['auth.popupBlocked'].length).toBeGreaterThan(0)
-    expect(en['auth.derivedKeyHint'].length).toBeGreaterThan(0)
     // Cross-plugin credential-key migration is a fixed, visible notice in both
     // locales (the save re-derives the key; the old grant needs re-authorization).
     expect(en['auth.keyMigrated']).toContain('another plugin namespace')
@@ -93,12 +91,10 @@ describe('locales: en/zh parity', () => {
     expect(zh['tool.loaderName']).toBe('加载工具')
     expect(en['injection.catalog']).toContain('{name}')
     expect(en['injection.catalog']).toContain('{count}')
-    expect(en['injection.catalogTitle'].length).toBeGreaterThan(0)
     expect(en['injection.catalogOmitted']).toContain('{count}')
     expect(en['status.catalogTools']).toContain('{count}')
-    expect(en['server.catalogTitle'].length).toBeGreaterThan(0)
     // Config field surface (renamed timeout keys included).
-    const newKeys: readonly SettingsKey[] = [
+    const newKeys: SettingsKey[] = [
       'add.startupTimeout',
       'add.closeTimeout',
       'add.toolCallTimeout',
@@ -127,10 +123,9 @@ describe('locales: en/zh parity', () => {
       'runtime.error.conflict',
       'runtime.error.oauth-unavailable',
     ]
-    for (const key of newKeys) {
-      expect(en[key], key).toBeTruthy()
-      expect(zh[key], key).toBeTruthy()
-    }
+    // Presence is pinned here; non-empty values are covered by the all-keys
+    // no-empty check above and the SettingsKey type pins the en key set.
+    expect(keys).toEqual(expect.arrayContaining(newKeys))
   })
 
   it('carries the new list/detail/workspaces/editor copy in both locales', () => {
@@ -140,14 +135,11 @@ describe('locales: en/zh parity', () => {
     expect(en['server.allowedLabel']).toBe('Allowed to run')
     expect(zh['server.allowedLabel']).toBe('允许运行')
     expect(en['server.allowedHint']).toContain('does not enable')
-    expect(en['server.disabledNotice'].length).toBeGreaterThan(0)
-    expect(zh['server.disabledNotice'].length).toBeGreaterThan(0)
     expect(en['server.clearConfirmShared']).toContain('{servers}')
     expect(en['editor.saveAndTest']).toBe('Save and test')
     expect(zh['editor.saveAndTest']).toBe('保存并测试')
     expect(en['toast.undo']).toBe('Undo')
     expect(zh['toast.scopeBulk']).toContain('{count}')
-    expect(en['runtime.stale'].length).toBeGreaterThan(0)
     expect(zh['runtime.stale']).toBe('状态可能过期')
     expect(en['action.retry']).toBe('Retry')
     expect(zh['action.retry']).toBe('重试')
@@ -160,5 +152,75 @@ describe('locales: en/zh parity', () => {
     }
     expect(enDict['row.allOffDefault.other']).toBeUndefined()
     expect(zhDict['row.allOffDefault.other']).toBeUndefined()
+  })
+
+  it('carries the complete host-file import code and result key sets in both locales', () => {
+    const required: SettingsKey[] = [
+      'importScan.action',
+      'importScan.title',
+      'importScan.intro',
+      'importScan.scanning',
+      'importScan.rescan',
+      'importScan.import',
+      'importScan.importing',
+      'importScan.close',
+      'importScan.stale',
+      'importScan.riskTitle',
+      'importScan.riskBody',
+      'importScan.riskCommands',
+      'importScan.riskCwdLabel',
+      'importScan.riskAck',
+      'importScan.error.badRequest',
+      'importScan.error.unavailable',
+      'importScan.error.tooMany',
+      'importScan.error.timeout',
+      'importScan.error.internal',
+      'importScan.error.conflict',
+      'importScan.error.invalid',
+      'importScan.error.saveFailed',
+      'importScan.error.transport',
+      'importScan.error.uncertain',
+      'importScan.error.unknown',
+      'importScan.skip.gone',
+      'importScan.skip.changed',
+      'importScan.skip.blocked',
+      'importScan.skip.nameTaken',
+      'importScan.skip.invalid',
+      'importScan.skip.duplicate',
+      'importScan.result.title',
+      'importScan.result.summary',
+      'importScan.result.enabledAll',
+      'importScan.result.enabledNone',
+      'importScan.result.futureHint',
+      'importScan.result.outsideHint',
+      'importScan.result.imported',
+      'importScan.result.skipped',
+      'importScan.result.done',
+    ]
+    for (const kind of [
+      'app-entry',
+      'template',
+      'directory',
+      'credential',
+      'transport',
+      'environment',
+      'entry',
+      'name-invalid',
+      'reserved',
+      'name-taken',
+      'limit',
+    ] as const) {
+      required.push(('importScan.blocked.' + kind) as SettingsKey)
+      required.push(('importScan.blocked.' + kind + '.detail') as SettingsKey)
+    }
+    // Blocked-kind keys are concatenated at runtime, so pin their presence
+    // explicitly; values are covered by the all-keys no-empty check above.
+    expect(keys).toEqual(expect.arrayContaining(required))
+    expect(en['importScan.action']).toContain('Codex')
+    expect(en['importScan.result.summary']).toContain('{imported}')
+    expect(en['importScan.result.summary']).toContain('{skipped}')
+    expect(en['importScan.result.enabledAll']).toContain('{count}')
+    expect(en['importScan.blocked.entry.detail']).toContain('{detail}')
+    expect(zh['importScan.blocked.entry.detail']).toContain('{detail}')
   })
 })

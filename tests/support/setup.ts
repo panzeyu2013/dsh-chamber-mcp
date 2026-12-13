@@ -12,13 +12,16 @@ import { beforeEach } from 'vitest'
  * load the host manager just because the setup file ran. */
 const MANAGER_SPEC = /[\\/]tests[\\/](?:host[\\/]|acceptance[\\/]host-route\.)/
 
-/** The release-gate specs live under tests/host/ for repo layout but exercise
- * scripts/ only; keep them independent of the host module graph. */
-const GATE_SPEC = /[\\/](?:release-guard|release-workflow|icon-check)\.spec\.ts$/
+/** Specs under tests/host/ that stay independent of the host module graph:
+ * release-workflow exercises scripts/ only, icon-check reads scripts/ and the
+ * client icon asset, and import-gate is the package-level runtime-dependency
+ * gate over package metadata and src/ sources. None touch src/manager.ts, so
+ * the per-test latch reset is skipped for them too. */
+const HOST_INDEPENDENT_SPEC = /[\\/](?:release-workflow|icon-check|import-gate)\.spec\.ts$/
 
 beforeEach(async (context) => {
   const file = context.task.file.filepath
-  if (GATE_SPEC.test(file) || !MANAGER_SPEC.test(file)) return
+  if (HOST_INDEPENDENT_SPEC.test(file) || !MANAGER_SPEC.test(file)) return
   // Deferred so the module is only evaluated by the host specs that need it;
   // the reset clears the single process-wide cleanup store and nothing else.
   try {

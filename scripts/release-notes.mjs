@@ -7,11 +7,30 @@
  * Extracts the `## [<version>] - <date>` section (content until the next
  * `## ` heading) from CHANGELOG.md and prints it — or writes it to `--out`.
  * Fails loudly when the released version has no section, so a tag can never
- * ship without changelog notes. `Unreleased` is ignored.
+ * ship without changelog notes. `Unreleased` is ignored. The section date must
+ * be a real calendar date in strict YYYY-MM-DD form; a malformed or impossible
+ * date (2026-02-30, 2026-13-01, `soon`) fails the run.
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+/** Strict YYYY-MM-DD that names an actual Gregorian calendar day. */
+export function isValidReleaseDate(date) {
+  if (typeof date !== 'string') return false
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)
+  if (match === null) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false
+  const calendar = new Date(Date.UTC(year, month - 1, day))
+  return (
+    calendar.getUTCFullYear() === year
+    && calendar.getUTCMonth() === month - 1
+    && calendar.getUTCDate() === day
+  )
+}
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
@@ -103,6 +122,13 @@ if (body.length === 0) {
 }
 if (sectionDate === undefined || sectionDate === '') {
   console.error(`CHANGELOG section "## [${version}]" has no date ("## [${version}] - YYYY-MM-DD").`)
+  process.exit(1)
+}
+if (!isValidReleaseDate(sectionDate)) {
+  console.error(
+    `CHANGELOG section "## [${version}]" has an invalid date "${sectionDate}" — ` +
+      'expected a real calendar date in strict YYYY-MM-DD form.',
+  )
   process.exit(1)
 }
 

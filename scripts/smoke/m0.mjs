@@ -140,21 +140,32 @@ async function run() {
       { op: 'unset', path: ['overrides', WB, 'fixture'] },
     ],
   })
-  say('done')
+  const scopeDoc = async () =>
+    (await inst.rpc('settings/describe')).namespaces.find((n) => n.ns === 'mcp-scope')?.value
+  const enabledA = await scopeDoc()
+  if (enabledA?.overrides?.[WA]?.fixture !== true || enabledA?.overrides?.[WB]?.fixture === true) {
+    throw new Error('workspace gate enable did not select ws-a only')
+  }
+  say('ws-a override on, ws-b override off')
 
-  step('create session in ws-a (expected: tools applied)')
+  step('create session in ws-a (workspace gate on; M1 asserts model-facing tools)')
   const sa = await inst.rpc('session/create', { request: { workspaceId: WA } })
+  if (!sa.sessionId) throw new Error('session/create returned no ws-a session id')
   say(`session-a ${sa.sessionId}`)
 
-  step('create session in ws-b (expected: no tools)')
+  step('create session in ws-b (workspace gate off; M1 asserts no fixture tools)')
   const sb = await inst.rpc('session/create', { request: { workspaceId: WB } })
+  if (!sb.sessionId) throw new Error('session/create returned no ws-b session id')
   say(`session-b ${sb.sessionId}`)
 
-  step('flip ws-b ON (expected: apply push to live session-b agent)')
+  step('flip ws-b ON (override asserted; model-facing push covered by M1)')
   await inst.rpc('settings/mutate', { ns: 'mcp-scope', ops: [{ op: 'set', path: ['overrides', WB, 'fixture'], value: true }] })
+  if ((await scopeDoc())?.overrides?.[WB]?.fixture !== true) throw new Error('ws-b override was not set')
 
-  step('flip ws-b OFF again (expected: revoke)')
+  step('flip ws-b OFF again (override asserted; revocation covered by M1)')
   await inst.rpc('settings/mutate', { ns: 'mcp-scope', ops: [{ op: 'unset', path: ['overrides', WB, 'fixture'] }] })
+  if ((await scopeDoc())?.overrides?.[WB]?.fixture === true) throw new Error('ws-b override was not cleared')
+  say('ws-b override on/off observed')
 }
 
 try {

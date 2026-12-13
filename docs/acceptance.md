@@ -9,24 +9,25 @@ support window and the architecture-A landing
 0.2.7 by the read-only official-plane ledger/long-poll/probe diagnostics
 (E14–E15; §Known limitations), and on 0.2.8 by runtime action liveness (client
 budgets/ActionSession, host lanes/seams/journal, additive wire; §Known
-limitations). Each row: requirement → how we prove it (smoke / unit / E2E) →
-evidence location.
+limitations). The post-0.3.0 import-absorption line adds E16 (host-only read-only
+Codex/Claude scan import; §Known limitations). Each row: requirement → how we
+prove it (smoke / unit / E2E) → evidence location.
 
 ## Must (MVP)
 
 | # | Requirement | Proof method | Evidence |
 |---|---|---|---|
-| R1 | Settings → MCP section with server rows + add/edit/remove forms; management is UI-native (the settings document stays hand-editable by design) | jsdom render/flow tests of the real components + `scripts/verify-client-artifact.mjs`; an unscripted real-session pass happened in the 0.1.0 UI review (the maintainer drove the panel in the desktop app), but a scripted click-through harness is still open | tests/client/section-render.spec.tsx, scripts/verify-client-artifact.mjs, docs/design.md §9 |
+| R1 | Settings → MCP section with server rows + add/edit/remove forms; management is UI-native (the settings document stays hand-editable by design) | jsdom render/flow tests of the real components + `scripts/verify-client-artifact.mjs`; recorded scripted Chromium click-through passes cover 0.3.0/0.3.1 (see Gate evidence; the harness scripts live under `.scratch/`, not in the repository), and an unscripted 0.1.0 desktop pass also informed the initial UI review | tests/client/section-render.spec.tsx, scripts/verify-client-artifact.mjs, docs/acceptance.md §Gate evidence, docs/design.md §9 |
 | R2 | **Default OFF (0.1.0, supersedes the original):** after add, the server is configured but effective NOWHERE until a workspace explicitly enables it | unit (evaluation fn) + E2E two workspaces | tests/host/agents.spec.ts, tests/host/model.spec.ts |
 | R3 | A session can see MCP tools only for servers explicitly enabled in its workspace. | Compare two actual model requests. Missing requests fail the run. | `npm run test:smoke` (M1) checks both `mcp__fixture__echo` and `mcp__fixture__env_report` on the enabled side and no fixture tool on the disabled side. See also `tests/host/agents.spec.ts`. |
 | R4 | Distribution: ordinary third-party dsh plugin, user-installed per dsh; chamber not seeded, not bundled, zero code involvement | install test on scratch instance; chamber untouched | `npm run test:smoke` (M0) |
 
-## Extended (0.0.3 — supersedes the original cuts C3–C5; 0.2.6 adds E12–E13, 0.2.7 adds E14–E15)
+## Extended (0.0.3 — supersedes the original cuts C3–C5; 0.2.6 adds E12–E13, 0.2.7 adds E14–E15, import line adds E16)
 
 | # | Requirement | Proof method | Evidence |
 |---|---|---|---|
 | E1 | Global enable switch: `disabled: { [serverName]: true }` (own-property presence = off); a disabled server is never mounted, its tools are revoked everywhere, and re-enabling starts it fresh (an http+OAuth row provisions its seat/host lazily when the authorize action runs, so authorization still works while disabled without paying the seat cost up front). ONE atomic path op per toggle; per-workspace toggles never touch the map. The UI exposes it only under detail **Availability**, never as an ambiguous list-row switch. | shared-model unit tests + manager reconcile tests + controller regression tests + detail render tests | tests/host/model.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/client/controller.spec.ts, tests/client/section-render.spec.tsx |
-| E2 | Document-level connection/tool budgets: `toolCallTimeoutMs` (legacy `timeoutMs` read-compat alias) applies to each call/resource request, plus `startupTimeoutMs` and `closeTimeoutMs`; absent = the upstream defaults (60 s / 30 s / 5 s). The mounted host validates the resolved values | shared-model/validator tests + the document→upstream adapter tests + the definition contract suite | tests/host/model.spec.ts, tests/host/config-parity.spec.ts, tests/host/host-config.spec.ts, tests/tools.spec.ts |
+| E2 | Document-level connection/tool budgets: `toolCallTimeoutMs` (legacy `timeoutMs` read-compat alias) applies to each call/resource request, plus `startupTimeoutMs` and `closeTimeoutMs`; absent = the upstream defaults (60 s / 30 s / 5 s). The mounted host validates the resolved values | shared-model/validator tests + the document→upstream adapter tests + the definition contract suite | tests/host/model.spec.ts, tests/host/host-config.spec.ts, tests/tools.spec.ts |
 | E3 | Runtime status over the Connection carrier: `GET /api/mcp-scope.status` returns the versioned bounded view (phase, configured, attempts/maxAttempts, retry, timestamps, tool count, token-free authorization attempt view, fixed host-generated error code — never remote text) for every document server; `?server=` projects one entry | route envelope tests + wire-projection tests + manager view tests incl. a raw-text-never-crosses assertion | tests/host/routes.spec.ts, tests/host/status-mapping.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/oauth-authorization.spec.ts |
 | E4 | Manual connect/disconnect/restart: disconnect is a first-class `stopped` state that revokes tools and survives unrelated settings commits — including while the pre-teardown probe drain still runs (the status is detached before the drain, so the wire reads `stopped`, never `unknown`); Connect or Restart (or a definition change) clears the latch; reconnect-budget exhaustion reads `failed` | manager lifecycle tests + detail render tests | tests/host/upstream-lifecycle.spec.ts, tests/host/lifecycle-regressions.spec.ts, tests/host/manager-liveness.spec.ts, tests/client/section-render.spec.tsx |
 | E5 | Test connection: throwaway probe through the seat's private host when down; read-only live report when connected (no second process/connection); an OAuth-required refusal surfaces as the fixed `oauth-required` code | seat/probe tests + manager read-only test + route code mapping | tests/host/server-seat.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/routes.spec.ts |
@@ -37,9 +38,10 @@ evidence location.
 | E10 | Optimistic, serialized writes: scope/allow toggles show their new value before the write settles, roll back on failure, persist an inline error with Retry, and can be undone (a bulk Undo restores each row's pre-batch value — mixed sets included — in ONE revision-fenced mutation, never as two half-atomic writes); every document write shares one serial queue so two surfaces cannot race the revision fence | flow tests (deferred writes, rollback, queue order, unmount, cross-mount revision reuse) + acceptance optimality tests | tests/client/section-render.spec.tsx, tests/client/controller.spec.ts, tests/acceptance/section.acceptance.spec.tsx |
 | E11 | Destructive actions are specific: remove names the server, enabled-workspace count and orphaned refs; clear-credential names every server sharing the ref (the unset is global); sign-out names the stored authorization it deletes; all use a focus-trapped confirmation and reversible switches never confirm | flow tests + controller cascade tests | tests/client/section-render.spec.tsx, tests/client/controller.spec.ts |
 | E12 | **On-demand tool loading (0.2.6):** per-server `toolLoading: 'eager'` / `'on-demand'`; the mounted client lists only the loader tool (`mcp__<serverName>__load_tools`) and renders the per-server catalog; a loaded tool enters an agent scope only through the applier's admission (workspace gate + delegation `toolFilter` narrowing, revocable); loaded records survive gate flips and same-epoch reconnects, and a generation change forgets them. The UI shows the catalog count/hint, the transcript titles the loader row "Load tools", and the registered-tools notice parses the catalog with an anti-spoof loader-sentence signature | applier-admission tests + fail-closed visibility tests + production-seam gate + client tests | tests/host/applier-admission.spec.ts, tests/host/facade.spec.ts, tests/host/upstream-mount-gate.spec.ts, tests/client/section-render.spec.tsx, tests/client/tool-card.spec.tsx, tests/client/injection.spec.ts |
-| E13 | **OAuth browser authorization (0.2.6, O2):** http-only `oauth` block (refused for stdio and beside an `Authorization` header), persisted per-row credential key confined to the plugin namespace `mcp-client/mcp-scope-*` (legacy rows derive the same namespace; `validateDoc` checks row-level grammar only, so a document holding a foreign or duplicate key stays editable — save/migrate/remove/toggle — and the host is the fail-closed authority: mount/probe/reconcile project `failed{config}`, the three OAuth actions (authorize/sign-out/cancel-authorization) answer `config` through the same precheck, and a mounted row that starts sharing a record is revoked; the editor shows an edit-only migration notice and re-derives a plugin key on save; pinned by tests/host/oauth-authorization.spec.ts), the official browser flow through the seat's private isolated host (PKCE S256/DCR/`webserver/request` callback), a token-free attempt view on the wire, the authorize/cancel/sign-out actions, the grant committed in the credentials domain and refreshed by the mounted instance, and the sign-out ordering with its cleanup guard (the bypass opens only for a non-absent latch whose EVERY merged cause is `owner-budget`, re-checked at lane start and immediately before `deleteRecord`; the unmount reuses the cached seat stop so an unconfirmed close is never treated as clean; any other latch answers the fixed cleanup 409 and keeps the grant); the UI renders reason lines, Authorize/Authorize again, Cancel, confirmed Sign out and a copyable URL fallback | owner/registry/wire tests + real-host acceptance against the fake authorization server + route tests + key/migration client tests | tests/host/oauth-authorization.spec.ts, tests/host/oauth-acceptance.spec.ts, tests/host/routes.spec.ts, tests/host/model.spec.ts, tests/host/host-config.spec.ts, tests/client/controller.spec.ts, tests/client/credential-key.spec.ts, tests/client/section-editor.spec.tsx, tests/client/section-render.spec.tsx |
-| E14 | **Official-plane read-only ledger (0.2.7):** the full runtime status carries `host: HostFleetView` projected from the official `mcpManager.list()` (cap 200 fleet rows; `configured` flag only — upstream does not distinguish registered vs configured origins), with fixed phases/codes and no `lastError`/cleanup text/attempt id/URL; the settings section shows a read-only Host MCP tab with no test/restart/authorize controls; polling no longer gates on a non-empty document so a late official plane recovers, and a failed/unavailable pass shows the section stale banner with a non-silent Retry even when the document (and the Host tab) is empty | host projection/route/client tests + jsdom host-tab render + SECRET canary | tests/host/fleet.spec.ts, tests/host/routes.spec.ts, tests/client/host-list.spec.tsx, tests/client/runtime-host.spec.ts, tests/client/section-render.spec.tsx |
-| E15 | **Refresh and probe diagnostics (0.2.7):** full status `?wait=1..25` long-poll with `waited:true`, immediate mount/action/Host-tab paths and abort-on-immediate, 10 s fallback; `test` accepts bounded probe options; its fresh-probe path returns sanitised `durationMs`/`serverInfo` (the bare connected test returns only the live count); a globally disabled/manual-stopped row is probeable through a temporary released seat (OAuth/attempt exempt); `safeErrorText` redacts URL query/fragment, Bearer/Basic and credential assignments | route/runtime/manager tests + log redaction tests | tests/host/routes.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/log.spec.ts, tests/client/runtime-host.spec.ts |
+| E13 | **OAuth browser authorization (0.2.6, O2):** http-only `oauth` block (refused for stdio and beside an `Authorization` header), persisted per-row credential key confined to the plugin namespace `mcp-client/mcp-scope-*` (legacy rows derive the same namespace; `validateDoc` checks row-level grammar only, so a document holding a foreign or duplicate key stays editable — save/migrate/remove/toggle — and the host is the fail-closed authority: mount/probe/reconcile project `failed{config}`, the three OAuth actions (authorize/sign-out/cancel-authorization) answer `config` through the same precheck, and a mounted row that starts sharing a record is revoked; the editor shows an edit-only migration notice and re-derives a plugin key on save; pinned by tests/host/oauth-authorization.spec.ts), the official browser flow through the seat's private isolated host (PKCE S256/DCR/`webserver/request` callback), a token-free attempt view on the wire, the authorize/cancel/sign-out actions, the grant committed in the credentials domain and refreshed by the mounted instance, and the sign-out ordering with its cleanup guard (the bypass opens only for a non-absent latch whose EVERY merged cause is `owner-budget`, re-checked at lane start and immediately before `deleteRecord`; the unmount reuses the cached seat stop so an unconfirmed close is never treated as clean; any other latch answers the fixed cleanup 409 and keeps the grant); the UI renders reason lines, Authorize/Authorize again, Cancel, confirmed Sign out and a copyable URL fallback | owner/registry/wire tests + real-host acceptance against the fake authorization server + route tests + key/migration client tests | tests/host/oauth-authorization.spec.ts, tests/host/oauth-acceptance.spec.ts, tests/host/routes.spec.ts, tests/host/model.spec.ts, tests/host/host-config.spec.ts, tests/client/controller.spec.ts, tests/client/draft.spec.ts, tests/client/section-editor.spec.tsx, tests/client/section-render.spec.tsx |
+| E14 | **Official-plane read-only ledger (0.2.7):** the full runtime status carries `host: HostFleetView` projected from the official `mcpManager.list()` (cap 200 fleet rows; `configured` flag only — upstream does not distinguish registered vs configured origins), with fixed phases/codes and no `lastError`/cleanup text/attempt id/URL; the settings section shows a read-only Host MCP tab with no test/restart/authorize controls; polling no longer gates on a non-empty document so a late official plane recovers, and a failed/unavailable pass shows the section stale banner with a non-silent Retry even when the document (and the Host tab) is empty | host projection/route/client tests + jsdom host-tab render + SECRET canary | tests/host/status-mapping.spec.ts, tests/host/routes.spec.ts, tests/client/runtime.spec.ts, tests/client/section-render.spec.tsx |
+| E15 | **Refresh and probe diagnostics (0.2.7):** full status `?wait=1..25` long-poll with `waited:true`, immediate mount/action/Host-tab paths and abort-on-immediate, 10 s fallback; `test` accepts bounded probe options; its fresh-probe path returns sanitised `durationMs`/`serverInfo` (the bare connected test returns only the live count); a globally disabled/manual-stopped row is probeable through a temporary released seat (OAuth/attempt exempt); `safeErrorText` redacts URL query/fragment, Bearer/Basic and credential assignments | route/runtime/manager tests + log redaction tests | tests/host/routes.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/log.spec.ts, tests/client/runtime.spec.ts |
+| E16 | **Codex / Claude Code scan import (import line):** read-only host `GET /api/mcp-scope.imports` on the Connection carrier reads exactly two user-level files (Codex `CODEX_HOME`/`~/.codex/config.toml`; Claude `CLAUDE_CONFIG_DIR`/`~/.claude.json` with projects + `disabledMcpServers`), never repo files or other sources, never env/headers/tokens/OAuth/tool policies, and never writes settings/credentials/connects servers; it returns frozen bounded DTO with Codex→Claude sources, `workspaceIds`, allowlisted final-write `definition`, 36-char hash ids, singleton-importer HMAC digests and the closed blocked/skip/error tables (no raw parser/OS/file text). The browser previews multi-select with exact-name exclusivity, blocked/disabled/same-name tags and project groups, requires complete local-command risk confirmation, then forces a second id+digest scan before `controller.importServers` performs ONE revision-fenced mutate: new rows (never overwriting existing rows) + `overrides` for every current registered workspace (including 0-session) + clearing stale own `disabled[name]` and preserving other rows/overrides/disabled; source-disabled picks import enabled; future workspaces stay OFF and workspace-less sessions stay invisible; a successful result page is always shown with imported/skipped fixed codes and `enabled in all N workspaces`; all-skipped returns to preview+stale and failures stay top-level with no per-item failed. Paste import remains independent (existing tolerant parser, warnings and `enabled:false→disabled` semantics); exact-only naming vs upstream `credentialRef` normalization, stricter input/URL/type/args/priority rules, TOCTOU window, display/id bounds and canonical existing-row rewrite limits are recorded under Known limitations | host scan/route/importer tests + controller/flow/dialog tests + black-box acceptance + canary/locale/purity gates | tests/host/import-route.spec.ts, tests/host/import-gate.spec.ts, tests/client/import.spec.ts, tests/client/controller.spec.ts, tests/client/runtime.spec.ts, tests/client/import-dialog.spec.tsx, tests/acceptance/import-rules.spec.ts, tests/acceptance/import.acceptance.spec.tsx, tests/client/locales.spec.ts, tests/host/routes.spec.ts |
 
 ## Cut (must NOT exist)
 
@@ -119,13 +121,12 @@ capture cap (configurable 10000) and 30 s/512/4096 probe caps; local long-poll
 instead of upstream push; default live `test` with explicit fresh; per-server
 probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 
-- No SCRIPTED in-GUI `Settings → MCP servers` click-through exists. An
-  unscripted real-session pass did happen during the 0.1.0 UI review (the panel
-  was driven in the desktop app: workspace switches, the server/workspace
-  filters, the notice row), and it is what filed the review findings that
-  shipped in 0.1.0 —
-  but the recorded evidence for the render paths remains the jsdom flows and the
-  shipped-bundle preview harness.
+- Scripted real-browser passes are recorded under Gate evidence for 0.3.1,
+  0.3.0, 0.2.8 and 0.2.7; 0.2.9 recorded the pass as not re-run. The harness
+  scripts live under `.scratch/` rather than in the repository. An unscripted
+  0.1.0 desktop pass also informed the initial UI review (workspace switches,
+  filters, notice row); the jsdom flows and shipped-bundle preview harness
+  remain the fast per-commit render gates.
 - Close/cleanup semantics now belong to the mounted instance; what the plugin
   still proves itself is the CLEANUP GUARD: an unconfirmed `McpCloseResult`
   projects `failed{cleanup}`, retains a `configured:false` orphan row and
@@ -135,11 +136,55 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   stdio) and its give-up branch are upstream behaviour and are no longer
   asserted here; the legacy `toolResult` branch and the hand-rolled pagination
   guards are gone with the 1.x client, so they need no test at all.
-- **Client imports.** Codex TOML and Claude Code configurations with
-  projects are pasted into the browser. Review one server at a time and set up
-  credentials separately. Tool filters and approval policies do not transfer.
-  Unsupported entries are skipped. The plugin never scans the host's files,
-  edits the official fleet or infers a workspace enablement from a project.
+- **Codex / Claude Code import (scan + paste).** The new scan dialog is a
+  read-only host scan of exactly two user-level files
+  (`CODEX_HOME`/`~/.codex/config.toml` and `CLAUDE_CONFIG_DIR`/`~/.claude.json`)
+  — it never scans repo `.mcp.json`/`.codex/config.toml` or other sources,
+  never reads/returns env/headers/tokens/OAuth/tool policies (no warnings/draft
+  codes), never writes official settings/mcpManager/credentials, and never
+  connects/starts a server. It reads only name/type/environment_id/command/
+  args/cwd/url plus source disable markers (Codex `enabled`, Claude
+  `disabledMcpServers`) and Claude project scope markers (`projects.<dir>`);
+  the final written definition carries only stdio command/args/cwd or http(s)
+  URL plus the `disabled`/override semantics. Compared with upstream rc1 it is deliberately stricter: URL
+  non-http(s) → entry detail url; URL userinfo/query/fragment/control/bidi/lone
+  surrogates and inline credentials → credential; `${...}` template block;
+  args empty/edge-whitespace block; Codex explicit `type` compatibility check
+  and both-source command+url rejection; exact-only name conflict (no
+  `credentialRef` normalization; `Foo-Bar`/`foo_bar` coexist) with existing
+  rows + full `managedPlaneNames` + `manager.runtimeStatus()`
+  tracked/orphan names + process-wide `cleanupLatchNames()`; complex-condition blocked-priority
+  deviations are frozen by the table. Limits/display: 4 MiB files, bounded
+  paths/names/projects/fields, 128/256 items, 16/20 KiB definition/item, 8 MiB
+  response, 1024×256 B workspaceIds, 15 s scan budget; blocked names/projects
+  use bounded display and 36-char hash ids (raw values never cross the wire).
+  Import is A-architecture: host scan is read-only; the browser forces a second
+  scan matching id+digest and writes through the existing controller settings
+  pipeline (one revision-fenced `scope.mutate` + landed `docsEqual` check),
+  enabling all CURRENT registered workspaces including 0-session workspaces and
+  clearing stale own `disabled[name]`, while **future workspaces stay OFF and
+  sessions outside every workspace stay invisible** (no wildcard). The
+  scan→mutate TOCTOU window (source changes/new official name/new workspace) is
+  a recorded limitation with the manager mount `failed{conflict}` backstop.
+  Risk acknowledgement is a UI gate for the new scan dialog only (direct
+  controller/face callers do not check it; Add/Edit save/enable confirmation is
+  follow-up). After a successful write, results are always shown (including
+  all-imported), with no per-item failed state (an atomic mutate failure leaves
+  the preview; all-skipped returns to the preview with a stale notice); this
+  differs from upstream rc1's auto-close. Import bypasses whole-document
+  `validateDoc` so unrelated hand-edited bad rows cannot block it, but the
+  servers array is written whole from the canonicalDoc-normalized snapshot:
+  non-object rows may be dropped, duplicate `serverName` rows collapse
+  last-wins, and unknown/legacy fields may be stripped/default-materialized —
+  semantic preservation is promised only for canonical unique existing rows,
+  not byte-for-byte. Existing **paste import** (editor button) is unchanged:
+  browser-local parsing, tolerant JSON/TOML/JSONC, warnings, write-only
+  credential prefill, draft prefill, and source-disabled → global `disabled`
+  semantics; it never scans host files or infers a workspace. The scan route
+  uses fixed route errors 400/413/503/500 (never 404); an envelope-less old-host
+  404 degrades to fixed `unavailable` without killing the cached base for the
+  other three routes, and the scan call budget is 15 s. Tool filters,
+  approval policies and auth/env fields do not transfer in either path.
 - **One supported generation.** The current checkout targets dsh
   `0.3.0-alpha.1`. For the previous `0.2.3-alpha.4` target see the v0.2.9 gate
   below. The multi-line window ended with v0.2.5. On the pinned
@@ -335,9 +380,10 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 - **Deferred features (intentionally out of the 0.2.7 line):** the canonical
   register lives in `docs/design.md` §5(g), "Deferred register"; this page does
   not duplicate it.
-- **Headless runtime surface.** The three routes live on the Connection carrier;
-  a host that mounts no carrier shows "status unavailable" while every document
-  feature keeps working.
+- **Headless runtime surface.** The four routes (status / action / tools /
+  read-only imports) live on the Connection carrier; a host that mounts no
+  carrier shows "status unavailable" and the scan entry degrades to the fixed
+  unavailable error while every document feature and paste import keep working.
 - **The on-demand loader is upstream-owned.** Its name, description and catalog
   formatting are the mounted client's; the plugin only titles the transcript row
   ("Load tools") and parses the catalog for the registered-tools notice.
@@ -403,6 +449,58 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   discards each owner's dispose result, so an abandoned owner cleanup is not
   folded into the per-record `plugin-dispose` quiescence; its late confirmation
   cannot release that latch on its own.
+
+## Gate evidence (0.3.1)
+
+The 0.3.1 candidate was re-verified on 2026-12-15 with Node.js 24.22.3 and dsh
+0.3.0-alpha.1.
+
+- A clean `npm ci --no-audit --no-fund` installed the tree without rewriting
+  `package-lock.json` (identical sha256 before and after). `node
+  scripts/run-checks.mjs full` passed **1,248 tests in 44 files**; coverage
+  reached 95.07% of statements and lines, 88.2% of
+  branches and 94.21% of functions. Two independent builds produced 72
+  byte-identical files, the 77-entry tarball passed consumer, entry point, icon
+  and browser bundle checks, and `verify:package` passed. See
+  `.scratch/cleanup-ws/npm-ci.log` and `.scratch/cleanup-ws/lead-full-check.log`.
+- `node scripts/verify-generation.mjs 0.3.0-alpha.1` compiled the source and
+  tests against the exact dsh generation in a fresh tree. See
+  `.scratch/cleanup-ws/verify-generation.log`. `node
+  scripts/verify-workflow-action-pins.mjs` passed, and `node
+  scripts/release-notes.mjs 0.3.1` composed the dated notes with the package
+  rename/migration entries and no Unreleased warning.
+- M0 and M1 ran on the exact dsh 0.3.0-alpha.1 anchor against the freshly packed
+  0.3.1 tarball, installing `@dsh-chamber/mcp@0.3.1` from the flattened
+  `dsh-chamber-mcp-0.3.1.tgz`; `R3-live-capture: PASS`, M0 asserted the
+  workspace override gates and session creation, and the smoke command exited
+  0. See
+  `.scratch/cleanup-ws/smoke.log` and `.smoke/logs/{M0,M1}-raw.log`.
+- Real-browser pass (2026-12-15, Chromium 158.0.8127.18 via Playwright 1.65):
+  the freshly packed 0.3.1 tarball installed as `@dsh-chamber/mcp@0.3.1` from the
+  exact dsh 0.3.0-alpha.1 anchor and passed the Settings section/icon, read-only
+  Host MCP refresh with an empty plugin document, official name conflict, OAuth
+  popup/PKCE/authorize/sign-out, fixture test/restart, Codex/Claude paste
+  previews, and light/dark package icons plus Plugins reuse. A second run
+  exercised the Codex/Claude scan-import dialog on the same tarball: both
+  sources previewed, the local-command risk step showed the full command, the
+  result page rendered, and the final `mcp-scope` document showed the imported
+  servers with the current workspace enabled. The forced rescan and single
+  revision-fenced write are covered by the jsdom/controller suites, not by this
+  browser log. See `.scratch/cleanup-ws/browser-full.log`,
+  `.scratch/cleanup-ws/browser-import.log`, and the screenshots under
+  `.scratch/cleanup-ws/browser-evidence/`.
+- Old-profile migration was exercised end-to-end on a scratch home: removing
+  `dsh-chamber-mcp@0.3.0`, installing the packed 0.3.1 tarball, and booting with
+  the old `name: dsh-chamber-mcp` patch row leaves the `mcp-scope` document
+  empty without a visible `dsh web` warning; changing the row to
+  `name: '@dsh-chamber/mcp'` restores the saved servers, overrides and fixture
+  tools, and deleting the row's `name` key separately restores the saved
+  servers and overrides. Removing
+  `@dsh-chamber/mcp` with the scoped uninstall command deselected the bundle,
+  removed the scoped package directory and left the user patch row in place.
+  See `.scratch/cleanup-ws/migration-probe.log`,
+  `.scratch/cleanup-ws/migration-delete-name.log`, and
+  `.scratch/cleanup-ws/uninstall-probe.log`.
 
 ## Gate evidence (0.3.0)
 

@@ -50,6 +50,7 @@ import { deriveCredentialKey } from '../../src/host-config.ts'
 import { createServerSeat, type ServerSeat } from '../../src/server-fiber.ts'
 import type { McpScopeDoc, StreamableHttpServerDef } from '../../src/shared/model.ts'
 import { loadUpstreamMcpClient, resolveDefinitionConfig } from '../../src/upstream.ts'
+import { waitForValue } from '../support/wait.js'
 
 /** One fixed server name of this suite (the derived credential key is pinned). */
 const SERVER_NAME = 'oauth-acceptance'
@@ -66,25 +67,6 @@ const POLL_MS = 20
 /** Log-safe one-line text for a failing assertion. */
 function describeValue(value: unknown): string {
   return JSON.stringify(value)
-}
-
-/** Sleep one poll period. */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms)
-  })
-}
-
-/** Poll one value until the predicate accepts it (or the budget elapses). */
-async function waitFor<T>(read: () => T | undefined, accept: (value: T) => boolean, what: string): Promise<T> {
-  const deadline = Date.now() + WAIT_MS
-  let last: T | undefined
-  while (Date.now() < deadline) {
-    last = read()
-    if (last !== undefined && accept(last)) return last
-    await sleep(POLL_MS)
-  }
-  throw new Error('timed out waiting for ' + what + '; last=' + describeValue(last))
 }
 
 /** In-memory credential provider: the REAL seam class, so events/records behave like production. */
@@ -422,7 +404,7 @@ async function boot(extra: { oauth?: StreamableHttpServerDef['oauth'] } = {}): P
 
 /** Wait until the mounted instance reports one connection status state. */
 async function waitForState(harness: Harness, state: McpConnectionStatus['state'], reason?: string): Promise<McpConnectionStatus> {
-  return await waitFor(
+  return await waitForValue(
     () => {
       try {
         return harness.status()
@@ -432,15 +414,17 @@ async function waitForState(harness: Harness, state: McpConnectionStatus['state'
     },
     (status) => status.state === state && (reason === undefined || (status.state === 'waiting-authorization' && status.reason === reason)),
     'status ' + state + (reason === undefined ? '' : ' (' + reason + ')'),
+    { timeoutMs: WAIT_MS, intervalMs: POLL_MS, describeLast: describeValue },
   )
 }
 
 /** Wait until the registry reports one attempt phase. */
 async function waitForPhase(harness: Harness, phase: string): Promise<{ id: string; phase: string; authorizationUrl?: string }> {
-  return await waitFor(
+  return await waitForValue(
     () => harness.registry.attemptView(SERVER_NAME),
     (view) => view.phase === phase,
     'attempt phase ' + phase,
+    { timeoutMs: WAIT_MS, intervalMs: POLL_MS, describeLast: describeValue },
   )
 }
 
@@ -511,11 +495,10 @@ describe('OAuth acceptance (real host + fake authorization server)', () => {
     expect(page.searchParams.get('response_type')).toBe('code')
     expect(page.searchParams.get('scope')).toBe('mcp')
 
-    // The redirect URI is DERIVED from the page the AS was handed; the private
-    // callback path is pinned as sha256(credentialKey), never hardcoded here.
+    // The redirect URI is DERIVED from the page the AS was handed (the private
+    // callback-path pin lives in the dedicated contract test below).
     const redirect = redirectUriOf(page.href)
     expect(redirect.origin).toBe(WEBSERVER_ORIGIN)
-    expect(redirect.pathname).toBe('/mcp/oauth/callback/' + sha256Hex(String(harness.key)))
     // The dynamic registration carried the DERIVED redirect URI (no literal path).
     expect(harness.server.state.lastRegistration?.redirect_uris).toEqual([redirect.href])
 

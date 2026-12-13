@@ -10,7 +10,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import * as entry from '../../src/index.js'
-import { readDocument } from '../../src/schema.js'
+import { Config, readDocument } from '../../src/schema.js'
+import { sleep } from '../support/wait.js'
 
 // The entry owns the bridge manager; these tests pin the WIRING (route mount,
 // auto-page suppression, volatile-update listener), so the manager's network
@@ -47,8 +48,6 @@ vi.mock('../../src/manager.js', () => ({
   },
   RuntimeActionError: class RuntimeActionError extends Error {},
 }))
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 interface BuildOptions {
   connection?: boolean
@@ -96,9 +95,19 @@ describe('plugin entry shape', () => {
     expect(entry.name).toBe('mcp-scope')
     expect(entry.inject).toEqual(['credentials', 'tools', 'workspaceRegistry', 'agents'])
     expect(typeof entry.apply).toBe('function')
-    expect(entry.Config).toBeDefined()
+    expect(entry.Config).toBe(Config)
     expect((entry as { default?: unknown }).default).toBeUndefined()
     expect(Object.keys(entry).sort()).toEqual(['Config', 'apply', 'inject', 'managedPlaneNames', 'name'])
+  })
+
+  it('re-exports the schema Config and resolves the live mcp-scope document', () => {
+    const resolved = entry.Config({} as never)
+    expect(readDocument(resolved)).toEqual({ servers: [], overrides: {}, disabled: {} })
+    // The resolved fields are references: a settings write swaps their contents
+    // in place (loader/volatile-update) instead of remounting the plugin.
+    for (const field of [resolved.servers, resolved.overrides, resolved.disabled]) {
+      expect(typeof (field as { get?: unknown }).get).toBe('function')
+    }
   })
 
   it('warns once for a raw cross-transport field and strips it from the document', async () => {
@@ -117,27 +126,18 @@ describe('plugin entry shape', () => {
     expect(warn.mock.calls.some((call) => String(call[0]).includes('url'))).toBe(true)
   })
 
-  it('Config resolves the mcp-scope document with live volatile fields', () => {
-    const resolved = entry.Config({} as never)
-    expect(readDocument(resolved)).toEqual({ servers: [], overrides: {}, disabled: {} })
-    // The resolved fields are references: a settings write swaps their contents
-    // in place (loader/volatile-update) instead of remounting the plugin.
-    expect(typeof (resolved.servers as { get?: unknown }).get).toBe('function')
-    expect(typeof (resolved.overrides as { get?: unknown }).get).toBe('function')
-    expect(typeof (resolved.disabled as { get?: unknown }).get).toBe('function')
-  })
-
   it('mounts the runtime routes and pins the entry to its custom settings page', async () => {
     const { ctx, routes, configureCalls } = build()
     const fiber = await ctx.plugin(entry)
     // The route mount and the settings child run behind nested inject
     // activations: poll for them instead of sleeping a fixed delay (which
     // flakes red under load and can pass vacuously on a fast machine).
-    for (let attempt = 0; attempt < 200 && (routes.length < 3 || configureCalls.length < 1); attempt += 1) {
+    for (let attempt = 0; attempt < 200 && (routes.length < 4 || configureCalls.length < 1); attempt += 1) {
       await sleep(5)
     }
     expect(routes.sort()).toEqual([
       '/api/mcp-scope.action',
+      '/api/mcp-scope.imports',
       '/api/mcp-scope.status',
       '/api/mcp-scope.tools',
     ])

@@ -1,4 +1,4 @@
-# Release & CI guide — dsh-chamber-mcp
+# Release & CI guide — @dsh-chamber/mcp
 
 ## CI (push / tags / PR)
 
@@ -21,15 +21,18 @@ shares its job limit across the following independent checks.
   statements, 87% for branches and 93% for functions. A complete run requires
   at least one passing test in every discovered spec or test file.
 - `npm run verify:package` runs `npm run build` (host ESM, browser bundle and
-   declarations), packs those bytes and performs the following checks.
-   - tarball asserts the required entries (`lib/index.js`, `lib/client.js`,
-     `lib/types/**`, `cordis.patch.yml`, `LICENSE`, `README.md`, `package.json`,
-     `icon.svg`)
-     and rejects `src|tests|.smoke|scripts|docs|.github` paths;
+  declarations), packs those bytes and performs the following checks.
+   - the tarball contains only the publish allowlist (`package.json`,
+     `README.md`, `LICENSE`, `cordis.patch.yml`, `icon.svg`, `lib/**`), still
+     requires the expected entries (`lib/index.js`, `lib/client.js`,
+     `lib/types/**`, etc.), checks every `lib` output maps to a `src` input,
+     and compares the packed manifest's name/version/icon with the source
+     manifest;
    - a consumer typecheck passes against the **packed** artifact for both
-     entry points (`dsh-chamber-mcp` and `dsh-chamber-mcp/client`);
-   - the built host entry imports and exports `name`/`inject`/`Config`/`apply`;
-   - the built `lib/client.js` requires only `react` / `react/jsx-runtime`
+     entry points (`@dsh-chamber/mcp` and `@dsh-chamber/mcp/client`);
+   - the **extracted** host entry (`node_modules/@dsh-chamber/mcp/lib/index.js`)
+     imports and exports `name`/`inject`/`Config`/`apply`;
+   - the extracted `lib/client.js` requires only `react` / `react/jsx-runtime`
      (client-bundle purity), and — driven through the loader wrapper in jsdom
      (`scripts/verify-client-artifact.mjs`) — registers one keyed
      `tool.call.toolview` view per discovered MCP tool, renders the running and
@@ -137,7 +140,7 @@ npm run test:smoke
 #       - Settings → MCP servers renders from the Factory settings section;
 #       - the same section is reused from the shell's Plugins page;
 #       - the settings.section.icon seat renders the plug mark in the sidebar;
-#       - Settings -> Plugins renders the package icon on the dsh-chamber-mcp
+#       - Settings -> Plugins renders the package icon on the @dsh-chamber/mcp
 #         card and bundle-detail header (36 px) in light AND dark themes, with no
 #         [data-package-meta-error] diagnostic (the plugin-row variant draws the
 #         same component at 30 px);
@@ -145,14 +148,19 @@ npm run test:smoke
 #         the detail flips to authorized, Sign out clears the grant);
 #       - coexistence with an official-plane manager server (no visual/name
 #         collision beyond the documented failed{conflict} row);
-#       - 0.2.7: Settings → MCP with an EMPTY plugin document shows the read-only
+#       - Codex / Claude Code scan-import: both sources preview (project groups,
+#         blocked/source-disabled tags), local-command risk confirmation shows
+#         the complete command, forced second scan, result page, and one
+#         revision-fenced write enabling the current workspace;
+#       - Host MCP tab (introduced in 0.2.7): Settings → MCP with an EMPTY plugin
+#         document shows the read-only
 #         `Host MCP` tab, its official-plane rows have no action controls, and the
 #         tab appears/recovers while the plugin document has zero servers;
 #         optionally exercise `?wait=25` through the chamber gateway (the proxy
 #         idle timeout is the residual risk recorded in acceptance.md).
-#     0.2.7 ships with the pass RECORDED (2026-11-29: scripted Chromium 131 over
-#     CDP against a scratch 0.2.3-alpha.2 instance running the packed 0.2.7;
-#     the raw 2026-11-29 log was later overwritten by the 0.2.8/0.3.0 run).
+#     Historical 0.2.7 run (2026-11-29: scripted Chromium 131 over CDP against a
+#     scratch 0.2.3-alpha.2 instance running the packed 0.2.7; the raw log was
+#     later overwritten by the 0.2.8/0.3.0 run).
 #     The pass (or an explicit maintainer waiver) remains required before every
 #     stable tag.
 
@@ -162,6 +170,9 @@ npm run test:smoke
 #     publication afterwards. .tmp/ is untracked AND gitignored (the local
 #     upgrade plan + R1/R2 review artifacts), so `git add -A` never sweeps
 #     scratch into the release commit.
+#     `--branch` requires a recent gh; on older gh (e.g. 2.4.0), use
+#     `gh run list --workflow <file> --limit 5` and pick the run whose
+#     headBranch/headSha matches the pushed branch/commit.
 git add -A && git commit -m "release: v<version>"
 git push origin main
 gh run list --workflow ci.yml --branch main --limit 1
@@ -172,7 +183,7 @@ gh run watch <ci-run-id> --exit-status
 #     formal tag). dry_run skips release mutation; require success and record
 #     the run id under .scratch/.
 gh workflow run release.yml --ref main -f version=<version> -f dry_run=true
-gh run list --workflow release.yml --limit 1
+gh run list --workflow release.yml --branch main --limit 1
 gh run watch <dry-run-id> --exit-status
 
 # 3d. maintenance release from a release/x.y.z branch (a patch on the last
@@ -197,7 +208,7 @@ commit whose gate was not run. Every release tag since `v0.1.1` is an
 annotated object:
 
 ```sh
-git tag -a v<version> -m "dsh-chamber-mcp v<version>"
+git tag -a v<version> -m "@dsh-chamber/mcp v<version>"
 git push origin v<version>   # triggers .github/workflows/release.yml
 ```
 
@@ -216,9 +227,13 @@ Preconditions (first release only):
   secrets are required in the current tgz-only mode).
 - **npm publishing is temporarily disabled**; releases ship the packed
   `dsh-chamber-mcp-<version>.tgz` as the GitHub Release asset, installable via
-  `dsh plugin --profile web add <asset-url>`. Re-enable npm publish later by
-  uncommenting the step in `.github/workflows/release.yml` (requires
-  `NPM_TOKEN`, `id-token: write` for provenance, and the npm name owned).
+  `dsh plugin --profile web add <asset-url>`. The package is `@dsh-chamber/mcp`,
+  but `npm pack` flattens the scope into the tarball filename, so the asset and
+  its `.sha256` sidecar keep the `dsh-chamber-mcp-` prefix. Re-enable npm
+  publish later by uncommenting the step in `.github/workflows/release.yml`
+  (requires
+  `NPM_TOKEN`, `id-token: write` for provenance, and the `@dsh-chamber` npm
+  scope plus package name owned/available).
 
 ### Changelog-first flow
 
@@ -239,7 +254,7 @@ git push origin main
 # wait for the CI run on main to finish green, then:
 gh workflow run release.yml --ref main -f version=<version> -f dry_run=true
 # wait for that dry-run run to finish green, then:
-git tag -a v<version> -m "dsh-chamber-mcp v<version>"
+git tag -a v<version> -m "@dsh-chamber/mcp v<version>"
 git push origin v<version>  # triggers .github/workflows/release.yml
 ```
 
@@ -248,20 +263,22 @@ git push origin v<version>  # triggers .github/workflows/release.yml
 `CHANGELOG.md` is the only doc the RELEASE BODY is composed from: the workflow
 reads its dated `## [<version>] - YYYY-MM-DD` section and fails without one.
 `[Unreleased]` is never part of the body — `release-notes.mjs` warns while it
-still holds entries, but composes only the dated section. README/docs DO carry a
-dated gate snapshot (spec/test counts, coverage, release evidence); the release
-commit must refresh the snapshot for the version being released when the numbers
-changed (never rewrite the historical gate-evidence paragraphs of an
-already-released version) — there is no version-agnostic guarantee. Re-run the
-pre-tag checklist after editing the changelog.
+still holds entries, but composes only the dated section. `README.md` and
+`docs/README.en.md` carry the version, install URL and migration prose; update
+both for every release. `docs/acceptance.md` carries the dated gate snapshot
+(spec/test counts, coverage, release evidence); the release commit must refresh
+that snapshot for the version being released when the numbers changed (never
+rewrite the historical gate-evidence paragraphs of an already-released version)
+— there is no version-agnostic guarantee. Re-run the pre-tag checklist after
+editing the changelog.
 
 The workflow then:
 
 1. re-runs the full gate and verifies `package.json#version === requested`;
 2. composes the release notes from the changelog section of the released
    version (`node scripts/release-notes.mjs "$PKG_VERSION"` — fails the run
-   if the section is missing or empty or undated, so a release can never ship
-   without notes);
+   if the section is missing, empty, undated, or has an invalid calendar date,
+   so a release can never ship without notes);
 3. refuses to re-publish over an existing *published* release (only stale
    drafts are deleted first — softprops would otherwise silently update the
    old release and discard the fresh body);
@@ -269,10 +286,10 @@ The workflow then:
    (the step is gated `!inputs.dry_run && github.event_name == 'push'`, with
    `tag_name: ${{ github.ref_name }}`, so a manual dispatch never mutates a
    Release) — creates the **GitHub Release** with the notes as the body and
-   `dsh-chamber-mcp-<version>.tgz` + `….tgz.sha256` attached (plus the
-   workflow artifact upload). It marks the
-   release as a **prerelease** whenever the version contains a hyphen
-   (`prerelease: contains(version, '-')`), so the `0.2.6-alpha.N` series
+   `dsh-chamber-mcp-<version>.tgz` + `….tgz.sha256`
+   attached (plus the workflow artifact upload). It marks the release as a
+   **prerelease** whenever the version contains a hyphen
+   (`prerelease: ${{ contains(env.PKG_VERSION, '-') }}`), so the `0.2.6-alpha.N` series
    publishes as GitHub prereleases and only the stable `0.2.6` becomes the
    normal Release. npm publishing is currently commented out — see the
    workflow header for the re-enable recipe.
@@ -300,8 +317,9 @@ Compatibility notes for consumers:
   REQUIRED peer now) and browser authorization additionally needs
   `authorization` + `webServer` mounted in the composition.
 - Peers (`@deepseek-ai/dsh-*`, cordis) are resolved from the dsh install's
-  fallback farm; `@deepseek-ai/schemastery` is the ONLY runtime dependency
-  installed by pnpm. REQUIRED peers on this line: `@deepseek-ai/dsh-mcp-client`
+  fallback farm; `@deepseek-ai/schemastery` and `smol-toml` are the runtime
+  dependencies declared in `dependencies` and installed by pnpm. REQUIRED peers
+  on this line: `@deepseek-ai/dsh-mcp-client`
   (optional on the old line), `@deepseek-ai/dsh-scope` (a shipped value import
   with the capture façades), `@deepseek-ai/dsh-client-ui-slots` and
   `@deepseek-ai/dsh-api-workspace-controller` (the browser half's slot /
@@ -436,5 +454,5 @@ Read the local transcripts in `.smoke/logs/{M0,M1}-raw.log` and M1's
   asset URL (profile bundles reconcile by installed state).
 - The plugin is per-instance state: uninstall guidance lives in README.
 - (When npm publishing is re-enabled: `npm unpublish` within 72 h or a fixed
-  patch release, and users simply `dsh plugin --profile web add dsh-chamber-mcp`
+  patch release, and users simply `dsh plugin --profile web add @dsh-chamber/mcp`
   again — pnpm update picks the fix.)

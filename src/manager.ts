@@ -214,6 +214,8 @@ export interface ManagerHandle {
    * untracked name yields `servers: []` (a normal view, never an error).
    */
   runtimeStatus(serverName?: string): RuntimeStatusView
+  /** Process-wide cleanup-latch names (may outlive a plugin fiber reload). */
+  cleanupLatchNames?(): readonly string[]
   /** Committed tool identity of one server, capped for the wire. */
   toolList(serverName: string): ToolListView | undefined
   /** Manual reconnect: clears the manual-stop latch and mounts a fresh instance. */
@@ -3256,6 +3258,10 @@ export function createManager(options: ManagerOptions): ManagerHandle {
 
     runtimeStatus(serverName?: string): RuntimeStatusView {
       return runtimeStatus(serverName)
+    },
+
+    cleanupLatchNames(): readonly string[] {
+      return [...PROCESS_CLEANUP.keys()]
     },
 
     waitForChange(signal: AbortSignal, timeoutMs: number): Promise<void> {

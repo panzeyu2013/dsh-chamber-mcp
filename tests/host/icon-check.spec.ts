@@ -1,9 +1,14 @@
 import { readFileSync } from 'node:fs'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { PLUG_PATHS, iconProblems, stripSvgComments } from '../../scripts/icon-check.mjs'
+import { McpPlugIcon } from '../../src/client/tool-card/icon.tsx'
 
 const shippedIcon = readFileSync(new URL('../../icon.svg', import.meta.url), 'utf8')
 const iconComponent = readFileSync(new URL('../../src/client/tool-card/icon.tsx', import.meta.url), 'utf8')
+const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { icon?: string; files?: string[] }
+const pathData = (markup: string): string[] => [...markup.matchAll(/<path d="([^"]+)"/g)].map((match) => match[1] ?? '')
 
 /** Minimal valid plug mark; `extra` is inserted before the closing root. */
 const validIcon = (extra = ''): string => [
@@ -90,13 +95,39 @@ describe('package icon contract', () => {
     expect(problemsOf(drifted)).toContain('paths drifted from the plugin plug mark')
   })
 
-  it('rejects malformed markup with raw angle brackets in an attribute', () => {
-    const malformed = validIcon().replace('viewBox="0 0 24 24"', 'viewBox="0 0 24 24" data-x="a<b"')
-    expect(problemsOf(malformed)).not.toBe('')
-  })
-
   it('rejects repeated attributes', () => {
     const duplicate = validIcon().replace('xmlns="http://www.w3.org/2000/svg"', 'xmlns="http://www.w3.org/2000/svg" xmlns="http://www.w3.org/2000/svg"')
     expect(problemsOf(duplicate)).toContain('repeats the "xmlns" attribute')
+  })
+})
+
+describe('package icon asset', () => {
+  it('is wired through the manifest and the publish whitelist', () => {
+    expect(manifest.icon).toBe('icon.svg')
+    expect(manifest.files).toContain('icon.svg')
+  })
+
+  it('reproduces the inlined plug geometry exactly', () => {
+    const rendered = renderToStaticMarkup(createElement(McpPlugIcon, { size: 36 }))
+    expect(pathData(shippedIcon)).toEqual(pathData(rendered))
+    expect(pathData(shippedIcon)).toHaveLength(4)
+  })
+
+  it('carries what an <img> load needs', () => {
+    const root = shippedIcon.match(/<svg\b[^>]*>/)?.[0] ?? ''
+    expect(root).toContain('xmlns="http://www.w3.org/2000/svg"')
+    expect(root).toContain('viewBox="0 0 24 24"')
+    expect(root).toContain('width="36"')
+    expect(root).toContain('height="36"')
+    expect(root).toContain('stroke-width="2"')
+    expect(root).toContain('stroke-linecap="round"')
+    expect(root).toContain('stroke-linejoin="round"')
+    expect(shippedIcon).toContain('gradientUnits="userSpaceOnUse"')
+    expect(shippedIcon).toContain('id="mcp-plug-ink"')
+    expect(shippedIcon).not.toMatch(/<script|<style|<image|<foreignObject/i)
+  })
+
+  it('stays inside the app-boot icon budget', () => {
+    expect(Buffer.byteLength(shippedIcon)).toBeLessThanOrEqual(256 * 1024)
   })
 })

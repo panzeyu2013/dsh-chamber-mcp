@@ -13,6 +13,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
+## [0.3.1] - 2026-12-15
+
+**Codex / Claude Code scan import, plus a BREAKING package rename.** This release adds a
+read-only host scan for the two user-level MCP configuration files and an import
+dialog in the Settings header. It also renames the npm package from
+`dsh-chamber-mcp` to `@dsh-chamber/mcp`; the loader entry id stays `mcp-scope`,
+and existing profiles need the one-line profile-patch migration below. The
+plugin document, default-OFF workspace gate and existing paste import keep
+their existing semantics.
+
+### Added
+
+- Import MCP servers from Codex `config.toml` and Claude Code `.claude.json`
+  through the read-only host route `GET /api/mcp-scope.imports`. The preview
+  lists both sources with project groups, source-disabled and blocked reasons
+  and exact-name exclusivity; local commands require complete risk confirmation,
+  and confirmation forces a second id+digest scan before one revision-fenced
+  write. Imported rows are added without overwriting existing rows and are
+  enabled in every currently registered workspace (including 0-session
+  workspaces), while other rows/overrides/disabled are preserved; future
+  workspaces stay off and workspace-less sessions stay invisible.
+- Shared browser-safe import DTO/rules, fixed blocked/skip/error tables and a
+  host runtime-dependency gate for the scan route.
+
+### Changed
+
+- **BREAKING: package renamed to `@dsh-chamber/mcp`.** The GitHub Release asset
+  keeps npm's flattened filename `dsh-chamber-mcp-0.3.1.tgz` (same flattened
+  filename pattern as prior releases; use the v0.3.1 release-asset URL once
+  published). Uninstall now uses
+  `dsh plugin --profile web remove @dsh-chamber/mcp` instead of
+  `dsh plugin --profile web remove dsh-chamber-mcp`. A local source build keeps
+  producing `.smoke/dsh-chamber-mcp-0.3.1.tgz` via `npm run pack:tgz`.
+- **Migrate existing profile patches.** In
+  `$DSH_HOME/profiles/<profile>/cordis.patch.yml`, change the `name` of the
+  `id: mcp-scope` row from `dsh-chamber-mcp` to the quoted `'@dsh-chamber/mcp'`
+  (YAML requires quotes for a leading `@`), or delete the row's `name` key and
+  keep `id` plus `config`. Remove the old `dsh-chamber-mcp` package from the
+  same profile before installing the new one. A row still naming
+  `dsh-chamber-mcp` is skipped by the loader as a name mismatch (the default
+  `dsh web` output does not surface that diagnostic), so its existing
+  `servers`/`overrides` do not take effect even though the data stays in the
+  file. Fix that row before saving through Settings; the empty document is not
+  a merge of the skipped row.
+- `smol-toml` is now a production dependency (used by the host-side Codex TOML
+  scanner and the browser paste import); dependency policy and lockfile were
+  updated accordingly.
+
+### Fixed
+
+- Malformed hand-edited server rows no longer break credential bookkeeping or
+  import writes, and the import route rejects malformed request bodies, URLs and
+  importer results with fixed wire errors.
+
 ## [0.3.0] - 2026-12-12
 
 **Compatibility change.** This release targets dsh `0.3.0-alpha.1` and

@@ -37,7 +37,8 @@ function hostRow(t: SectionT, row: HostServerView, nameConflict: boolean): React
   if (row.attempts !== undefined) meta.push(t('host.attempts', { count: row.attempts }))
   return (
     <li key={row.name} className={styles.serverRow} data-host-server={row.name}>
-      <div className={styles.serverRowTop}>
+      <div className={styles.hostRowBody}>
+        <div className={styles.serverRowTop}>
         <span className={styles.serverRowName}>{row.name}</span>
         <span className={styles.serverRowTags}>
           <span className={styles.tag}>{t('host.globalTag')}</span>
@@ -49,12 +50,13 @@ function hostRow(t: SectionT, row: HostServerView, nameConflict: boolean): React
             {t('host.toolCount', { count: row.toolCount })}
           </span>
         )}
-      </div>
-      <div className={styles.serverRowMeta}>
-        <StatusBadge tone={statusToneOf(row.phase)} label={statusLabel} />
-        {meta.map((item, index) => (
-          <span key={index}>{item}</span>
-        ))}
+        </div>
+        <div className={styles.serverRowMeta}>
+          <StatusBadge tone={statusToneOf(row.phase)} label={statusLabel} />
+          {meta.map((item, index) => (
+            <span key={index}>{item}</span>
+          ))}
+        </div>
       </div>
     </li>
   )

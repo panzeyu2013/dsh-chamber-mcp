@@ -134,7 +134,7 @@ export class FakeInstance implements McpServerInstance {
 }
 
 /** Authorization verb of the fake host: owner double supplied by the test. */
-export type FakeAuthorizationFactory = (
+type FakeAuthorizationFactory = (
   config: StreamableHttpConfig & { oauth: McpOAuthConfig },
   changed: () => void,
 ) => McpOAuthAuthorization

@@ -1,5 +1,5 @@
 /**
- * dsh-chamber-mcp — host half plugin entry (also the package main).
+ * @dsh-chamber/mcp — host half plugin entry (also the package main).
  *
  * Manages MCP servers per workspace: the plugin's own Loader-entry Config is
  * the `mcp-scope` document — servers (stdio / streamable-http), per-workspace
@@ -23,6 +23,7 @@
  */
 
 import { Context } from '@deepseek-ai/cordis'
+import { createHostEnvironmentReader, createHostImporter, nodeImportIo, type HostImportIo } from './import-host.js'
 import { createManager, type ManagerHandle } from './manager.js'
 import { registerMcpScopeRoutes } from './routes.js'
 import { Config, fieldValue, readDocument, type McpScopeConfig } from './schema.js'
@@ -98,6 +99,19 @@ export function managedPlaneNames(ctx: Context): readonly string[] {
 }
 
 
+
+/**
+ * Host I/O ports of the import scanner: Node fs/home plus the process-layer
+ * launch environment (missing service or access failure falls back to
+ * process.env; nothing reads .env layers).
+ */
+function createHostImportIo(ctx: Context): HostImportIo {
+  const env = createHostEnvironmentReader(
+    () => ctx.get('launchEnvironment'),
+    (name) => process.env[name],
+  )
+  return { ...nodeImportIo, env }
+}
 
 /**
  * Apply the host half. Fast-returning: wires the config references, the bridge
@@ -181,9 +195,31 @@ export async function apply(ctx: Context, config: McpScopeConfig): Promise<void>
     ctx.logger.warn('mcp-scope: the OAuth availability probe failed: ' + safeErrorText(error))
   }
 
-  // Runtime status/actions ride the Connection carrier when one exists (web
-  // deployments); headless hosts simply never mount the routes.
-  registerMcpScopeRoutes(ctx, manager, ctx.logger)
+  // The import scanner is the ONE singleton importer created in this apply
+  // closure (one random HMAC key per plugin activation). Its ports are read-only:
+  // live document rows, official manager names, manager runtime status row names
+  // (tracked/orphan) plus process-wide cleanupLatchNames(), the workspace
+  // registry and host I/O.
+  const importIo = createHostImportIo(ctx)
+  const managedNames = (): readonly string[] => managedPlaneNames(ctx)
+  const reservedRuntimeNames = (): readonly string[] => {
+    const names = new Set<string>(manager.runtimeStatus().servers.map((server) => server.name))
+    for (const name of manager.cleanupLatchNames?.() ?? []) names.add(name)
+    return [...names]
+  }
+  const importHost = createHostImporter({
+    ...importIo,
+    workspaceRegistry: ctx.workspaceRegistry,
+    getDoc,
+    managedNames,
+    reservedRuntimeNames,
+    logger: ctx.logger,
+  })
+
+  // Runtime status/actions and the read-only import scan ride the Connection
+  // carrier when one exists (web deployments); headless hosts simply never mount
+  // the routes.
+  registerMcpScopeRoutes(ctx, manager, ctx.logger, { importHost })
 
   // The loader applies an entry's Config by CREATING its fiber, and
   // `loader/volatile-update` is emitted only for an in-place volatile commit —

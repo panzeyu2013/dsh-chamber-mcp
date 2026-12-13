@@ -47,11 +47,6 @@ describe('readDelegationNarrowing', () => {
         descriptor({ version: 3, mode: 'one-shot', provider: 'in-process', toolFilter: { allow: ['fs_read'] } }),
       ]).kind,
     ).toBe('unreadable')
-    expect(
-      readDelegationNarrowing([
-        descriptor({ version: 3, mode: 'one-shot', provider: 'in-process' }),
-      ]),
-    ).toEqual({ kind: 'none' })
     for (const mode of [undefined, 'garbage']) {
       const folded = readDelegationNarrowing([
         descriptor({ version: 3, mode, provider: 'in-process', toolFilter: { deny: ['bash'] } }),

@@ -16,6 +16,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type Ref,
 } from 'react'
 import { cx, styles } from '../styles.js'
 
@@ -30,6 +31,41 @@ export interface SwitchControlProps {
   ariaLabelledBy?: string
   ariaDescribedBy?: string
   onChange(next: boolean): void
+}
+
+/* ---------------------------------------------------------------- checkbox */
+
+export interface CheckboxControlProps {
+  id?: string
+  checked: boolean
+  disabled?: boolean
+  label: ReactNode
+  describedBy?: string
+  inputRef?: Ref<HTMLInputElement>
+  onChange(next: boolean): void
+}
+
+/** A labelled native checkbox over the local token classes (no external UI kit). */
+export function CheckboxControl(props: CheckboxControlProps): JSX.Element {
+  const generated = useId()
+  const id = props.id ?? 'mcp-scope-checkbox' + generated
+  return (
+    <div className={styles.checkboxRow}>
+      <input
+        ref={props.inputRef}
+        id={id}
+        type="checkbox"
+        className={styles.checkboxInput}
+        checked={props.checked}
+        disabled={props.disabled}
+        aria-describedby={props.describedBy}
+        onChange={(event) => props.onChange(event.target.checked)}
+      />
+      <label htmlFor={id} className={styles.checkboxLabel}>
+        {props.label}
+      </label>
+    </div>
+  )
 }
 
 /**

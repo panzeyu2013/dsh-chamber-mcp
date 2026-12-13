@@ -1,4 +1,4 @@
-# dsh-chamber-mcp — design
+# @dsh-chamber/mcp — design
 
 Architecture, contracts and deliberate deviations for the plugin. Compile and
 verification target: the pinned `@deepseek-ai/*` devDependency generation, dsh
@@ -19,13 +19,13 @@ user-facing copy collected in `docs/acceptance.md`.
 
 ## 1. Deliverable (package layout)
 
-Single npm package **`dsh-chamber-mcp`** — dual-face + bundle (one loader row):
+Single npm package **`@dsh-chamber/mcp`** — dual-face + bundle (one loader row):
 
 ```
 package.json           main lib/index.js; exports: "." | "./client" | "./cordis.patch.yml" | "./package.json"
                        "dsh": { "bundle": { "patch": "./cordis.patch.yml" },
                                  "client": { "inject": [...], "platform": "web" } }
-cordis.patch.yml       - insert: - id: mcp-scope, name: dsh-chamber-mcp
+cordis.patch.yml       - insert: - id: mcp-scope, name: '@dsh-chamber/mcp'
 icon.svg               package artwork: manifest "icon" -> app-boot iconOf() ->
                        data-URL <img> in the Plugins page (relative path inside
                        the package, SVG/PNG/JPEG/WebP, <= 256 KiB; see §9.5)
@@ -36,25 +36,33 @@ src/{manager,server-fiber,facade,host-config,upstream,oauth-authorization}.ts
                        façades, document adapter and OAuth registry
 src/{agents,delegation,workspace,routes,schema}.ts  per-agent applier, delegation
                        narrowing, workspace cwd matching, runtime routes, Config
+src/import-host.ts     HOST-ONLY read-only Codex/Claude user-config importer:
+                       two user-level files, allowlisted fields, blocked/digest
+                       rules, singleton HMAC importer, injectable ports
 src/client/…           BROWSER half: settings section UI, its official sidebar-icon
                        seat and the MCP transcript lane (src/client/tool-card/),
                        compiled to lib/client.js
 src/shared/…           pure types + constants shared by both halves — `model.ts`,
                        `defaults.ts`, `wire.ts` (frozen host↔browser contract),
-                       `oauth.ts`; the client imports these at RUNTIME (plain
-                       values and helpers, no Node built-ins) and never a
-                       host-only module
+                       `import-rules.ts` (browser-safe import predicates shared by
+                       host scan, controller and runtime), `oauth.ts`; the client
+                       imports these at RUNTIME (plain values and helpers, no Node
+                       built-ins) and never a host-only module
 lib/index.js           host ESM (tsc emit)          lib/types/**  declarations
 lib/client.js          browser bundle (esbuild CJS + __ModuleLoader__.load wrapper)
 ```
+
+`smol-toml` is a production dependency: the host tsc build emits it un-bundled
+(the browser bundle also bundles it), so the host runtime and browser parser
+share one declared dependency.
 
 Install (documented): `dsh plugin --profile web add <release-asset URL | local .tgz>`
 (the bare npm name works only once npm publishing is re-enabled) → bundle appended
 to `dsh.profile.bundles`, row inserted by patch, restart instance. Chamber: zero
 code/seed involvement; the section is served through the ordinary `settings.section`
-slot (in-GUI click-through still unverified — see `docs/acceptance.md`
-§Known limitations).
-Uninstall: `dsh plugin --profile web remove dsh-chamber-mcp` + restart stops the
+slot (scripted Chromium passes are recorded in `docs/acceptance.md` §Gate
+evidence).
+Uninstall: `dsh plugin --profile web remove @dsh-chamber/mcp` + restart stops the
 servers and drops the section; leftovers (the `mcp-scope` row in the profile
 patch and orphaned credential refs) are removed by hand.
 
@@ -141,8 +149,15 @@ brace-delimited dollar expression in command/args/cwd/url is a configuration
 error — `validateDoc` reports it before the write and `host.validate` refuses it
 at mount (the mounted host's own schema is the mount-time authority).
 
+**Read-only Codex / Claude import (additive).** The host scanner (§4, §5(d))
+reads only the two user-level files described there and never reads or writes
+env/headers/tokens/OAuth/tool-policy fields; its allowlist and blocked rules are
+separate from the paste editor's tolerant parser (§6). Imported rows are written
+by the browser controller through the same settings write pipeline as Add/Edit,
+never by the host importer.
+
 **Hand-editing contract (0.1.7).** The document IS the profile-patch row
-`{ id: mcp-scope, name: dsh-chamber-mcp, config: … }` in
+`{ id: mcp-scope, name: '@dsh-chamber/mcp', config: … }` in
 `profiles/<profile>/cordis.patch.yml`. There is no watcher: the row is read and
 validated when the Loader creates the entry (boot, profile reload, HMR), and UI
 writes are the LIVE path — they commit volatile fields into the running fiber in
@@ -156,7 +171,16 @@ throw. A foreign or duplicate OAuth credential key is different: it is not a
 document error, so the row stays editable, but the host refuses to serve it
 (mount/probe/reconcile `failed{config}`, OAuth actions `config`). UI writes are
 leaf-level YAML diffs, so comments, anchors and formatting survive on untouched
-nodes.
+nodes. **Rename migration (0.3.1).** Rows written by older releases carry
+`name: dsh-chamber-mcp`. Unless that row's `name` is changed to the quoted
+`'@dsh-chamber/mcp'` — or the `name` key is deleted while keeping `id` and
+`config` — the loader compares the patch row's `name` with the inserted entry's
+module name and skips the whole row as a `name mismatch` before any config is
+read (the default `dsh web` output does not surface that diagnostic). The old
+`servers`/`overrides` data stays in the file but does not take effect (the
+settings section shows an empty document); there is no automatic migration.
+Fix the row before saving through Settings, and do not rely on a UI save to
+recover the skipped data.
 
 ## 4. Host behavior
 
@@ -200,12 +224,43 @@ nodes.
   effects live on the seat fiber, while the mounted instance keeps the grant
   read/refresh/CAS/redaction and retries itself on
   `credentials/record-updated`. The plugin keeps no grant listener.
-- **Status + actions.** Three JSON routes on the Connection carrier
-  (`/api/mcp-scope.status|action|tools`, §(d)) project the upstream
+- **Status + actions.** Four JSON routes on the Connection carrier
+  (`/api/mcp-scope.status|action|tools|imports`, §(d)) project the upstream
   `McpConnectionStatus` onto the frozen wire vocabulary: nine phases, fixed
   error codes, the token-free authorization attempt view, tool-list mode
   `definitions|catalog`, and seven actions. Upstream diagnostic text and
   credential material never cross the wire.
+- **Read-only import scan.** `GET /api/mcp-scope.imports` (same carrier and
+  read-only semantics) scans exactly two user-level files — Codex
+  `${CODEX_HOME:-~/.codex}/config.toml` (blank env var = unset; relative paths
+  resolved from the host cwd) and Claude Code
+  `${CLAUDE_CONFIG_DIR:-~}/.claude.json` (user scope + each
+  `projects.<dir>.mcpServers` + `disabledMcpServers`). It never reads repo
+  `.mcp.json`/`.codex/config.toml`, no other source; environment comes from
+  the launcher's process layer when present (only service absence/throw falls
+  back to `process.env`; never `.env`). Missing files are `missing`; I/O
+  errors are `unreadable/access`; parse errors are `unreadable/syntax` (parser
+  text discarded because it can quote the file); >4 MiB files are
+  `unreadable/limit`. It returns fixed source kinds/order (Codex then Claude),
+  sanitized bounded `path`, and per-item `id` (36-char `imp_` + 128-bit hash),
+  HMAC-SHA256 `digest` (one importer/key per plugin `apply` lifetime), bounded
+  display `name`/`project`, `disabled`, optional `blocked`, and optional
+  allowlisted final-write `definition` (stdio command/args/cwd or http(s) URL).
+  It reads only name/type/environment_id/command/args/cwd/url plus source
+  disable markers (Codex `enabled`, Claude `disabledMcpServers`) and Claude
+  project scope markers (`projects.<dir>`) and never imports
+  env/headers/tokens/OAuth/tool policies; no warnings/draft codes. It never
+  writes documents/credentials, never calls manager actions or starts a server.
+  Route errors are fixed `bad-request` 400, `too-many` 413, `unavailable` 503,
+  `internal` 500 (never 404; the browser's scan call maps an old-host/
+  envelope-less 404 to fixed `unavailable` without poisoning the status/action/
+  tools base). Route options inject only the singleton `importHost` created in
+  the plugin apply closure; that importer holds read-only `getDoc`, full
+  `managedPlaneNames`, `reservedRuntimeNames` (manager `runtimeStatus().servers`
+  plus process-wide `cleanupLatchNames()`), `workspaceRegistry` and host I/O.
+  Registry/getDoc/reserved-name failures are `unavailable`, official-manager
+  name reads fail open and are backed by the mount conflict guard. See §5(d)
+  for the frozen DTO, blocked table, caps and security rules.
 - **Credentials.** The seat's credentials façade wraps the REAL provider
   (captured by constructor injection, never `this.ctx.get('credentials')` which
   would recurse) and re-resolves on every attempt, rejecting CR/LF/NUL values
@@ -301,7 +356,7 @@ breaking a child's creation.
   `mcp:<serverName>` prompt section (that server's `initialize` instructions,
   attributed and capped by upstream at `maxInstructionBytes`, default 32 KiB,
   `interpolate:false`) and the captured `mcpResources` provider into each
-  agent scope. See README §"What the model sees".
+  agent scope. See README.en.md §"What one session receives".
 
 ## 5. Host half — upstream contracts, mounting and deviations
 
@@ -322,10 +377,11 @@ breaking a child's creation.
 | `src/agents.ts` | the ONLY per-agent fan-out owner: tool registrations, per-epoch section/resource replay, loaded-tool bookkeeping/admission, delegation narrowing, revoke-on-gate-flip |
 | `src/delegation.ts` | subagent `toolFilter` descriptor narrowing (folded from the child's OWN event window) |
 | `src/workspace.ts` | canonical-cwd → workspace-id helper |
+| `src/import-host.ts` | host-only read-only Codex/Claude scanner + singleton HMAC importer: two user-level files, agent-agnostic ports (fs/env/home/workspace/name reads), blocked/digest rules, no writes/connections; shared browser-safe predicates come from `src/shared/import-rules.ts` |
 | `src/schema.ts` | the entry's `Config` (schemastery, every field `.volatile()`; upstream-named knobs, the OAuth block, legacy read-compat fields) + `readDocument` |
-| `src/routes.ts` | three runtime routes on the Connection carrier: `status` / `action` / `tools` (fixed host codes only; §(d)) |
-| `src/shared/{model,defaults,wire,oauth}.ts` | pure shared model: canonical document + `validateDoc`, the ONE defaults table / field vocabulary / normalizer, the frozen host↔browser wire contract (zero imports), and the browser-safe OAuth vocabulary |
-| `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.3.0 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture and the section harnesses |
+| `src/routes.ts` | four runtime routes on the Connection carrier: `status` / `action` / `tools` / read-only import `imports` (fixed host codes only; §(d)) |
+| `src/shared/{model,defaults,wire,import-rules,oauth}.ts` | pure shared model: canonical document + `validateDoc`, the ONE defaults table / field vocabulary / normalizer, the frozen host↔browser wire contract (zero imports), the browser-safe import predicate/validation layer (zero Node/third-party runtime imports; host scan + controller + runtime consumers, paste excluded), and the browser-safe OAuth vocabulary |
+| `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture,runtime-fixtures,settings-scope,setup,wait}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.3.0 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture, shared client runtime fixtures, the in-memory settings-scope double (`FakeScope`), per-test setup and polling/wait helpers, and the section harnesses |
 | `tests/fixture/{mcp-fixture-server.mjs,oauth-auth-server.mjs}` | spawnable real MCP stdio fixture (add/greet/fail/image/crash/admin.reset/dyn_add/env_probe; instructions, one resource and one URI TEMPLATE; the unused oversized/no-resources experiment switches were removed) and the in-process fake OAuth authorization server |
 | `tests/tools.spec.ts`, `tests/host/*.spec.ts`, `tests/delegation.spec.ts` | host, capture, scope and delegation suites |
 
@@ -472,9 +528,10 @@ ctx.tools.get('mcp__files__read_file')         // ALWAYS undefined (global never
   in-process real Streamable HTTP fixture (`tests/support/http-fixture.ts`).
 - **OAuth** (`tests/host/oauth-authorization.spec.ts`,
   `tests/host/oauth-acceptance.spec.ts`): credential keys, wire mapping, owner,
-  registry, manager integration and routes; the acceptance suite drives the
-  REAL official browser flow against `tests/fixture/oauth-auth-server.mjs` (the
-  in-process fake authorization server) through the seat's private host.
+  registry and manager integration; the route matrix is in
+  `tests/host/routes.spec.ts`; the acceptance suite drives the REAL official
+  browser flow against `tests/fixture/oauth-auth-server.mjs` (the in-process
+  fake authorization server) through the seat's private host.
 - **Config/settings** (`tests/host/settings.spec.ts`, `index.spec.ts`):
   `Config` resolves from the legacy `mcp-scope:` section shape, volatile fields
   are live references, malformed input is refused, the entry id is pinned, and
@@ -632,13 +689,13 @@ behaviour-change ledger and the deferred register.
   acceptance specs.
 - OAuth's real browser flow cannot be scripted in jsdom: the acceptance suite
   drives the official flow against an in-process fake authorization server, and
-  the actual popup/browser callback is a manual/live check (same class as the
-  unscripted UI click-through, `docs/acceptance.md` §Known limitations).
+  the actual popup/browser callback is covered by the recorded scripted Chromium
+  harness (see `docs/acceptance.md` §Gate evidence), not by jsdom.
 
 ### (d) 0.0.3 — runtime status, manual control, timeouts (wire v2 at 0.2.6)
 
 - **Carrier choice.** The status/actions ride `ctx.connection.fetch.register`
-  (`/api/mcp-scope.status|action|tools`), the same seam the official
+  (`/api/mcp-scope.status|action|tools|imports`), the same seam the official
   `/api/present.host` (`dsh-client-ui-deliverables`) and `/api/session.export`
   (`dsh-session-log-export`) routes use, registered through a nested
   `ctx.inject(['connection'], …)` so a headless host never mounts them. A custom
@@ -647,7 +704,8 @@ behaviour-change ledger and the deferred register.
   no in-tree usage. Riding `/api` also means the chamber gateway's reverse
   proxy, Host/Origin fence and browser auth apply unchanged.
 - **Frozen wire vocabulary** (`src/shared/wire.ts`, zero imports; the browser
-  re-exports it): three routes; `v: 1`; nine phases (`connected`,
+  re-exports it): four routes (status/action/tools + the additive read-only
+  imports route); `v: 1`; nine phases (`connected`,
   `connecting`, `reconnecting`, `waiting-credentials`,
   `waiting-authorization`, `failed`, `stopped`, `disabled`, `unknown`);
   fourteen fixed `error.code` values (`gave-up`, `reconnect-disabled`,
@@ -677,6 +735,62 @@ behaviour-change ledger and the deferred register.
   `***`-redaction approach was removed: remote bodies (which the SDK embeds in
   errors) can echo a credential in an encoding the substring pass cannot catch,
   and "no secret in any response" is only enforceable by never sending the text.
+- **Additive read-only import contract (`GET /api/mcp-scope.imports`).** The
+  fourth route is read-only and mounts on the same carrier (no carrier → not
+  mounted; no-store; fixed envelope; never throws). Query/path/body inputs are
+  rejected with `bad-request` 400; no client-controlled paths or env names are
+  accepted. Success payload is
+  `{ ok:true, value:{ v:1, workspaceIds, sources } }` with sources in Codex →
+  Claude order. `workspaceIds` is the complete deduplicated
+  `workspaceRegistry.list()` snapshot (including 0-session workspaces); a
+  registry/getDoc/reservedRuntimeNames read failure is `unavailable` 503, while
+  a legitimate empty array is `[]`. Response shape/size caps are `too-many`
+  413; internal structural failures `internal` 500; route statuses are asserted
+  in `import-route.spec.ts` (the four-route registration is also covered in
+  `routes.spec.ts`) and never 404 (so the browser's scan call can degrade an
+  old-host 404 to fixed `unavailable` without killing the cached base for the
+  other three routes).
+  **DTO/limits.** `ImportSourceView` is `missing`, `unreadable` with
+  `access|syntax|limit`, or `read` with `servers: ImportItemView[]`.
+  `ImportItemView` = `{ id, digest, name, project?, disabled, blocked?, definition? }`;
+  blocked items carry no definition; `name`/`project` are sanitized code-point-
+  safe display strings (≤128/≤512 UTF-8 bytes, ellipsis counted) and `id` is a
+  fixed 36-char bounded hash (raw source name/project/id values never ride the
+  wire; the bounded allowlisted definition/workspaceIds exception is described
+  above); `digest` is HMAC-SHA256 over canonical `[id, definition, disabled,
+  blocked]` with a random 32 B key held by the single importer created in
+  `apply` (stable across scans and route re-registration of that injected
+  importer; a rebuilt importer invalidates old picks).
+  `ImportDefinitionView` is stdio `{ transport:'stdio', command, args?, cwd? }` or
+  `{ transport:'streamable-http', url }` with final normalized values (trimmed
+  non-empty command/url; Codex cwd trimmed, Claude project-local cwd = project
+  verbatim; empty cwd/args omitted). Frozen caps: file 4 MiB; name 32 ASCII;
+  path/project 512 B; command/cwd/url/arg 4096 B; args 128; definition canonical
+  16 KiB; item canonical 20 KiB; detail 128 B; 128 items/source, 256 total;
+  response 8 MiB; workspaceIds 1024 × 256 B; scan budget 15 000 ms. Over-limit
+  definitions are blocked `limit`, never truncated; source path is display-only
+  bounded/truncated. `ImportErrorCode` is `bad-request|unavailable|too-many|internal`;
+  `ImportSkipCode` is `gone|changed|blocked|name-taken|invalid|duplicate`;
+  `ImportBlockKind` is `app-entry|template|directory|credential|transport|environment|entry|name-invalid|reserved|name-taken|limit`;
+  `detail` is a closed bounded vocabulary (fixed field names including
+  command/url/args/arg/cwd/type/environment_id/enabled/project/definition/item,
+  safe environment id ≤64 B, or bounded holder display) and never contains raw
+  commands/URLs/file text/env/header/secret/parser/OS text (canary-tested).
+  **Blocked priority (first match):** source read states; `entry` structural/
+  field-type/command+url; `transport`; `entry` missing-field/args/URL/project;
+  `app-entry`; `environment`; `template`; `credential`; `name-invalid`/
+  `reserved`/`name-taken`; `directory`; `limit`. Rules are upstream-rc1 based
+  with deliberate stricter choices (Codex explicit type compatibility,
+  command+url rejection, URL query/userinfo/fragment/control/inline-credential
+  rejection, `${...}` templates, args whitespace/empty, exact-only names,
+  complex-combination priority deviations) recorded in §8 and acceptance.
+  **No write/connection on scan.** The host reads files only; the browser
+  `ScanResult` never exposes raw host text (`ok:true,value` or `ok:false,code`).
+  The result/controller contract is `ImportServerInput = { id, name, definition }`
+  with `ImportResultView` discriminated on `imported|skipped` (skipped requires
+  `ImportSkipCode`; imported carries no code) and `ImportSaveOutcome` (atomic
+  `ok:true { results, enabledWorkspaces }` or top-level `ok:false reason` with
+  optional `uncertain`); there is no per-item failed state.
 - **Seven actions** (POST `/api/mcp-scope.action`). Six are serialized on the
   target server's scheduler lane (settings changes are coalesced intents on that lane):
   `connect` (clears the manual-stop latch),
@@ -713,17 +827,32 @@ behaviour-change ledger and the deferred register.
 - **Prototype-safe sparse maps.** `pruneDisabled`/`renameDisabledKey` build
   their results with `Object.fromEntries`, so a literal `__proto__` key stays
   an own entry instead of mutating the prototype.
-- **Test coverage.** `tests/host/routes.spec.ts` (three-route envelope, status
+- **Test coverage.** `tests/host/routes.spec.ts` (four-route envelope, status
   codes, action union, no-store/no-token rules, 409 mapping),
   `tests/host/status-mapping.spec.ts` (every `McpConnectionStatus` row, filter
-  byte-identity, catalog mode, unclosed-generation guard),
+  byte-identity, catalog mode, unclosed-generation guard, and the official-plane
+  fleet projection: unavailable/degraded reads, structural read, entry
+  validation, cap and wire canary),
   `tests/host/upstream-lifecycle.spec.ts` (manual-stop latch, mount/unmount,
-  cleanup guard rows), `tests/host/oauth-authorization.spec.ts` (routes +
-  owner/registry) and the browser store's `tests/client/runtime.spec.ts`.
+  cleanup guard rows), `tests/host/oauth-authorization.spec.ts` (credential
+  keys, wire mapping, owner/registry and manager integration),
+  `tests/host/import-route.spec.ts` (scan rules/blocked
+  table/canary, route status/DTO/importer lifecycle, real-manager
+  reconcile→seat/applier capture publication, import helper/env-reader
+  coverage) / `import-gate.spec.ts` (runtime dependency gate),
+  `tests/client/{import,controller,runtime}.spec.ts` /
+  `import-dialog.spec.tsx`, and `tests/acceptance/import.acceptance.spec.tsx` /
+  `tests/acceptance/import-rules.spec.ts` (black-box route/controller/dialog
+  suites plus real applier/ToolRuntime checks for live-session/all-workspace/
+  future-workspace/removed-root and manager-action/credential zero-write
+  assertions, shared rules and paste regression; the dialog uses the in-memory
+  `FakeScope` from `tests/support/settings-scope.ts`, the real-applier test
+  applies controller overrides directly, and real manager reconcile is covered
+  in import-route).
 
 ### (e) Deployment base path (browser half)
 
-The three runtime routes are same-origin in a plain `dsh web` document, and the
+The four runtime routes are same-origin in a plain `dsh web` document, and the
 store used root-relative paths on that assumption. The chamber desktop breaks
 it: the shell serves the UI document from its own origin while the dsh server
 listens on another port and is reachable only through the per-instance proxy
@@ -941,7 +1070,7 @@ and the transcript/notice lanes.
 - `agents.ts` (+ `delegation.ts`) — the ONLY per-agent fan-out: tool
   registrations, per-epoch context replay, on-demand loaded-tool bookkeeping/
   admission, delegation narrowing, revoke-on-gate-flip.
-- `routes.ts` + `shared/wire.ts` — the frozen status/action/tools contract.
+- `routes.ts` + `shared/wire.ts` — the frozen status/action/tools/imports contract.
 - `index.ts` — activation: instance reservation, manager creation, boot
   diagnostics, route mount, initial reconcile, live-config listener and
   settings auto-page suppression.
@@ -1525,14 +1654,31 @@ when it settles.
   are persistent inline notices with Retry and a dismiss action; no failure
   auto-retires. The editor's submitted validation lists every problem and
   focuses the first invalid field instead of disabling Save silently.
-- The import dialog parses pasted data in the browser. Standalone JSON
-  retains its write-only credential inputs. Codex TOML and Claude Code files
-  containing projects use a narrower allowlist for the command, arguments,
-  directory, URL and availability flag. Authentication, environment and
-  tool-policy fields are omitted with warnings. Paths distinguish project
-  entries and supply the stdio working directory. Selection fills the draft
-  without creating a workspace override. Closing clears the pasted source and
-  invalidates pending clipboard reads.
+- **Two import entry points.** The editor's paste dialog (above) is unchanged
+  and parses pasted data in the browser: standalone JSON retains write-only
+  credential inputs; Codex TOML and Claude Code project pastes keep their
+  narrower allowlist, warnings for omitted auth/env/tool-policy fields, path-
+  distinguished duplicates, draft prefill and no workspace side effect.
+  The new Settings-header/empty-state **Import from Codex / Claude Code**
+  action opens a host scan dialog (§10): `GET /api/mcp-scope.imports` reads
+  only the two user-level files by default, previews both sources grouped by
+  project, allows multi-select with exact-name mutual exclusion, labels
+  blocked/disabled/same-name items, and asks for an acknowledged confirmation
+  before any local command is imported. Confirming forces a second scan
+  (importing lock + fresh workspaceIds/definitions), matches the picked
+  id+digest, skips changed/gone/blocked/name-taken entries, and calls
+  `controller.importServers` once: one revision-fenced mutate appends the new
+  rows, writes `overrides[workspaceId][name]=true` for every fresh workspace
+  (including 0-session workspaces), and clears the imported names' stale
+  `disabled` keys while preserving all other rows/overrides/disabled. Source-
+  disabled entries are default-unpicked but import enabled when picked; future
+  workspaces remain OFF and sessions outside every workspace stay invisible.
+  After a successful write a result page is always shown (even when every pick
+  imported) with imported/skipped counts, fixed codes and `enabled in all N
+  workspaces`; all-skipped returns to the preview with a stale notice;
+  top-level failure stays in the preview (no per-item failed state). The dialog never writes
+  official settings/credentials and never enables a workspace from a project
+  path.
 
 ### Files (browser half)
 
@@ -1540,7 +1686,7 @@ when it settles.
 |---|---|
 | `src/client/index.ts` | browser entry: `inject` + `apply` (locale, controller wiring, `settings.section` registration, the `settings.section.icon` seat, registration containment) |
 | `src/client/locales.ts` | flat `SettingsKey` union + `en`/`zh` dictionaries + `NS = 'mcp-scope.settings'` |
-| `src/client/controller.ts` | framework-free domain core: scope store, credentials badge state, save pipelines, cross-mount write tail, pure plan helpers |
+| `src/client/controller.ts` | framework-free domain core: scope store, credentials badge state, save pipelines, cross-mount write tail, pure plan helpers; `importServers` validates inputs with the shared browser-safe predicates, canonicalizes allowlisted rows, skips exact/reserved/invalid conflicts, and writes servers+all-workspace overrides+disabled cleanup in one revision-fenced `buildSaveOps`/`applyOps` mutate (bypassing whole-document `submitPlan` validation) with ordered discriminated results |
 | `src/client/section.tsx` | `McpScopeSection` shell: view stack, tabs, write queue, optimistic pending map, toast/failure/confirm dialogs, the OAuth click handlers (synchronous popup + copyable fallback) |
 | `src/client/views/server-list.tsx` | scannable server rows, name/state filters, empty states |
 | `src/client/views/server-detail.tsx` | overview status/actions (Connect/Disconnect/Restart/Test/Refresh), Authorization section (attempt view, reasons, Authorize/Cancel/Sign out), scope switches, tools (eager table or on-demand catalog), configuration/credentials, availability, danger zone |
@@ -1550,16 +1696,18 @@ when it settles.
 | `src/client/components/ui.tsx` | local Switch/status pill/notice/empty state/section/tabs/modal/confirm primitives |
 | `src/client/hooks/use-write-queue.ts` | section-level serial UI write queue (ordering/pending state; the controller tail survives mounts) |
 | `src/client/draft.ts` | pure staged-draft model (validation, import prefill, wire materialization); stages the stable credential key (mint/derive/migration marker) and writes NO `oauth` block when OAuth is off |
+| `src/client/import-flow.ts` | pure import-flow helpers: default picks (importable, no project, not disabled, first exact name), exact-name mutual exclusion, project grouping, blocked/disabled/same-name labels, complete risk-command extraction, fixed code→locale mapping, result summary and workspace counts |
+| `src/client/views/import-dialog.tsx` | host-scan import dialog: states closed / scanning / failed / preview{scan,sources,workspaceIds,picks,stale,risk,importing,failureKey} / done{sources,results,enabledWorkspaces}; two source panels, project groups, checkbox rows/tags/blocked reasons, full-command risk step with acknowledgement, forced-rescan importing lock, successful-write result page with N workspaces/N=0 copy, focus/ARIA |
 | `src/client/credential-key.ts` | stable OAuth record keys: mint a new key, derive the legacy key from the row's persisted server name (same `mcp-client/mcp-scope-*` namespace/grammar as the host; WebCrypto-unavailable degrades) |
 | `src/client/view-model.ts` | pure runtime-status, credential-sharing, scope and time helpers |
-| `src/client/import-sources.ts` | allowlisted Codex TOML and Claude Code project import. The browser bundles `smol-toml` and reads no host files. |
+| `src/client/import-sources.ts` | allowlisted Codex TOML and Claude Code project **paste** import; independent rules retained (not the host scan validator). The browser bundles `smol-toml`; paste never reads host files. |
 | `src/client/import.ts` | tolerant JSON import with multi-server candidate selection and one shared scanner (`parseMcpSnippet` is the single-server derivation) (`mcpServers` / VS Code `servers` / opencode `mcp`, flat and array shapes → draft; tolerant of a brace-less or torn section (with or without the `mcp` wrapper, dangling separators/closers included), comments, trailing commas, fences and prose; candidates are tried until one resolves a server, so an example snippet above the real config cannot shadow it; discovery is iterative and bounded, so a deeply nested paste cannot throw; `env` takes a map or a `{name,value}` list; secrets land write-only) |
-| `src/client/runtime.ts` | wire-v1 runtime store over the three host routes: status/action/tool-list reads (`refresh`/`act`/`test`/`tools`), `authorize`/`cancelAuthorization`/`signOut`, the catalog marker and the silent `credentials/record-updated` refresh; a visible Retry/Refresh and a `tools` read re-arm the dead-base cache (`retryBases`), background polling does not; pending-action state lives in the detail view (§6) |
+| `src/client/runtime.ts` | wire-v1 runtime store over the four host routes: status/action/tool-list reads (`refresh`/`act`/`test`/`tools`), `scanImports(): Promise<ScanResult>` (full DTO validation with shared browser-safe predicates, 15 s budget, never throws raw host text; an envelope-less old-host 404 maps to fixed `unavailable` without marking the base dead or adding `routeMissing`), `authorize`/`cancelAuthorization`/`signOut`, the catalog marker and the silent `credentials/record-updated` refresh; a visible Retry/Refresh and a `tools` read re-arm the dead-base cache (`retryBases`), background polling does not; pending-action state lives in the detail view (§6) |
 | `src/client/styles.ts` | style seat: the plugin's stylesheet, its class-name map, and the `data-plugin-css` tag mount (§9) |
 | `src/client/workspaces.ts` | minimal workspace-row narrowing (typed items) |
 | `src/client/tool-card/{names,icon,row,view,register}.ts(x)` | transcript lane: MCP tool identity from the session's request header (including the on-demand loader marker and lossy-name detection), the keyed tool view and its registration lifecycle, plus the official icon-seat glyph (§6, §5(f), §9.4) |
-| `tests/client/{controller,locales,styles,section-render,section-editor,section-repaint,tool-card,tool-register,import,runtime,runtime-host,host-list,injection,injection-row,draft,view-model,apply,polling,runtime-liveness,section-liveness,icon-asset,credential-key,outcome-classification,session-message}.spec.ts(x)` | browser-half vitest suites (24 files; the section suites cover list/detail/workspaces/editor, document-status transitions, optimistic rollback, queue ordering, draft restore, focus, the OAuth/catalog wire-v2 views, the read-only Host ledger and the real browser-entry registration incl. the icon seat) |
-| `tests/acceptance/{store,host-route,section}.acceptance.spec.ts(x)` | component/route acceptance suites; `host-route` keeps only the real-manager projection (the route matrix is in `routes.spec.ts`), and copy/style invariants live in their owner suites (`locales.spec.ts` / `styles.spec.tsx`) |
+| `tests/client/{apply,controller,draft,import,import-dialog,injection,locales,runtime,section-editor,section-helpers,section-render,styles,tool-card,view-model}.spec.ts(x)` | browser-half vitest suites (14 files; the section suites cover list/detail/workspaces/editor, document-status transitions, optimistic rollback, queue ordering, draft restore, focus, the OAuth/catalog wire-v2 views, the read-only Host ledger and the real browser-entry registration incl. the icon seat) |
+| `tests/acceptance/{store,host-route,section}.acceptance.spec.ts(x)`, `tests/acceptance/{import.acceptance.spec.tsx,import-rules.spec.ts}` | component/route acceptance suites (including scan import and shared import rules); `host-route` keeps only the real-manager projection (the route matrix is in `routes.spec.ts`), and copy/style invariants live in their owner suites (`locales.spec.ts` / `styles.spec.tsx`) |
 | `src/client/injection.ts` (contract) + `tests/client/injection.spec.ts` | see §5(f) for the notice and §6 for the lane |
 
 Also edited (build-gate fixes, see `docs/RELEASE.md`): `tsconfig.json` (added `DOM` lib),
@@ -1834,6 +1982,30 @@ indexes plain strings).
 - `decodeDoc` canonicalizes: missing/non-object sections → empty doc; empty
   override rows and non-`true` literals pruned (schema-valid docs only carry
   literal `true`; the model's presence semantics stay consistent).
+- **Scan import write/limits.** `importServers` validates each new row with the
+  shared browser-safe predicate layer (name/transport/url/command/args/cwd,
+  security rules, caps) and never writes `env`/`headers`/`oauth`/tokens; names
+  are exact-only (existing live rows, reserved override keys, batch-first-
+  wins; official names are prechecked by host scan/second scan and mount-
+  conflict guarded). It intentionally bypasses `submitPlan`'s whole-document
+  `validateDoc` so an unrelated hand-edited invalid row cannot block a valid
+  import; the write uses `buildSaveOps`+`applyOps` (one revision fence and
+  landed `docsEqual` check) and strips `disabled[name]` only for imported
+  names while preserving other keys/rows/overrides. Because the browser
+  snapshot is canonicalDoc-normalized and the servers array is written whole,
+  existing non-object rows may be dropped, duplicate `serverName` rows collapse
+  last-wins, and unknown/legacy fields can be stripped/default-materialized:
+  existing row semantics are preserved for canonical unique rows, not byte-for-
+  byte. Metadata predicates reject `${...}`, CR/LF/NUL/control/bidi/lone-
+  surrogate text, URL userinfo/query/fragment, inline credential patterns and
+  empty/edge-whitespace args; blocked items never become inputs. The risk
+  acknowledgement is a UI gate for the new scan dialog only (controller/face
+  callers do not check it; Add/Edit save/enable confirmation remains follow-up).
+  A forced second scan cannot eliminate the tiny scan→mutate TOCTOU window
+  (source changes, new official name, new workspace); those are recorded
+  limitations with manager mount `failed{conflict}` as the official-name
+  backstop. No per-item failed state exists: a single atomic mutate failure is a
+  top-level `ok:false` left in the preview.
 - The workspace rows show real workspaces only (`useWorkspaces` items) — no
   "all workspaces" pseudo-row — with the empty state text when none exist.
 - Locale: both built-in locales registered in ONE call under namespace
@@ -1865,7 +2037,7 @@ The purity invariant (AGENTS.md) allows `lib/client.js` to require only
 which rules out the official CSS-module bundles (built for their own packages)
 and also the `ui-primitives` components. The plugin therefore does what the
 official bundles do internally: ship the CSS as text and append one
-`style[data-plugin="dsh-chamber-mcp"][data-plugin-css="dsh-chamber-mcp/client.styles.css"]`
+`style[data-plugin="@dsh-chamber/mcp"][data-plugin-css="@dsh-chamber/mcp/client.styles.css"]`
 tag. `mountStyles()` runs in `apply` through `ctx.effect`.
 
 Two things go beyond the official guard-and-append, because a bare "does the
@@ -1968,7 +2140,7 @@ so the file carries a fixed ink gradient instead of `currentColor`; and it
 must keep `xmlns` (with `gradientUnits="userSpaceOnUse"`), or the browser's
 error handler silently falls back to the default artwork — the very state
 the icon exists to end. Consumers are the bundle card (36 px), its plugin row
-(30 px) and the detail header (36 px). `tests/client/icon-asset.spec.ts`
+(30 px) and the detail header (36 px). `tests/host/icon-check.spec.ts`
 renders `McpPlugIcon` and asserts its four paths equal the shipped file's, so
 the two copies cannot drift; a declared-but-unreadable icon surfaces as a
 `meta.error` diagnostic plus the default artwork.
@@ -2087,6 +2259,38 @@ The bulk pair writes ONE revision-fenced mutation through
 `toggleWorkspaceServers` (one path op per server), mirroring the server→
 workspaces batch. Globally disabled servers stay visible but cannot be enabled
 here.
+
+### Import from Codex / Claude Code (scan)
+
+```
+导入 MCP 服务器                         [×]
+[ Codex 面板 ] [ Claude Code 面板 ]
+Codex · /root/.codex/config.toml
+[ ] server-a                （来源已停用：默认不选，勾选后导入即启用）
+[ ] project 条目 /root/work ← Project work
+[!] server-b  [无法导入]     ← blocked reason / same-name tag
+
+风险确认（仅勾选的本地命令）：
+列出完整 command + args + cwd，逐字与写入一致；未勾选确认不能继续
+[取消]   [导入 N]
+
+结果页（成功写入后始终显示，即使全部 imported；全 skipped 回 preview+stale）：
+imported N / skipped M；逐项固定原因；enabled in all {N} workspaces
+N=0 提示；未来 workspace 仍 OFF、无 workspace 的 session 不可见
+```
+
+States are frozen as `closed | scanning | failed | preview{scan,sources,
+workspaceIds,picks,stale,risk,importing,failureKey?} | done{sources,results,
+enabledWorkspaces}`: sources show missing/access/syntax/limit, project groups
+group Claude local entries, blocked/disabled/same-name tags explain reasons,
+default picks exclude project-local and source-disabled entries, and
+exact-name picks are mutually exclusive. Confirming sets `importing` (locks
+all controls, closes cancel/backdrop/Escape while writing) and forces a second
+scan; failure/empty effective picks return to the preview with fixed
+`failureKey`/stale notice and reset picks/risk/ack, partial picks call
+`importServers` once, and a successful write always shows the result page.
+The existing editor paste import stays separate (§6) and retains its warnings
+and draft-prefill behavior.
 
 ### Editor
 

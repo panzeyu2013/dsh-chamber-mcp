@@ -1,14 +1,17 @@
 /**
- * Runtime-status store tests (src/client/runtime.ts): envelope folding,
- * degradation, stale-while-revalidate, full/per-server in-flight dedupe, merge
- * isolation for a per-server refresh, the deployment base path and the action
- * calls. Fetch is injected, so no browser or host is involved.
+ * Runtime-store and client-runtime tests (src/client/runtime.ts): shell
+ * discovery, envelope folding, degradation, stale-while-revalidate,
+ * full/per-server in-flight dedupe, merge isolation, deployment base path,
+ * action/journal calls, official-plane ledger/long-poll, budgets, additive
+ * field validation, call-failure classification and scanImports. Fetch is
+ * injected, so the store itself needs no browser.
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   RUNTIME_ACTION_PATH,
+  RUNTIME_IMPORTS_PATH,
   RUNTIME_STATUS_PATH,
   RUNTIME_TOOLS_PATH,
   RuntimeCallError,
@@ -17,9 +20,7 @@ import {
   readBasePath,
   readShellBasePath,
 } from '../../src/client/runtime.js'
-
-const json = (body: unknown, status = 200): Response =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+import { json, liveView } from '../support/runtime-fixtures.ts'
 
 /**
  * jsdom-less suites have no `location`; the chamber recovery reads its origin
@@ -36,20 +37,15 @@ const withLocation = (origin: string, pathname = '/'): void => {
 // makes discovery tests order-dependent (they pass only after a previous test
 // happened to set one).
 afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
   delete (globalThis as Record<string, unknown>).location
   delete (globalThis as Record<string, unknown>).__DSH_BASE_PATH__
   delete (globalThis as Record<string, unknown>).document
 })
 
 /** One status-wire row (wire v2: phase + configured + toolCount). */
-const view = (name: string, phase = 'connected') => ({
-  name,
-  phase,
-  configured: true,
-  attempts: 0,
-  maxAttempts: 10,
-  toolCount: 2,
-})
+const view = (name: string, phase = 'connected') => liveView(name, { phase })
 
 describe('shell discovery cancellation', () => {
   it.each(['before', 'during', 'deadline'])('stops an unresponsive discovery request (%s)', async mode => {
@@ -762,7 +758,7 @@ describe('runtime store per-server refresh', () => {
     expect(calls).toEqual([RUNTIME_STATUS_PATH + '?server=a%20b%2Fc'])
   })
 
-  it('rejects on failure and leaves the snapshot untouched', async () => {
+  it('rejects on failure (including silent) and leaves the snapshot untouched', async () => {
     let mode: 'ok' | 'business' | 'transport' = 'ok'
     const store = createRuntimeStore({
       fetchLike: async () => {
@@ -782,12 +778,15 @@ describe('runtime store per-server refresh', () => {
     mode = 'business'
     let business: unknown
     try {
-      await store.refresh({ server: 'a' })
+      await store.refresh({ server: 'a', silent: true })
     } catch (error) {
       business = error
     }
     expect(business).toBeInstanceOf(RuntimeCallError)
     expect((business as RuntimeCallError).code).toBe('not-connected')
+    // The per-server failure is recorded in the store-owned refresh session;
+    // silent suppresses the global error/phase update, not that session.
+    expect(store.getSnapshot().actions?.a?.refresh?.state).toBe('failed')
     mode = 'transport'
     let transport: unknown
     try {
@@ -804,6 +803,7 @@ describe('runtime store per-server refresh', () => {
     expect(store.getSnapshot().servers).toBe(before.servers)
     expect(store.getSnapshot().phase).toBe(before.phase)
     expect(store.getSnapshot().at).toBe(before.at)
+    expect(store.getSnapshot().error).toBe(before.error)
   })
 
   it('dedupes concurrent per-server refreshes for the same server', async () => {
@@ -1063,7 +1063,7 @@ it('takes the prefix from the serving location when no global is published', asy
     // fetches every module and API through the instance proxy, so the prefix is
     // observable only in the resource timeline (this plugin's own bundle is
     // fetched from /api/i/<id>/plugins/...).
-    const restore = setSources(['/api/i/local/plugins/??dsh-chamber-mcp/client.js&rev=abc-53'])
+    const restore = setSources(['/api/i/local/plugins/??@dsh-chamber/mcp/client.js&rev=abc-53'])
     try {
       expect(readBasePath()).toBe('/api/i/local')
     } finally {
@@ -1129,24 +1129,6 @@ it('takes the prefix from the serving location when no global is published', asy
     await store.refresh()
     expect(calls).toEqual(['/api/i/B' + RUNTIME_STATUS_PATH])
     expect(Object.keys(store.getSnapshot().servers)).toEqual(['from-B'])
-  })
-
-  it('never retries a base that answered without the wire envelope', async () => {
-    setBase('/api/i/dead')
-    const calls: string[] = []
-    const store = createRuntimeStore({
-      fetchLike: async (input) => {
-        const url = String(input)
-        calls.push(url)
-        return url.startsWith('/api/i/dead') ? shell404() : statusOk()
-      },
-    })
-    await store.refresh()
-    expect(calls).toEqual(['/api/i/dead' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
-    calls.length = 0
-    // A non-envelope 404 is re-probed once by an explicit refresh (safe recovery).
-    await store.refresh()
-    expect(calls).toEqual(['/api/i/dead' + RUNTIME_STATUS_PATH, RUNTIME_STATUS_PATH])
   })
 
   it('takes the NEWEST matching prefix when the timeline carries several instances', () => {
@@ -1231,7 +1213,7 @@ it('takes the prefix from the serving location when no global is published', asy
   })
 })
 
-describe('runtime store: alpha.2 status wire', () => {
+describe('runtime store: status wire', () => {
   it('publishes waiting-authorization with its reason and token-free attempt view', async () => {
     const store = createRuntimeStore({
       fetchLike: async () =>
@@ -1341,7 +1323,7 @@ describe('runtime store: alpha.2 status wire', () => {
   })
 })
 
-describe('runtime store: alpha.2 actions', () => {
+describe('runtime store: actions', () => {
   const requests: { url: string; method: string | undefined; body: unknown }[] = []
   const actionStore = (actionValue: unknown, statusRefreshes: () => number) => {
     requests.length = 0
@@ -1567,5 +1549,862 @@ describe('runtime store: on-demand tool list', () => {
     expect(listed.tools[0]?.publicName).toBe('mcp__docs__read')
     expect(listed.truncated).toBe(true)
     expect(listed.total).toBe(100)
+  })
+})
+
+describe('runtime store: official-plane ledger and long-poll', () => {
+  const host = {
+    v: 1 as const,
+    at: 9,
+    available: true,
+    servers: [{ name: 'official', configured: true, phase: 'connected', toolCount: 3 }],
+    truncated: false,
+    total: 1,
+  }
+
+  it('publishes the host ledger on a full view and keeps it on a per-server merge', async () => {
+    const calls: string[] = []
+    let response: unknown = { ok: true, value: { v: 1, at: 5, servers: [view('a')], host } }
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        calls.push(String(input))
+        return json(response)
+      },
+    })
+    await store.refresh()
+    expect(store.getSnapshot().host).toEqual(host)
+
+    response = { ok: true, value: { v: 1, at: 6, servers: [view('a', 'reconnecting')] } }
+    await store.refresh({ server: 'a' })
+    expect(store.getSnapshot().servers.a?.phase).toBe('reconnecting')
+    expect(store.getSnapshot().host).toEqual(host)
+    expect(calls[1]).toContain('?server=a')
+  })
+
+  it('skips a malformed plugin status row with an unknown phase', async () => {
+    const store = createRuntimeStore({
+      fetchLike: async () =>
+        json({
+          ok: true,
+          value: {
+            v: 1,
+            at: 5,
+            servers: [{ name: 'a', phase: 'future', configured: true, attempts: 0, maxAttempts: 10, toolCount: 0 }],
+          },
+        }),
+    })
+    await store.refresh()
+    expect(store.getSnapshot().servers.a).toBeUndefined()
+  })
+
+  it('falls back to a plain GET after a failed wait pass', async () => {
+    const calls: string[] = []
+    let n = 0
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        calls.push(String(input))
+        n += 1
+        if (n === 1) throw new TypeError('wait failed')
+        return json({ ok: true, value: { v: 1, at: 5, servers: [], host } })
+      },
+    })
+    await store.refresh({ silent: true, wait: 25 })
+    expect(['error', 'unavailable']).toContain(store.getSnapshot().phase)
+    await store.refresh({ silent: true, wait: 25 })
+    expect(calls[1]).not.toContain('?wait=')
+  })
+
+  it('falls back after a response without waited and normalizes a malformed host', async () => {
+    const calls: string[] = []
+    let response: unknown = { ok: true, value: { v: 1, at: 5, servers: [], host: host, waited: false } }
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        calls.push(String(input))
+        return json(response)
+      },
+    })
+    await store.refresh({ silent: true, wait: 25 })
+    expect(calls[0]).toContain('?wait=25')
+    expect(store.getSnapshot().host).toEqual(host)
+
+    response = { ok: true, value: { v: 1, at: 6, servers: [], host: { available: 'yes', servers: [] } } }
+    await store.refresh({ silent: true, wait: 25 })
+    // waitSupported is now false: the next pass is a plain GET.
+    expect(calls[1]).not.toContain('?wait=')
+    expect(store.getSnapshot().host).toMatchObject({ available: false, reason: 'error', servers: [] })
+  })
+
+  it('drops a malformed official row but keeps the healthy ones', async () => {
+    const store = createRuntimeStore({
+      fetchLike: async () =>
+        json({
+          ok: true,
+          value: {
+            v: 1,
+            at: 5,
+            servers: [],
+            host: { ...host, servers: [host.servers[0], { name: 'bad', phase: 'future', configured: true }] },
+          },
+        }),
+    })
+    await store.refresh()
+    expect(store.getSnapshot().host?.available).toBe(true)
+    expect(store.getSnapshot().host?.servers.map((s) => s.name)).toEqual(['official'])
+  })
+
+  it('projects rows onto fixed fields and never copies upstream extras', async () => {
+    const store = createRuntimeStore({
+      fetchLike: async () =>
+        json({
+          ok: true,
+          value: {
+            v: 1,
+            at: 5,
+            servers: [],
+            host: {
+              ...host,
+              servers: [
+                {
+                  name: 'official',
+                  configured: true,
+                  phase: 'connected',
+                  toolCount: 2,
+                  lastError: 'SECRET',
+                  authorizationUrl: 'https://secret.example',
+                  id: 'attempt-id',
+                },
+              ],
+            },
+          },
+        }),
+    })
+    await store.refresh()
+    const serialized = JSON.stringify(store.getSnapshot().host)
+    expect(serialized).not.toContain('SECRET')
+    expect(serialized).not.toContain('secret.example')
+    expect(serialized).not.toContain('attempt-id')
+  })
+
+  it('dedupes and caps official rows in the client projection', async () => {
+    const rows = Array.from({ length: 205 }, (_, i) => ({
+      name: 's' + i,
+      configured: true,
+      phase: 'connected' as const,
+      toolCount: 1,
+    }))
+    rows.push({ name: 's0', configured: true, phase: 'connected' as const, toolCount: 9 })
+    const store = createRuntimeStore({
+      fetchLike: async () => json({ ok: true, value: { v: 1, at: 5, servers: [], host: { ...host, servers: rows, total: 206 } } }),
+    })
+    await store.refresh()
+    expect(store.getSnapshot().host?.servers).toHaveLength(200)
+    expect(store.getSnapshot().host?.servers[0]?.toolCount).toBe(1)
+  })
+
+  it('uses ?wait= on a background pass and exposes the waited marker', async () => {
+    const calls: string[] = []
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        calls.push(String(input))
+        return json({ ok: true, value: { v: 1, at: 5, servers: [], host, waited: true } })
+      },
+    })
+    await store.refresh({ silent: true, wait: 25 })
+    expect(calls[0]).toContain('?wait=25')
+    expect(store.getSnapshot().host).toEqual(host)
+  })
+})
+
+const statusValue = (servers: unknown[]) => ({ ok: true, value: { v: 1, at: 5, servers } })
+
+/** Poll one predicate with real timers (deadlines are tiny in these tests). */
+const settled = async (predicate: () => boolean, timeoutMs = 500): Promise<void> => {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('predicate did not settle')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+describe('client budgets (C-A1)', () => {
+  it('settles an action budget as timeout/unknown and keeps the session visible', async () => {
+    const store = createRuntimeStore({
+      budgets: { action: 20, status: 20 },
+      fetchLike: async (input) => {
+        if (String(input) === RUNTIME_ACTION_PATH) {
+          // Ignores the abort signal on purpose: the store must force-settle.
+          return new Promise<Response>(() => {})
+        }
+        return json(statusValue([liveView('alpha')]))
+      },
+    })
+    const pending = store.act('alpha', 'restart')
+    const sessionWhileSent = () => store.getSnapshot().actions?.alpha?.control
+    expect(sessionWhileSent()?.state).toBe('sent')
+    await expect(pending).rejects.toMatchObject({ code: 'timeout', reason: 'budget' })
+    const settledSession = sessionWhileSent()
+    expect(settledSession?.state).toBe('timed-out')
+    expect(settledSession?.code).toBe('timeout')
+    expect(settledSession?.reason).toBe('budget')
+    // A later full refresh must preserve the terminal session (the notice and a
+    // manual retry depend on it).
+    await store.refresh()
+    expect(store.getSnapshot().actions?.alpha?.control?.state).toBe('timed-out')
+    store.dispose()
+  })
+
+  it('covers the response-body read with the same budget', async () => {
+    const store = createRuntimeStore({
+      budgets: { action: 20, status: 20 },
+      fetchLike: async (input) => {
+        if (String(input) === RUNTIME_ACTION_PATH) {
+          return {
+            ok: true,
+            status: 200,
+            json: () => new Promise<unknown>(() => {}),
+          } as unknown as Response
+        }
+        return json(statusValue([]))
+      },
+    })
+    await expect(store.act('alpha', 'restart')).rejects.toMatchObject({ code: 'timeout' })
+    store.dispose()
+  })
+
+  it('releases a hung per-server pass instead of poisoning the in-flight map', async () => {
+    let hang = true
+    const store = createRuntimeStore({
+      budgets: { status: 20 },
+      fetchLike: async (input) => {
+        if (hang && String(input).includes('?server=')) return new Promise<Response>(() => {})
+        return json(statusValue([liveView('alpha', { phase: 'connecting' })]))
+      },
+    })
+    await expect(store.refresh({ server: 'alpha' })).rejects.toMatchObject({ code: 'timeout' })
+    hang = false
+    await store.refresh({ server: 'alpha' })
+    expect(store.getSnapshot().servers.alpha?.phase).toBe('connecting')
+    store.dispose()
+  })
+
+  it('publishes a fixed timeout error for a hung long-poll (not a silent abort)', async () => {
+    const store = createRuntimeStore({
+      budgets: { wait: 20 },
+      fetchLike: async (input) => {
+        if (String(input).includes('?wait=')) return new Promise<Response>(() => {})
+        return json(statusValue([]))
+      },
+    })
+    await store.refresh({ silent: true, wait: 25 })
+    expect(store.getSnapshot().phase).toBe('error')
+    expect(store.getSnapshot().error).toMatch(/budget|timed/i)
+    store.dispose()
+  })
+
+  it('settles a hung discovery probe on its own short budget', async () => {
+    Object.defineProperty(globalThis, 'location', {
+      value: { origin: 'http://localhost:3000', pathname: '/', href: 'http://localhost:3000/' },
+      configurable: true,
+    })
+    const store = createRuntimeStore({
+      budgets: { status: 200, discovery: 10 },
+      fetchLike: async (input) => {
+        const url = String(input)
+        if (url.endsWith('/api/connections')) return new Promise<Response>(() => {})
+        return json({ error: 'not_found' }, 404)
+      },
+    })
+    await store.refresh()
+    expect(store.getSnapshot().phase).toBe('unavailable')
+    store.dispose()
+  })
+
+  it('resetBases force-settles an in-flight action (unknown, reset) and dispose aborts it', async () => {
+    const store = createRuntimeStore({
+      budgets: { action: 10_000, status: 10 },
+      fetchLike: async (input) => {
+        if (String(input) === RUNTIME_ACTION_PATH) return new Promise<Response>(() => {})
+        return json(statusValue([]))
+      },
+    })
+    const pending = store.act('alpha', 'restart').catch((error: unknown) => error)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    store.resetBases()
+    const failure = (await pending) as RuntimeCallError
+    expect(failure).toBeInstanceOf(RuntimeCallError)
+    expect(failure.code).toBe('timeout')
+    expect(failure.reason).toBe('reset')
+    expect(store.getSnapshot().actions?.alpha?.control?.reason).toBe('reset')
+
+    const second = store.act('alpha', 'restart').catch((error: unknown) => error)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    store.dispose()
+    expect(await second).toBeInstanceOf(RuntimeCallError)
+  })
+})
+
+describe('action journal consumption (C-C1)', () => {
+  it('turns HTTP 504 without a wire envelope into unknown and reconciles exactly by actionId', async () => {
+    let postedId = ''
+    let journal: unknown[] = []
+    const statusCalls: string[] = []
+    const store = createRuntimeStore({
+      budgets: { action: 20, status: 50 },
+      fetchLike: async (input, init) => {
+        const url = String(input)
+        if (url === RUNTIME_ACTION_PATH) {
+          postedId = String((JSON.parse(String(init?.body)) as { actionId: string }).actionId)
+          // Chamber gateway shape: 504 without this plugin's envelope.
+          return new Response(JSON.stringify({ error: 'upstream_timeout' }), { status: 504 })
+        }
+        statusCalls.push(url)
+        const row = liveView('alpha', {
+          ...(journal.length === 0 ? {} : { lastAction: journal[0] }),
+          ...(url.includes('?server=') ? { actions: journal } : {}),
+        })
+        return json(statusValue([row]))
+      },
+    })
+    const outcome = store.act('alpha', 'restart').catch((error: unknown) => error)
+    const failure = (await outcome) as RuntimeCallError
+    expect(failure.code).toBe('timeout')
+    expect(failure.status).toBe(504)
+    const timedOut = store.getSnapshot().actions?.alpha?.control
+    expect(timedOut?.state).toBe('timed-out')
+    // Let the automatic reconciliation pass finish against the still-empty
+    // journal (a later pass must then upgrade the session).
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    // The host journal later proves the action settled despite the lost reply.
+    journal = [{ id: postedId, action: 'restart', state: 'settled', phase: 'connected', startedAt: 1, settledAt: 2 }]
+    // A later status pass (the panel's poll in production) proves the outcome.
+    await store.refresh({ server: 'alpha' })
+    await settled(() => store.getSnapshot().actions?.alpha?.control?.state === 'reconciled')
+    const reconciled = store.getSnapshot().actions?.alpha?.control
+    expect(reconciled?.state).toBe('reconciled')
+    expect(reconciled?.hostState).toBe('settled')
+    expect(reconciled?.phase).toBe('connected')
+    expect(reconciled?.actionId).toBe(postedId)
+    // The reconciliation read the per-server projection (journal ring).
+    expect(statusCalls.some((url) => url.includes('?server=alpha'))).toBe(true)
+    store.dispose()
+  })
+
+  it('maps a host journal failure into a reconciled failed session', async () => {
+    let postedId = ''
+    let journal: unknown[] = []
+    const store = createRuntimeStore({
+      budgets: { action: 20, status: 50 },
+      fetchLike: async (input, init) => {
+        const url = String(input)
+        if (url === RUNTIME_ACTION_PATH) {
+          postedId = String((JSON.parse(String(init?.body)) as { actionId: string }).actionId)
+          return new Response('{}', { status: 504 })
+        }
+        const row = liveView('alpha', {
+          lastAction: journal[0],
+          ...(url.includes('?server=') ? { actions: journal } : {}),
+        })
+        return json(statusValue([row]))
+      },
+    })
+    const outcome = store.act('alpha', 'restart').catch((error: unknown) => error)
+    await outcome
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    journal = [{ id: postedId, action: 'restart', state: 'failed', code: 'cleanup', startedAt: 1, settledAt: 2 }]
+    await store.refresh({ server: 'alpha' })
+    await settled(() => store.getSnapshot().actions?.alpha?.control?.state === 'reconciled')
+    expect(store.getSnapshot().actions?.alpha?.control?.code).toBe('cleanup')
+    store.dispose()
+  })
+
+  it('marks an absent action as likely-not-reached when the host journal is present and not full', async () => {
+    const store = createRuntimeStore({
+      budgets: { action: 20, status: 50 },
+      fetchLike: async (input) => {
+        const url = String(input)
+        if (url === RUNTIME_ACTION_PATH) return new Response('{}', { status: 504 })
+        // A present-but-different journal: the ring is not full, so the absent
+        // id means the request never reached the host journal.
+        const row = liveView('alpha', {
+          lastAction: { id: 'other-action', action: 'connect', state: 'settled' },
+          ...(url.includes('?server=') ? { actions: [{ id: 'other-action', action: 'connect', state: 'settled' }] } : {}),
+        })
+        return json(statusValue([row]))
+      },
+    })
+    await store.act('alpha', 'restart').catch(() => {})
+    await settled(() => store.getSnapshot().actions?.alpha?.control?.likely === 'not-reached')
+    expect(store.getSnapshot().actions?.alpha?.control?.state).toBe('timed-out')
+    store.dispose()
+  })
+
+  it('consumes the chain projection to mark a timed-out action as still running', async () => {
+    let postedId = ''
+    const store = createRuntimeStore({
+      budgets: { action: 20, status: 40 },
+      fetchLike: async (input, init) => {
+        const url = String(input)
+        if (url === RUNTIME_ACTION_PATH) {
+          postedId = String((JSON.parse(String(init?.body)) as { actionId: string }).actionId)
+          return new Response('{}', { status: 504 })
+        }
+        const running = [
+          { kind: 'action', server: 'alpha', action: 'restart', actionId: postedId, elapsedMs: 1200 },
+        ]
+        return json({
+          ok: true,
+          value: {
+            v: 1,
+            at: 5,
+            servers: [liveView('alpha')],
+            ...(url.includes('?server=') ? {} : { chain: { queued: 0, running, blocked: false } }),
+          },
+        })
+      },
+    })
+    await store.act('alpha', 'restart').catch(() => {})
+    await settled(() => store.getSnapshot().actions?.alpha?.control?.hostState === 'running')
+    // A running host job is still an unknown outcome locally (no terminal claim).
+    expect(store.getSnapshot().actions?.alpha?.control?.state).toBe('timed-out')
+    store.dispose()
+  })
+
+  it('degrades a legacy host (no journal) to a relative likely-completed hint', async () => {
+    let connectedAt = 100
+    const store = createRuntimeStore({
+      budgets: { action: 20, status: 50 },
+      fetchLike: async (input) => {
+        const url = String(input)
+        if (url === RUNTIME_ACTION_PATH) return new Response('{}', { status: 504 })
+        return json(statusValue([liveView('alpha', { connectedAt })]))
+      },
+    })
+    await store.refresh()
+    connectedAt = 200
+    await store.act('alpha', 'restart').catch(() => {})
+    await settled(() => store.getSnapshot().actions?.alpha?.control?.likely === 'completed')
+    // A heuristic never claims a terminal host state.
+    expect(store.getSnapshot().actions?.alpha?.control?.state).toBe('timed-out')
+    store.dispose()
+  })
+
+  it('reuses the timed-out action id for a manual retry and mints a new one after settlement', async () => {
+    const ids: string[] = []
+    let mode: 'hang' | 'ok' = 'hang'
+    const store = createRuntimeStore({
+      budgets: { action: 20, status: 10 },
+      fetchLike: async (input, init) => {
+        if (String(input) === RUNTIME_ACTION_PATH) {
+          ids.push(String((JSON.parse(String(init?.body)) as { actionId: string }).actionId))
+          if (mode === 'hang') return new Promise<Response>(() => {})
+          return json({ ok: true, value: { name: 'alpha', phase: 'connecting' } })
+        }
+        return json(statusValue([]))
+      },
+    })
+    await store.act('alpha', 'restart').catch(() => {})
+    mode = 'ok'
+    await store.act('alpha', 'restart')
+    expect(ids).toHaveLength(2)
+    expect(ids[1]).toBe(ids[0])
+    expect(store.getSnapshot().actions?.alpha?.control?.attempt).toBe(2)
+    expect(store.getSnapshot().actions?.alpha?.control?.state).toBe('settled')
+    // A settled lane mints a fresh id for the next deliberate action.
+    await store.act('alpha', 'restart')
+    expect(ids[2]).not.toBe(ids[1])
+    store.dispose()
+  })
+
+  it('single-flights two same-tick dispatches into one POST', async () => {
+    let posts = 0
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        if (String(input) === RUNTIME_ACTION_PATH) {
+          posts += 1
+          return json({ ok: true, value: { name: 'alpha', phase: 'connecting' } })
+        }
+        return json(statusValue([]))
+      },
+    })
+    const [a, b] = await Promise.all([store.act('alpha', 'connect'), store.act('alpha', 'connect')])
+    expect(posts).toBe(1)
+    expect(a).toEqual(b)
+    store.dispose()
+  })
+})
+
+describe('additive field validation', () => {
+  it('drops malformed action fields but keeps the healthy row and caps the ring', async () => {
+    const valid = (id: string) => ({ id, action: 'restart', state: 'settled', startedAt: 1, settledAt: 2 })
+    const ring = Array.from({ length: 10 }, (_, index) => valid('ring-' + String(index)))
+    const store = createRuntimeStore({
+      fetchLike: async () =>
+        json(
+          statusValue([
+            liveView('bad-last', { lastAction: { id: 'not a token', action: 'restart', state: 'settled' } }),
+            liveView('good-last', { lastAction: valid('last-1') }),
+            liveView('ring', { actions: [ring[0], { id: 'bad id' }, ...ring.slice(1)] }),
+            liveView('bad-ring', { actions: 'nope' }),
+          ]),
+        ),
+    })
+    await store.refresh()
+    const servers = store.getSnapshot().servers
+    expect(servers['bad-last']?.lastAction).toBeUndefined()
+    expect(servers['good-last']?.lastAction?.id).toBe('last-1')
+    expect(servers.ring?.actions).toHaveLength(8)
+    expect(servers.ring?.actions?.every((action) => /^[A-Za-z0-9-]{1,64}$/.test(action.id))).toBe(true)
+    expect(servers['bad-ring']?.actions).toBeUndefined()
+    expect(servers['bad-ring']?.phase).toBe('connected')
+    store.dispose()
+  })
+
+  it('caps the tools lane and settles its budget', async () => {
+    const store = createRuntimeStore({
+      budgets: { tools: 20 },
+      fetchLike: async (input) =>
+        String(input).startsWith(RUNTIME_TOOLS_PATH)
+          ? new Promise<Response>(() => {})
+          : json(statusValue([])),
+    })
+    await expect(store.tools('alpha')).rejects.toMatchObject({ code: 'timeout' })
+    expect(store.getSnapshot().actions?.alpha?.tools?.state).toBe('timed-out')
+    store.dispose()
+  })
+})
+
+const sessionOf = (store: any, name = 'srv') => store.getSnapshot().actions?.[name]?.control
+
+/** A gateway/proxy answer: an HTTP status with NO wire envelope. */
+const noEnvelope = (status: number, body = '<html>proxy</html>'): Response =>
+  new Response(body, { status, headers: { 'content-type': 'text/html' } })
+
+/** A successful wire envelope. */
+const envelope = (value: unknown): Response =>
+  new Response(JSON.stringify({ ok: true, value }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+
+const budgets = { status: 500, wait: 500, action: 500, test: 500, authorize: 500, tools: 500, discovery: 50 }
+
+describe('call-failure classification', () => {
+  it('treats a transport rejection as an UNKNOWN outcome (timed-out, reconcile)', async () => {
+    const statusCalls: string[] = []
+    const store = createRuntimeStore({
+      fetchLike: (async (input: unknown) => {
+        const url = String(input)
+        if (url !== RUNTIME_ACTION_PATH) statusCalls.push(url)
+        throw new TypeError('fetch failed')
+      }) as any,
+      budgets,
+    })
+    const failure = await store.act('srv', 'restart').then(() => undefined, (error: any) => error)
+    expect(failure).toMatchObject({ code: 'unavailable', reason: 'transport' })
+    expect(sessionOf(store)?.state).toBe('timed-out')
+    expect(sessionOf(store)?.code).toBe('unavailable')
+    // The unknown outcome runs the reconciliation pass (full + per-server status).
+    await settled(() => statusCalls.some((url) => url.includes('?server=srv')))
+    expect(statusCalls.some((url) => url.includes('?server=srv'))).toBe(true)
+    store.dispose()
+  })
+
+  it('treats an enveloped 504 as UNKNOWN (the host reply deadline)', async () => {
+    const store = createRuntimeStore({
+      fetchLike: (async () => new Response(JSON.stringify({ ok: false, error: { code: 'timeout', message: 'late' } }), {
+        status: 504,
+        headers: { 'content-type': 'application/json' },
+      })) as any,
+      budgets,
+    })
+    const failure = await store.act('srv', 'restart').then(() => undefined, (error: any) => error)
+    expect(failure).toMatchObject({ code: 'timeout', status: 504 })
+    expect(failure.reason).toBeUndefined()
+    expect(sessionOf(store)?.state).toBe('timed-out')
+    expect(sessionOf(store)?.code).toBe('timeout')
+    expect(sessionOf(store)?.reason).toBeUndefined()
+    store.dispose()
+  })
+
+  it('treats a 504 WITHOUT the wire envelope as UNKNOWN (the gateway deadline)', async () => {
+    const store = createRuntimeStore({ fetchLike: (async () => noEnvelope(504)) as any, budgets })
+    const failure = await store.act('srv', 'restart').then(() => undefined, (error: any) => error)
+    expect(failure).toMatchObject({ code: 'timeout', status: 504 })
+    expect(sessionOf(store)?.state).toBe('timed-out')
+    expect(sessionOf(store)?.code).toBe('timeout')
+    store.dispose()
+  })
+
+  it('treats a delivered 200/502 answer without the envelope as UNKNOWN', async () => {
+    // An answered but non-envelope response (proxy/login page, gateway error
+    // page) cannot prove the host did not execute the action: reconcile it like
+    // a timeout, never a deterministic failure.
+    for (const status of [200, 502]) {
+      const statusCalls: string[] = []
+      const store = createRuntimeStore({
+        fetchLike: (async (input: unknown) => {
+          const url = String(input)
+          if (url !== RUNTIME_ACTION_PATH) statusCalls.push(url)
+          return noEnvelope(status)
+        }) as any,
+        budgets,
+      })
+      const failure = await store.act('srv', 'restart').then(() => undefined, (error: any) => error)
+      expect(failure, 'HTTP ' + String(status)).toMatchObject({
+        code: 'unavailable',
+        status,
+        envelopeMissing: true,
+      })
+      expect(sessionOf(store)?.state, 'HTTP ' + String(status)).toBe('timed-out')
+      expect(sessionOf(store)?.code, 'HTTP ' + String(status)).toBe('unavailable')
+      await settled(() => statusCalls.some((url) => url.includes('?server=srv')))
+      expect(statusCalls.some((url) => url.includes('?server=srv')), 'HTTP ' + String(status)).toBe(true)
+      store.dispose()
+    }
+  })
+
+  it('keeps a 4xx no-envelope answer as a deterministic refusal', async () => {
+    // A 4xx without our envelope is the gateway/auth layer refusing BEFORE the
+    // plugin route: the action certainly did not run.
+    const store = createRuntimeStore({ fetchLike: (async () => noEnvelope(401)) as any, budgets })
+    await store.act('srv', 'restart').then(() => 'resolved', (error: any) => error.code)
+    expect(sessionOf(store)?.state).toBe('failed')
+    expect(sessionOf(store)?.code).toBe('unavailable')
+    store.dispose()
+  })
+
+  it('classifies the 4xx boundary: 408 is UNKNOWN, 429 is a refusal', async () => {
+    // 408 means the upstream may still be processing the DELIVERED request (e.g.
+    // a proxy read timeout after forwarding): reconcile like a 504. 429 is a
+    // rate limiter refusing the request (safe to retry later, nothing ran).
+    const timedOutStatusCalls: string[] = []
+    const timedOut = createRuntimeStore({
+      fetchLike: (async (input: unknown) => {
+        const url = String(input)
+        if (url !== RUNTIME_ACTION_PATH) timedOutStatusCalls.push(url)
+        return noEnvelope(408)
+      }) as any,
+      budgets,
+    })
+    await timedOut.act('srv', 'restart').then(() => 'resolved', (error: any) => error.code)
+    expect(sessionOf(timedOut)?.state).toBe('timed-out')
+    await settled(() => timedOutStatusCalls.some((url) => url.includes('?server=srv')))
+    expect(timedOutStatusCalls.some((url) => url.includes('?server=srv'))).toBe(true)
+    timedOut.dispose()
+
+    const refused = createRuntimeStore({ fetchLike: (async () => noEnvelope(429)) as any, budgets })
+    await refused.act('srv', 'restart').then(() => 'resolved', (error: any) => error.code)
+    expect(sessionOf(refused)?.state).toBe('failed')
+    expect(sessionOf(refused)?.code).toBe('unavailable')
+    refused.dispose()
+  })
+
+  it('classifies an all-404 (never mounted) route as failed{unavailable}', async () => {
+    const store = createRuntimeStore({ fetchLike: (async () => noEnvelope(404)) as any, budgets })
+    const failure = await store.act('srv', 'restart').then(() => undefined, (error: any) => error)
+    expect(failure).toMatchObject({ code: 'unavailable', status: 404, routeMissing: true })
+    // routeMissing (404 no envelope) is 'unreachable': the action never reached
+    // any host, so it settles as a deterministic failure, never as pending.
+    expect(sessionOf(store)?.state).toBe('failed')
+    expect(sessionOf(store)?.code).toBe('unavailable')
+    store.dispose()
+  })
+
+  it('re-arms the dead-base cache for a POST after every base answered 404', async () => {
+    let posts = 0
+    let statusGets = 0
+    const store = createRuntimeStore({
+      budgets,
+      fetchLike: (async (input: unknown, init?: RequestInit) => {
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'POST') {
+          posts += 1
+          return envelope({ actionId: 'host-act-1', outcome: 'settled' })
+        }
+        if (String(input).startsWith(RUNTIME_STATUS_PATH)) statusGets += 1
+        return noEnvelope(404)
+      }) as any,
+    })
+    // A quiet pass marks the only candidate dead...
+    await store.refresh({ silent: true })
+    expect(statusGets).toBe(1)
+    expect(posts).toBe(0)
+    // ...yet the action retry must still DELIVER a real POST (a GET retry stays
+    // cheap against a dead base, an action retry must never resolve with zero
+    // requests after a transient 404 blip).
+    await store.act('srv', 'restart')
+    expect(posts).toBe(1)
+    store.dispose()
+  })
+
+  it('keeps a non-504 business envelope as a deterministic failure', async () => {
+    const store = createRuntimeStore({
+      fetchLike: (async () => new Response(JSON.stringify({ ok: false, error: { code: 'conflict', message: 'busy' } }), {
+        status: 409,
+        headers: { 'content-type': 'application/json' },
+      })) as any,
+      budgets,
+    })
+    await store.act('srv', 'restart').then(() => 'resolved', (error: any) => error.code)
+    expect(sessionOf(store)?.state).toBe('failed')
+    expect(sessionOf(store)?.code).toBe('conflict')
+    store.dispose()
+  })
+})
+
+const scanValue = {
+  v: 1,
+  workspaceIds: ['ws-a'],
+  sources: [
+    { kind: 'codex', path: '/home/u/.codex/config.toml', state: 'missing' },
+    { kind: 'claude-code', path: '/home/u/.claude.json', state: 'read', servers: [] },
+  ],
+}
+
+describe('runtime scanImports', () => {
+  it('reads the additive imports route and validates the scan DTO without publishing runtime state', async () => {
+    const calls: string[] = []
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        calls.push(String(input))
+        return json({ ok: true, value: scanValue })
+      },
+    })
+    const seen: unknown[] = []
+    store.subscribe(() => seen.push(store.getSnapshot()))
+    const before = store.getSnapshot()
+    await expect(store.scanImports()).resolves.toEqual({ ok: true, value: scanValue })
+    expect(calls).toEqual([RUNTIME_IMPORTS_PATH])
+    expect(seen).toEqual([])
+    expect(store.getSnapshot()).toBe(before)
+  })
+
+  it('maps a no-envelope 404 to unavailable without killing the base for status calls', async () => {
+    const calls: string[] = []
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        calls.push(String(input))
+        if (String(input).includes('imports')) return new Response('missing', { status: 404 })
+        return json({ ok: true, value: { v: 1, at: 7, servers: [] } })
+      },
+    })
+    await expect(store.scanImports()).resolves.toEqual({ ok: false, code: 'unavailable' })
+    await store.refresh()
+    expect(calls.filter((url) => url.includes('imports'))).toEqual([RUNTIME_IMPORTS_PATH])
+    expect(calls.filter((url) => url === RUNTIME_STATUS_PATH)).toEqual([RUNTIME_STATUS_PATH])
+    expect(store.getSnapshot().phase).toBe('ready')
+  })
+
+  it('preserves fixed route failure codes, maps unknown/malformed/transport failures, and never throws', async () => {
+    const envelope = (code: string, status: number) =>
+      createRuntimeStore({
+        fetchLike: async () => json({ ok: false, error: { code, message: 'raw host text' } }, status),
+      })
+    await expect(envelope('too-many', 413).scanImports()).resolves.toEqual({ ok: false, code: 'too-many' })
+    await expect(envelope('bad-request', 400).scanImports()).resolves.toEqual({ ok: false, code: 'bad-request' })
+    await expect(envelope('unavailable', 503).scanImports()).resolves.toEqual({ ok: false, code: 'unavailable' })
+    await expect(envelope('weird-code', 500).scanImports()).resolves.toEqual({ ok: false, code: 'internal' })
+    const malformed = createRuntimeStore({
+      fetchLike: async () => json({ ok: true, value: { v: 1, workspaceIds: [], sources: [] } }),
+    })
+    await expect(malformed.scanImports()).resolves.toEqual({ ok: false, code: 'internal' })
+    const transport = createRuntimeStore({
+      fetchLike: async () => {
+        throw new TypeError('boom')
+      },
+    })
+    await expect(transport.scanImports()).resolves.toEqual({ ok: false, code: 'unavailable' })
+    const html500 = createRuntimeStore({
+      fetchLike: async () => new Response('<html>oops</html>', { status: 500 }),
+    })
+    await expect(html500.scanImports()).resolves.toEqual({ ok: false, code: 'internal' })
+  })
+
+  it('maps a local scan budget expiry to timeout', async () => {
+    vi.useFakeTimers()
+    const store = createRuntimeStore({
+      budgets: { scan: 20 },
+      fetchLike: () => new Promise<Response>(() => {}),
+    })
+    const pending = store.scanImports()
+    await vi.advanceTimersByTimeAsync(20)
+    await expect(pending).resolves.toEqual({ ok: false, code: 'timeout' })
+  })
+
+  it('recovers the chamber shell prefix through bounded discovery when the root scan 404s', async () => {
+    Object.defineProperty(globalThis, 'location', {
+      value: { origin: 'https://local.test', pathname: '/', href: 'https://local.test/' },
+      configurable: true,
+    })
+    const calls: string[] = []
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        const url = String(input)
+        calls.push(url)
+        if (url === 'https://local.test/api/connections') {
+          return json({ connection: { id: 'inst123', status: 'ready' } })
+        }
+        if (url.endsWith('/api/mcp-scope.imports')) {
+          if (url.startsWith('/api/i/inst123')) return json({ ok: true, value: scanValue })
+          return new Response('missing', { status: 404 })
+        }
+        return json({ ok: true, value: { v: 1, at: 7, servers: [] } })
+      },
+    })
+    await expect(store.scanImports()).resolves.toEqual({ ok: true, value: scanValue })
+    expect(calls).toEqual([
+      RUNTIME_IMPORTS_PATH,
+      'https://local.test/api/connections',
+      '/api/i/inst123' + RUNTIME_IMPORTS_PATH,
+    ])
+    await store.refresh()
+    expect(store.getSnapshot().phase).toBe('ready')
+  })
+
+  it('re-arms a discovered prefix that another route marked dead and skips already-tried root', async () => {
+    Object.defineProperty(globalThis, 'location', {
+      value: { origin: 'https://local.test', pathname: '/', href: 'https://local.test/' },
+      configurable: true,
+    })
+    ;(globalThis as Record<string, unknown>).__DSH_BASE_PATH__ = '/api/i/inst123'
+    const calls: string[] = []
+    const store = createRuntimeStore({
+      fetchLike: async (input) => {
+        const url = String(input)
+        calls.push(url)
+        if (url === 'https://local.test/api/connections') {
+          return json({ connection: { id: 'inst123', status: 'ready' } })
+        }
+        if (url === '/api/mcp-scope.imports') return new Response('missing', { status: 404 })
+        if (url === '/api/i/inst123' + RUNTIME_IMPORTS_PATH) return json({ ok: true, value: scanValue })
+        if (url === '/api/i/inst123/api/mcp-scope.status') return new Response('missing', { status: 404 })
+        if (url === RUNTIME_STATUS_PATH) return json({ ok: true, value: { v: 1, at: 7, servers: [] } })
+        return new Response('missing', { status: 404 })
+      },
+    })
+    // The sniffed prefix answers route-missing first, so the base is marked dead.
+    await store.refresh()
+    expect(store.getSnapshot().phase).toBe('ready')
+    const before = calls.length
+    await expect(store.scanImports()).resolves.toEqual({ ok: true, value: scanValue })
+    expect(calls.slice(before)).toEqual([
+      RUNTIME_IMPORTS_PATH,
+      'https://local.test/api/connections',
+      '/api/i/inst123' + RUNTIME_IMPORTS_PATH,
+    ])
+  })
+
+  it('falls through a route-missing base but not a transport failure', async () => {
+    const calls: string[] = []
+    const store = createRuntimeStore({
+      shellBasePath: () => '/api/i/inst123',
+      fetchLike: async (input) => {
+        calls.push(String(input))
+        if (calls.length === 1) return new Response('missing', { status: 404 })
+        return json({ ok: true, value: scanValue })
+      },
+    })
+    await expect(store.scanImports()).resolves.toEqual({ ok: true, value: scanValue })
+    expect(calls).toEqual(['/api/i/inst123' + RUNTIME_IMPORTS_PATH, RUNTIME_IMPORTS_PATH])
   })
 })

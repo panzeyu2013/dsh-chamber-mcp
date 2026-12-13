@@ -21,9 +21,11 @@ import type {
   RuntimeSnapshot,
   RuntimeStore,
   RuntimeTestResult,
+  ScanResult,
   ToolListView,
 } from '../../src/client/runtime.ts'
-export { flush, httpServer, overridesOf, runtimeWith, stdioServer, t, viewOf } from './section-fixtures.ts'
+import type { ImportSaveOutcome } from '../../src/shared/wire.ts'
+export { viewOf } from './section-fixtures.ts'
 
 type Dictionary = Record<string, string>
 
@@ -59,6 +61,7 @@ interface RecordedWrite {
     | 'restoreScopeValues'
     | 'setServerEnabled'
     | 'unsetCredential'
+    | 'importServers'
   args: readonly unknown[]
 }
 
@@ -77,6 +80,8 @@ interface RecordedCalls {
   writes: string[]
   /** The arguments of each write, keyed by action (the acceptance contract). */
   writeArgs: RecordedWrite[]
+  /** Number of read-only import scans the section requested. */
+  scans: number
 }
 
 interface Actions {
@@ -100,6 +105,8 @@ interface Actions {
   ) => Promise<{ ok: boolean }>
   setServerEnabled?: (serverName: string, enabled: boolean) => Promise<{ ok: boolean }>
   unsetCredential?: (ref: string) => Promise<{ ok: boolean }>
+  scanServerImports?: () => Promise<ScanResult>
+  importServers?: (input: unknown) => Promise<ImportSaveOutcome>
   connectServer?: (name: string) => Promise<unknown>
   disconnectServer?: (name: string) => Promise<unknown>
   restartServer?: (name: string) => Promise<unknown>
@@ -212,6 +219,7 @@ export function mountSection(options: MountOptions): Harness {
     signOut: [],
     writes: [],
     writeArgs: [],
+    scans: 0,
   }
   const actions = options.actions ?? {}
 
@@ -298,6 +306,33 @@ export function mountSection(options: MountOptions): Harness {
     calls.writeArgs.push({ action: 'unsetCredential', args: [ref] })
     return actions.unsetCredential !== undefined ? actions.unsetCredential(ref) : { ok: true }
   }
+  const scanServerImports = async (): Promise<ScanResult> => {
+    calls.scans += 1
+    if (actions.scanServerImports !== undefined) return actions.scanServerImports()
+    return {
+      ok: true,
+      value: {
+        v: 1,
+        workspaceIds: [],
+        sources: [
+          { kind: 'codex', path: '', state: 'read', servers: [] },
+          { kind: 'claude-code', path: '', state: 'read', servers: [] },
+        ],
+      },
+    }
+  }
+  const importServers = async (input: unknown): Promise<ImportSaveOutcome> => {
+    calls.writes.push('importServers')
+    calls.writeArgs.push({ action: 'importServers', args: [input] })
+    if (actions.importServers !== undefined) return actions.importServers(input)
+    const typed = input as { servers?: readonly { id: string; name: string }[]; workspaceIds?: readonly string[] }
+    const servers = typed.servers ?? []
+    return {
+      ok: true,
+      results: servers.map((server) => ({ id: server.id, name: server.name, status: 'imported' as const })),
+      enabledWorkspaces: new Set(typed.workspaceIds ?? []).size,
+    }
+  }
   const connectServer = async (name: string): Promise<unknown> => {
     calls.connect.push(name)
     if (store !== undefined) return store.act(name, 'connect')
@@ -376,6 +411,8 @@ export function mountSection(options: MountOptions): Harness {
     restoreScopeValues: restoreScopeValues as unknown as McpScopeSectionProps['restoreScopeValues'],
     setServerEnabled: setServerEnabled as unknown as McpScopeSectionProps['setServerEnabled'],
     unsetCredential: unsetCredential as unknown as McpScopeSectionProps['unsetCredential'],
+    scanServerImports,
+    importServers: importServers as unknown as McpScopeSectionProps['importServers'],
     useRuntime: runtimeHook,
     refreshRuntime,
     connectServer,

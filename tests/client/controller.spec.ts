@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { SettingsPathOpView } from '@deepseek-ai/dsh-settings/types'
+import type { ImportServerInput } from '../../src/shared/wire.js'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import {
   McpScopeController,
@@ -17,7 +17,6 @@ import {
   serverDefEqual,
   toggleOp,
   type CredentialsGateway,
-  type ConfigFormPort,
   type ControllerOptions,
   type SaveOutcome,
 } from '../../src/client/controller.js'
@@ -31,6 +30,8 @@ import {
   type ServerDef,
   type WorkspaceOverrides,
 } from '../../src/shared/model.js'
+import { FakeScope } from '../support/settings-scope.ts'
+import { deferred } from '../support/wait.js'
 
 const stdioServer = (serverName: string, envKeys: string[] = []): ServerDef => ({
   serverName,
@@ -511,14 +512,6 @@ describe('classifySaveError', () => {
 
 type Deferred<T> = { promise: Promise<T>; resolve(value: T): void }
 
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((res) => {
-    resolve = res
-  })
-  return { promise, resolve }
-}
-
 class FakeCredentials implements CredentialsGateway {
   readonly values = new Map<string, string>()
   readonly setFail = new Set<string>()
@@ -565,104 +558,6 @@ class FakeCredentials implements CredentialsGateway {
     this.unsetCalls.push(ref)
     if (this.unsetFail.has(ref)) throw new Error(`unset refused: ${ref}`)
     this.values.delete(ref)
-  }
-}
-
-class FakeScope implements ConfigFormPort {
-  mirror: McpScopeDoc
-  revision = 1
-  writable = true
-  /** Document status the section sees; every write guard keys off it. */
-  status: 'ready' | 'loading' | 'unavailable' = 'ready'
-  /** When true, the next mutate RESOLVES without applying (host refusal). */
-  refuseNext = false
-  readonly mutateCalls: { ops: SettingsPathOpView[]; expectedRevision: number | undefined }[] = []
-  /** Gate the next mutate AFTER its revision check (cross-mount race probe). */
-  readonly mutateGates: Deferred<void>[] = []
-  private readonly listeners = new Set<() => void>()
-  private readonly log: string[] | undefined
-
-  constructor(initial: McpScopeDoc = doc([]), log?: string[]) {
-    this.mirror = structuredClone(initial)
-    this.log = log
-  }
-
-  getSnapshot(): { status: 'ready' | 'loading' | 'unavailable'; value: McpScopeDoc; revision: number; writable: boolean } {
-    return { status: this.status, value: structuredClone(this.mirror), revision: this.revision, writable: this.writable }
-  }
-
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener)
-    return () => this.listeners.delete(listener)
-  }
-
-  async mutate(ops: readonly SettingsPathOpView[], expectedRevision?: number): Promise<void> {
-    this.mutateCalls.push({ ops: ops.map((op) => ({ ...op, path: [...op.path] })), expectedRevision })
-    this.log?.push(`mutate:${expectedRevision ?? '?'}`)
-    const gate = this.mutateGates.shift()
-    if (gate !== undefined) await gate.promise
-    // Host revision fence: a stale writer is refused (the real scope client
-    // then recovers with a mirror reload and RESOLVES — modelled below).
-    if (expectedRevision !== undefined && expectedRevision !== this.revision) return
-    if (this.refuseNext) {
-      this.refuseNext = false
-      return // refusal also resolves without writing and without notifying
-    }
-    for (const op of ops) this.applyOp(op)
-    this.revision += 1
-    this.notify()
-  }
-
-  private applyOp(op: SettingsPathOpView): void {
-    const [section, workspaceId, name] = op.path as [string, string?, string?]
-    if (section === 'servers') {
-      if (op.op === 'set') {
-        this.mirror = { ...this.mirror, servers: structuredClone(op.value) as unknown as ServerDef[] }
-      }
-      return
-    }
-    if (section === 'disabled') {
-      if (workspaceId === undefined) return
-      const disabled = { ...(this.mirror.disabled ?? {}) }
-      if (op.op === 'set') disabled[workspaceId] = true
-      else delete disabled[workspaceId]
-      this.mirror = { ...this.mirror, disabled }
-      return
-    }
-    if (section !== 'overrides' || workspaceId === undefined) return
-    if (name === undefined) {
-      if (op.op === 'unset') {
-        const overrides = { ...this.mirror.overrides }
-        delete overrides[workspaceId]
-        this.mirror = { ...this.mirror, overrides }
-      }
-      return
-    }
-    const row = this.mirror.overrides[workspaceId] ?? {}
-    if (op.op === 'set') {
-      this.mirror = { ...this.mirror, overrides: { ...this.mirror.overrides, [workspaceId]: { ...row, [name]: true } } }
-      return
-    }
-    const rest = { ...row }
-    delete rest[name]
-    if (Object.keys(rest).length === 0) {
-      const overrides = { ...this.mirror.overrides }
-      delete overrides[workspaceId]
-      this.mirror = { ...this.mirror, overrides }
-    } else {
-      this.mirror = { ...this.mirror, overrides: { ...this.mirror.overrides, [workspaceId]: rest } }
-    }
-  }
-
-  /** Host-side change from elsewhere (bumps the revision like a real commit). */
-  applyExternal(next: McpScopeDoc): void {
-    this.mirror = structuredClone(next)
-    this.revision += 1
-    this.notify()
-  }
-
-  private notify(): void {
-    for (const listener of [...this.listeners]) listener()
   }
 }
 
@@ -1639,5 +1534,256 @@ describe('failureText (uncertain saves)', () => {
     expect(
       failureText(t, { ok: false, reason: 'save-failed', uncertain: true, keptSecretRefs: ['A'] }),
     ).toBe('error.saveUnknown error.conflictKeptRefs')
+  })
+})
+
+const hexId = (letter: string): string => 'imp_' + letter.repeat(32)
+const http = (serverName: string, url = 'https://example.test/mcp'): ServerDef => ({
+  serverName,
+  transport: 'streamable-http',
+  url,
+})
+
+const baseDoc = (): McpScopeDoc => ({
+  servers: [http('existing')],
+  overrides: { wsKeep: { other: true }, wsReplace: { old: true } },
+  disabled: { existing: true, target: true, untouched: true },
+})
+
+function importSetup(initial: McpScopeDoc) {
+  const scope = new FakeScope(initial)
+  const controller = new McpScopeController(scope, new FakeCredentials())
+  return { scope, controller }
+}
+describe('controller importServers', () => {
+  it('writes new rows, enables all fresh workspaces, clears imported disabled keys, and maps per-item results', async () => {
+    const { scope, controller } = importSetup(baseDoc())
+    const input = [
+      {
+        id: hexId('a'),
+        name: 'alpha',
+        definition: { transport: 'stdio', command: 'node', args: ['a.js'], cwd: '/work', env: { SECRET: 'x' } },
+      },
+      { id: 'bad-id', name: 'bad-id', definition: { transport: 'streamable-http', url: 'https://x.test/mcp' } },
+      {
+        id: hexId('b'),
+        name: 'bad name',
+        definition: { transport: 'streamable-http', url: 'https://x.test/mcp' },
+      },
+      {
+        id: hexId('c'),
+        name: 'existing',
+        definition: { transport: 'streamable-http', url: 'https://x.test/mcp' },
+      },
+      {
+        id: hexId('d'),
+        name: 'dup',
+        definition: { transport: 'streamable-http', url: 'https://x.test/mcp' },
+      },
+      {
+        id: hexId('e'),
+        name: 'dup',
+        definition: { transport: 'streamable-http', url: 'https://x.test/mcp' },
+      },
+      {
+        id: hexId('f'),
+        name: 'target',
+        definition: { transport: 'streamable-http', url: 'https://x.test/mcp' },
+      },
+    ] as unknown as ImportServerInput[]
+    const outcome = await controller.importServers({
+      servers: input,
+      workspaceIds: ['ws1', 'ws1', '__proto__'],
+    })
+    expect(outcome).toEqual({
+      ok: true,
+      enabledWorkspaces: 2,
+      results: [
+        { id: hexId('a'), name: 'alpha', status: 'imported' },
+        { id: 'bad-id', name: 'bad-id', status: 'skipped', code: 'invalid' },
+        { id: hexId('b'), name: 'bad name', status: 'skipped', code: 'invalid' },
+        { id: hexId('c'), name: 'existing', status: 'skipped', code: 'name-taken' },
+        { id: hexId('d'), name: 'dup', status: 'imported' },
+        { id: hexId('e'), name: 'dup', status: 'skipped', code: 'duplicate' },
+        { id: hexId('f'), name: 'target', status: 'imported' },
+      ],
+    })
+    expect(scope.mutateCalls).toHaveLength(1)
+    expect(scope.mutateCalls[0]!.expectedRevision).toBe(1)
+    const doc = scope.mirror
+    expect(doc.servers.map((server) => server.serverName)).toEqual(['existing', 'alpha', 'dup', 'target'])
+    expect((doc.servers[1] as unknown as Record<string, unknown>).env).toBeUndefined()
+    expect(doc.overrides.wsKeep).toEqual({ other: true })
+    expect(doc.overrides.wsReplace).toEqual({ old: true })
+    expect(doc.overrides.ws1).toEqual({ alpha: true, dup: true, target: true })
+    expect(Object.hasOwn(doc.overrides, '__proto__')).toBe(true)
+    const protoRow = Object.getOwnPropertyDescriptor(doc.overrides, '__proto__')?.value as Record<string, true>
+    expect(protoRow).toEqual({ alpha: true, dup: true, target: true })
+    expect(doc.disabled).toEqual({ existing: true, untouched: true })
+    expect(Object.hasOwn(doc.disabled ?? {}, 'target')).toBe(false)
+    expect(validateDoc(doc)).toEqual([])
+  })
+
+  it('imports beside an unrelated unclassifiable existing row without rejecting or rewriting it', async () => {
+    const badRow = { serverName: 'broken', transport: 'websocket' } as unknown as ServerDef
+    const malformedStdio = { serverName: 'malformed', transport: 'stdio', args: 7 } as unknown as ServerDef
+    const { scope, controller } = importSetup({
+      servers: [badRow, malformedStdio, http('existing')],
+      overrides: {},
+      disabled: {},
+    })
+    const outcome = await controller.importServers({
+      servers: [
+        { id: hexId('a'), name: 'alpha', definition: { transport: 'streamable-http', url: 'https://x.test/mcp' } },
+      ],
+      workspaceIds: ['ws1'],
+    })
+    expect(outcome).toEqual({
+      ok: true,
+      enabledWorkspaces: 1,
+      results: [{ id: hexId('a'), name: 'alpha', status: 'imported' }],
+    })
+    expect(scope.mutateCalls).toHaveLength(1)
+    expect(scope.mirror.servers[0]).toEqual(badRow)
+    expect(scope.mirror.servers[1]).toEqual(malformedStdio)
+    expect(scope.mirror.servers[2]).toMatchObject({ serverName: 'existing' })
+    expect(scope.mirror.servers[3]).toMatchObject({ serverName: 'alpha' })
+    expect(validateDoc(scope.mirror).some((error) => error.includes('broken'))).toBe(true)
+    expect(validateDoc(scope.mirror).some((error) => error.includes('malformed'))).toBe(true)
+  })
+
+  it('returns ok with all-skipped results and performs no write when nothing is accepted', async () => {
+    const { scope, controller } = importSetup(baseDoc())
+    const outcome = await controller.importServers({
+      servers: [
+        { id: hexId('a'), name: 'existing', definition: { transport: 'streamable-http', url: 'https://x.test/mcp' } },
+        { id: 'bad', name: 'bad', definition: { transport: 'streamable-http', url: 'https://x.test/mcp' } },
+      ],
+      workspaceIds: ['ws1'],
+    })
+    expect(outcome).toEqual({
+      ok: true,
+      enabledWorkspaces: 0,
+      results: [
+        { id: hexId('a'), name: 'existing', status: 'skipped', code: 'name-taken' },
+        { id: 'bad', name: 'bad', status: 'skipped', code: 'invalid' },
+      ],
+    })
+    expect(scope.mutateCalls).toHaveLength(0)
+  })
+
+  it('preserves a Claude project-local cwd verbatim and writes prototype-member names/workspaces own-key safely', async () => {
+    const { scope, controller } = importSetup({ servers: [], overrides: {}, disabled: {} })
+    const outcome = await controller.importServers({
+      servers: [
+        {
+          id: hexId('a'),
+          name: 'toString',
+          definition: { transport: 'stdio', command: 'node', args: ['x'], cwd: ' /repo/my project ' },
+        },
+      ],
+      workspaceIds: ['ws1', 'constructor'],
+    })
+    expect(outcome).toEqual({
+      ok: true,
+      enabledWorkspaces: 2,
+      results: [{ id: hexId('a'), name: 'toString', status: 'imported' }],
+    })
+    const row = scope.mirror.servers[0] as ServerDef & { cwd?: string }
+    expect(row.cwd).toBe(' /repo/my project ')
+    expect(Object.hasOwn(scope.mirror.overrides.ws1 ?? {}, 'toString')).toBe(true)
+    expect(Object.hasOwn(scope.mirror.overrides.constructor ?? {}, 'toString')).toBe(true)
+    expect(validateDoc(scope.mirror)).toEqual([])
+  })
+
+  it('rejects malformed top-level shapes as invalid without writing', async () => {
+    const { scope, controller } = importSetup(baseDoc())
+    const cases: unknown[] = [
+      null,
+      { servers: 'x', workspaceIds: [] },
+      { servers: [], workspaceIds: 'x' },
+      { servers: [], workspaceIds: [1] },
+      { servers: [Array(257).fill({})], workspaceIds: [] },
+      { servers: [null], workspaceIds: [] },
+      { servers: [{ id: 1, name: 'a', definition: { transport: 'streamable-http', url: 'https://x.test' } }], workspaceIds: [] },
+    ]
+    for (const input of cases) {
+      expect(await controller.importServers(input as never)).toEqual({ ok: false, reason: 'invalid' })
+    }
+    expect(scope.mutateCalls).toHaveLength(0)
+  })
+
+  it('writes new rows with zero workspaces, writing no overrides and returning enabledWorkspaces 0', async () => {
+    const { scope, controller } = importSetup({ servers: [], overrides: {} })
+    const outcome = await controller.importServers({
+      servers: [
+        { id: hexId('a'), name: 'alpha', definition: { transport: 'streamable-http', url: 'https://x.test/mcp' } },
+      ],
+      workspaceIds: [],
+    })
+    expect(outcome).toEqual({
+      ok: true,
+      results: [{ id: hexId('a'), name: 'alpha', status: 'imported' }],
+      enabledWorkspaces: 0,
+    })
+    expect(scope.mutateCalls).toHaveLength(1)
+    expect(scope.mirror.servers.map((server) => server.serverName)).toEqual(['alpha'])
+    expect(scope.mirror.overrides).toEqual({})
+  })
+
+  it('maps loading/unavailable bases and write refusals/timeouts without partial results', async () => {
+    const loadingScope = new FakeScope(baseDoc())
+    loadingScope.status = 'loading'
+    const loadingController = new McpScopeController(loadingScope, new FakeCredentials())
+    expect(await loadingController.importServers({ servers: [], workspaceIds: [] })).toEqual({
+      ok: false,
+      reason: 'invalid',
+    })
+    const unavailableScope = new FakeScope(baseDoc())
+    unavailableScope.status = 'unavailable'
+    const unavailableController = new McpScopeController(unavailableScope, new FakeCredentials())
+    expect(await unavailableController.importServers({ servers: [], workspaceIds: [] })).toEqual({
+      ok: false,
+      reason: 'save-failed',
+    })
+
+    const refused = importSetup(baseDoc())
+    refused.scope.refuseNext = true
+    expect(
+      await refused.controller.importServers({
+        servers: [
+          { id: hexId('a'), name: 'alpha', definition: { transport: 'streamable-http', url: 'https://x.test/mcp' } },
+        ],
+        workspaceIds: ['ws1'],
+      }),
+    ).toEqual({ ok: false, reason: 'conflict' })
+
+    const timed = importSetup(baseDoc())
+    timed.scope.mutateGates.push({ promise: new Promise<void>(() => {}), resolve: () => {} })
+    const timedController = new McpScopeController(timed.scope, new FakeCredentials(), { writeBudgetMs: 5 })
+    const outcome = await timedController.importServers({
+      servers: [
+        { id: hexId('a'), name: 'alpha', definition: { transport: 'streamable-http', url: 'https://x.test/mcp' } },
+      ],
+      workspaceIds: ['ws1'],
+    })
+    expect(outcome).toEqual({ ok: false, reason: 'save-failed', uncertain: true })
+  })
+
+  it('serializes queued imports so a stale writer surfaces a conflict', async () => {
+    const { scope, controller } = importSetup(baseDoc())
+    const input = {
+      servers: [{ id: hexId('a'), name: 'alpha', definition: { transport: 'streamable-http' as const, url: 'https://x.test/mcp' } }],
+      workspaceIds: ['ws1'],
+    }
+    const first = controller.importServers(input)
+    const second = controller.importServers({
+      servers: [{ id: hexId('b'), name: 'beta', definition: { transport: 'streamable-http' as const, url: 'https://y.test/mcp' } }],
+      workspaceIds: ['ws1'],
+    })
+    const [a, b] = await Promise.all([first, second])
+    expect(a.ok).toBe(true)
+    expect(b.ok).toBe(true)
+    expect(scope.mutateCalls).toHaveLength(2)
   })
 })

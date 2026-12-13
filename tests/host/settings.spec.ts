@@ -1,7 +1,7 @@
 /**
  * The `mcp-scope` settings document after the 0.1.7 migration: it IS the
  * plugin's own Loader-entry Config — a profile-patch row
- * (`{ id: 'mcp-scope', name: 'dsh-chamber-mcp', config: … }`) — and every
+ * (`{ id: 'mcp-scope', name: '@dsh-chamber/mcp', config: … }`) — and every
  * field is volatile, so a form write commits into the running fiber's
  * references in place.
  *
@@ -189,6 +189,6 @@ describe('mcp-scope Config (the entry document, every field volatile)', () => {
     expect(MCP_SCOPE_NAMESPACE).toBe('mcp-scope')
     const patch = readFileSync(join(REPO, 'cordis.patch.yml'), 'utf8')
     expect(patch).toMatch(/^\s*-\s*id:\s*mcp-scope\s*$/m)
-    expect(patch).toMatch(/^\s*name:\s*dsh-chamber-mcp\s*$/m)
+    expect(patch).toMatch(/^\s*name:\s*'@dsh-chamber\/mcp'\s*$/m)
   })
 })

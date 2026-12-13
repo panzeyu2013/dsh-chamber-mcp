@@ -74,7 +74,7 @@
  * theirs, so a second copy of this plugin (or an HMR re-apply) finds the
  * existing tag instead of stacking another stylesheet.
  */
-export const STYLE_PLUGIN = 'dsh-chamber-mcp'
+export const STYLE_PLUGIN = '@dsh-chamber/mcp'
 export const STYLE_TAG_ID = `${STYLE_PLUGIN}/client.styles.css`
 
 /** Class names of {@link css}. One entry per rule the components use. */
@@ -145,6 +145,7 @@ export const styles = {
   serverList: 'mcpScope_serverList',
   serverRow: 'mcpScope_serverRow',
   serverRowButton: 'mcpScope_serverRowButton',
+  hostRowBody: 'mcpScope_hostRowBody',
   serverRowTop: 'mcpScope_serverRowTop',
   serverRowName: 'mcpScope_serverRowName',
   serverRowTags: 'mcpScope_serverRowTags',
@@ -215,6 +216,26 @@ export const styles = {
   keyValueCell: 'mcpScope_keyValueCell',
   editorNote: 'mcpScope_editorNote',
   candidateList: 'mcpScope_candidateList',
+  checkboxRow: 'mcpScope_checkboxRow',
+  checkboxInput: 'mcpScope_checkboxInput',
+  checkboxLabel: 'mcpScope_checkboxLabel',
+  importSource: 'mcpScope_importSource',
+  importSourceTitle: 'mcpScope_importSourceTitle',
+  importSourcePath: 'mcpScope_importSourcePath',
+  importGroup: 'mcpScope_importGroup',
+  importGroupTitle: 'mcpScope_importGroupTitle',
+  importList: 'mcpScope_importList',
+  importRow: 'mcpScope_importRow',
+  importRowMain: 'mcpScope_importRowMain',
+  importRowHead: 'mcpScope_importRowHead',
+  importRowName: 'mcpScope_importRowName',
+  importTags: 'mcpScope_importTags',
+  importCommands: 'mcpScope_importCommands',
+  importCommand: 'mcpScope_importCommand',
+  importResultList: 'mcpScope_importResultList',
+  importResultItem: 'mcpScope_importResultItem',
+  importSummary: 'mcpScope_importSummary',
+  importBody: 'mcpScope_importBody',
   toast: 'mcpScope_toast',
   toastText: 'mcpScope_toastText',
   toastAction: 'mcpScope_toastAction',
@@ -304,7 +325,8 @@ export const css = `
 .mcpScope_head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 
 .mcpScope_title {
@@ -781,6 +803,7 @@ export const css = `
 }
 
 .mcpScope_fieldLabel {
+  margin: 0;
   font-size: 13px;
   line-height: 20px;
   font-weight: 500;
@@ -1211,6 +1234,7 @@ export const css = `
 .mcpScope_headActions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-left: auto;
 }
@@ -1383,6 +1407,20 @@ export const css = `
 .mcpScope_serverRowButton:focus-visible {
   outline: 2px solid var(--dsw-alias-state-business-primary);
   outline-offset: 1px;
+}
+
+.mcpScope_serverRowButton[aria-disabled="true"] {
+  cursor: default;
+}
+
+.mcpScope_hostRowBody {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 10px 12px;
+  min-width: 0;
 }
 
 .mcpScope_serverRowTop {
@@ -2099,6 +2137,194 @@ export const css = `
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
+}
+
+.mcpScope_checkboxRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mcpScope_checkboxInput {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--dsw-alias-state-business-primary);
+  cursor: pointer;
+}
+
+.mcpScope_checkboxInput:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+
+.mcpScope_checkboxInput:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.mcpScope_checkboxInput:disabled ~ .mcpScope_checkboxLabel,
+.mcpScope_checkboxInput:disabled ~ .mcpScope_importRowMain .mcpScope_importRowName {
+  cursor: default;
+}
+
+.mcpScope_checkboxLabel {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.mcpScope_importSource {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mcpScope_importSourceTitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.mcpScope_importSourcePath {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.mcpScope_importGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mcpScope_importGroupTitle {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+
+.mcpScope_importList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcpScope_importRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mcpScope_importRowMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mcpScope_importRowHead {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mcpScope_importRowName {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.mcpScope_importTags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mcpScope_importCommands {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcpScope_importCommand {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.mcpScope_importCommand .mcpScope_configValue {
+  white-space: pre-wrap;
+}
+
+.mcpScope_importResultList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcpScope_importResultItem {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mcpScope_importSummary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+  overflow-wrap: anywhere;
+}
+
+.mcpScope_importBody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mcpScope_importResultItem .mcpScope_importRowName {
+  cursor: default;
+}
+
+.mcpScope_fieldProblem:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
 }
 
 /* ---- toast ---- */

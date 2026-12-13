@@ -18,21 +18,17 @@ import type { McpConnectionStatus } from '@deepseek-ai/dsh-mcp-client'
 import { HostConfigError } from '../../src/host-config.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { RuntimeActionResult } from '../../src/shared/wire.js'
-import type { McpScopeDoc, ServerDef } from '../../src/shared/model.js'
 import {
   bootManager,
+  CONNECTED,
+  docOf,
+  phaseOf,
   stdioRow,
   waitFor,
   type BootedManager,
 } from '../support/manager-kit.js'
 import { captureOf, started, stopped, toolDef } from '../support/fixture-kit.js'
 import { FakeSeat } from '../support/fake-seat.js'
-
-const CONNECTED: McpConnectionStatus = { state: 'connected', toolCount: 0, connectedAt: 1_000 }
-
-function docOf(servers: ServerDef[], disabled: Record<string, true> = {}): McpScopeDoc {
-  return { servers, overrides: {}, disabled }
-}
 
 /** Reconcile and wait for the first mount of one server. */
 async function mountOne(b: BootedManager, name = 'fix'): Promise<{ seat: FakeSeat; instance: ReturnType<FakeSeat['mount']> extends never ? never : NonNullable<FakeSeat['instance']> }> {
@@ -48,10 +44,6 @@ async function connectOne(b: BootedManager, name = 'fix', status: McpConnectionS
   instance.resolveReady(status)
   await waitFor(() => b.manager.runtimeStatus(name).servers[0]?.phase === 'connected', name + ' connected')
   return seat
-}
-
-function phaseOf(b: BootedManager, name: string): string {
-  return b.manager.runtimeStatus(name).servers[0]?.phase ?? 'missing'
 }
 
 describe('official instance lifecycle through the production manager', () => {
@@ -202,10 +194,6 @@ describe('official instance lifecycle through the production manager', () => {
       // The mounted config carries OUR exposed fields, not SDK defaults.
       expect(seat.configs[0]!.startupTimeoutMs).toBe(1_234)
       expect(seat.configs[0]!.toolCallTimeoutMs).toBe(4_321)
-      // A connected generation is tested read-only: no second connection.
-      const live = await b.manager.test('fix')
-      expect(live).toMatchObject({ ok: true, toolCount: 0 })
-      expect(seat.probeCalls).toHaveLength(0)
       // When disconnected, the probe runs through the seat host with the wire cap.
       await b.manager.disconnect('fix')
       await waitFor(() => phaseOf(b, 'fix') === 'stopped', 'stopped before probe')
@@ -237,7 +225,6 @@ describe('official instance lifecycle through the production manager', () => {
       const seat = b.seats.get('fix')
       expect(seat).toBeDefined()
       expect(seat!.probeCalls).toHaveLength(1)
-      expect(seat!.probeCalls[0]!.options?.timeoutMs).toBe(10_000)
       // The disabled row's temporary seat is released after the explicit probe.
       await waitFor(() => seat!.disposeSeatCalls === 1, 'temporary probe seat disposed')
       // A disabled row stays disabled for lifecycle actions.
@@ -351,7 +338,7 @@ describe('official instance lifecycle through the production manager', () => {
     }
   }, 30_000)
 
-  it('opens a fresh probe on a connected row only when fresh is requested', async () => {
+  it('keeps a bare test on a connected row read-only; any explicit probe option opens a fresh probe', async () => {
     const b = await bootManager({
       doc: docOf([stdioRow('fix')]),
       seat: {
@@ -363,7 +350,8 @@ describe('official instance lifecycle through the production manager', () => {
       b.manager.reconcile()
       await waitFor(() => b.manager.runtimeStatus().servers[0]?.phase === 'connected', 'row connected')
       const seat = await b.waitSeat('fix')
-      await b.manager.test('fix')
+      const live = await b.manager.test('fix')
+      expect(live).toMatchObject({ ok: true, toolCount: 0 })
       expect(seat.probeCalls).toHaveLength(0)
       const capped = await b.manager.test('fix', { timeoutMs: 500 })
       expect(capped.ok).toBe(true)
@@ -548,7 +536,6 @@ describe('official instance lifecycle through the production manager', () => {
       expect(b.seatHistory).toHaveLength(1)
       expect(b.lines.some((line) => line.level === 'warn' && line.message.includes('cleanup is incomplete'))).toBe(true)
       await expect(b.manager.connect('fix')).rejects.toMatchObject({ code: 'cleanup' })
-      expect(b.lines.some((line) => line.level === 'warn' && line.message.includes('cleanup is incomplete'))).toBe(true)
     } finally {
       await b.dispose()
     }

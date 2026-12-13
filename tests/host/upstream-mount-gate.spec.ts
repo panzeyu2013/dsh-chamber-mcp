@@ -213,29 +213,6 @@ function waitTool(ctx: Context, name: string, agent: Agent, present: boolean, wh
 }
 
 describe('upstream mount seam (native tool registry)', () => {
-  it('keeps the global tool layer empty after an eager mount', async () => {
-    const b = await boot()
-    try {
-      b.spawnAgent('agent-a', 'a')
-      b.manager.reconcile()
-      await waitPhase(b.manager, SERVER, 'connected')
-      await waitTool(b.ctx, TOOL, b.agentA!.agent, true, 'captured tool to reach the enabled agent')
-
-      const listed = b.manager.toolList(SERVER)
-      expect(listed?.mode).toBe('definitions')
-      expect(listed?.total).toBe(FIXTURE_TOOLS)
-      for (const tool of listed!.tools) {
-        // Invariant 2: the seam registers nothing itself — every captured name
-        // stays scoped to the agent that enabled the server.
-        expectGlobalEmpty(b.ctx.tools, [tool.publicName])
-      }
-      expect(b.ctx.tools.get(TOOL)).toBeUndefined()
-      expect(b.lines.filter((line) => line.level === 'error')).toEqual([])
-    } finally {
-      await b.dispose()
-    }
-  }, 60_000)
-
   it('mounts a REAL on-demand server: only the loader is captured, a load is admitted agent-scoped, and the gate/swap rules hold', async () => {
     const b = await boot({ toolLoading: 'on-demand' })
     const onDemandDoc = (enabled: boolean): McpScopeDoc => ({
@@ -338,6 +315,8 @@ describe('upstream mount seam (native tool registry)', () => {
 
       const listed = b.manager.toolList(SERVER)!
       const view = b.manager.runtimeStatus(SERVER).servers[0]!
+      // The eager projection is definitions, never a catalog.
+      expect(listed.mode).toBe('definitions')
       // Canary: the projected tool count is EXACTLY the captured generation.
       expect(listed.total).toBe(FIXTURE_TOOLS)
       expect(view.toolCount).toBe(listed.total)

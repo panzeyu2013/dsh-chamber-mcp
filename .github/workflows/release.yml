@@ -96,7 +96,7 @@ jobs:
             echo "::error::package.json version $pkg_ver does not match requested v$tag_ver"
             exit 1
           }
-          echo "Releasing dsh-chamber-mcp@$pkg_ver"
+          echo "Releasing @dsh-chamber/mcp@$pkg_ver"
           echo "PKG_VERSION=$pkg_ver" >> "$GITHUB_ENV"
 
       - name: Compose release notes from CHANGELOG
@@ -138,7 +138,7 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: ${{ github.ref_name }}
-          name: dsh-chamber-mcp v${{ env.PKG_VERSION }}
+          name: '@dsh-chamber/mcp v${{ env.PKG_VERSION }}'
           prerelease: ${{ contains(env.PKG_VERSION, '-') }}
           body_path: .smoke/release-notes.md
           files: |
@@ -149,6 +149,6 @@ jobs:
       - name: Attach packed tarball artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: dsh-chamber-mcp-tgz
+          name: dsh-chamber-mcp-tgz # flattened tarball/repo name; artifact names cannot contain "/"
           path: .smoke/verify/dist/*.tgz*
           if-no-files-found: error

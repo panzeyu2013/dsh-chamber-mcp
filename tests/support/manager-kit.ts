@@ -10,6 +10,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
+import type { McpConnectionStatus } from '@deepseek-ai/dsh-mcp-client'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { createManager, type ManagerBudgets, type ManagerHandle } from '../../src/manager.js'
 import type { HostLogger } from '../../src/log.js'
@@ -32,7 +33,7 @@ interface RecordedSync extends ServerStateInput {
 }
 
 /** Applier stub: records every manager publication and revocation. */
-export class RecordingApplier implements AgentApplier {
+class RecordingApplier implements AgentApplier {
   readonly syncs: RecordedSync[] = []
   readonly removals: string[] = []
   readonly admissions: Array<{ agent: Agent; definition: ToolDefinition }> = []
@@ -157,6 +158,30 @@ export interface BootedManager {
   /** Wait until the manager created the seat of one server. */
   waitSeat(serverName: string): Promise<FakeSeat>
   dispose(): Promise<void>
+}
+
+/** Fixed connected status for fake seats (one stable timestamp). */
+export const CONNECTED: McpConnectionStatus = { state: 'connected', toolCount: 0, connectedAt: 1_000 }
+
+/** Runtime phase of one server, from a booted manager or a raw handle. */
+export function phaseOf(source: BootedManager | ManagerHandle, name: string): string {
+  const manager = 'manager' in source ? source.manager : source
+  return manager.runtimeStatus(name).servers[0]?.phase ?? 'missing'
+}
+
+/** Runtime failure code of one server, from a booted manager or a raw handle. */
+export function codeOf(source: BootedManager | ManagerHandle, name: string): string | undefined {
+  const manager = 'manager' in source ? source.manager : source
+  return manager.runtimeStatus(name).servers[0]?.error?.code
+}
+
+/**
+ * One server document row set with the production-shape disabled map always
+ * materialized (readDocument() always emits `disabled`; callers that model a
+ * globally disabled row pass it explicitly).
+ */
+export function docOf(servers: ServerDef[], disabled: Record<string, true> = {}): McpScopeDoc {
+  return { servers, overrides: {}, disabled }
 }
 
 function emptyDoc(): McpScopeDoc {

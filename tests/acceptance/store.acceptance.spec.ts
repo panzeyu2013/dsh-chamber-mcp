@@ -1,21 +1,15 @@
 /**
  * Acceptance checks for runtime-store behaviors that are NOT already covered
  * by tests/client/runtime.spec.ts: transport-error and non-envelope base
- * handling, old-host version skew, the silent per-server reject shape, and
- * publish/notification counts. The full deployment-base matrix and the normal
- * per-server merge/failure cases live in the owner suite.
+ * handling, old-host version skew, and publish/notification counts. The full
+ * deployment-base matrix and the normal per-server merge/failure cases live
+ * in the owner suite.
  *
  * Traceability: E3 runtime route, E8 degradation/base-path behavior.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import {
-  RUNTIME_STATUS_PATH,
-  RuntimeCallError,
-  createRuntimeStore,
-} from '../../src/client/runtime.js'
-
-const json = (body: unknown, status = 200): Response =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+import { RUNTIME_STATUS_PATH, createRuntimeStore } from '../../src/client/runtime.js'
+import { json } from '../support/runtime-fixtures.ts'
 
 interface View {
   name: string
@@ -40,10 +34,6 @@ const view = (name: string, phase = 'connected', patch: Partial<View> = {}): Vie
 
 const statusOk = (at: number, servers: View[]): Response =>
   json({ ok: true, value: { v: 1, at, servers } })
-
-/** OUR wire envelope carrying a business failure (404 not-found). */
-const business404 = (message = 'no such server'): Response =>
-  json({ ok: false, error: { code: 'not-found', message } }, 404)
 
 const setBase = (value: unknown): void => {
   ;(globalThis as Record<string, unknown>).__DSH_BASE_PATH__ = value
@@ -84,7 +74,7 @@ describe('acceptance correctness: base-path failure semantics', () => {
   })
 })
 
-describe('acceptance correctness: version skew and silent per-server refresh', () => {
+describe('acceptance correctness: version skew', () => {
   it('[correctness] version skew: an OLD host that ignores ?server= returns the full view and the merge still lands', async () => {
     // A host from before this contract has no idea about the param: it answers
     // the full view. The client must merge whatever entries arrive (no 400/404
@@ -109,28 +99,6 @@ describe('acceptance correctness: version skew and silent per-server refresh', (
     expect(snapshot.servers.beta?.phase).toBe('failed')
     expect(snapshot.error).toBeUndefined()
   })
-
-  it('[correctness] per-server refresh keeps its reject semantics with silent:true', async () => {
-    let callsSoFar = 0
-    const store = createRuntimeStore({
-      fetchLike: async () => {
-        callsSoFar += 1
-        return callsSoFar === 1 ? statusOk(10, [view('alpha')]) : business404('alpha vanished')
-      },
-    })
-    await store.refresh()
-    const before = store.getSnapshot()
-    await expect(store.refresh({ server: 'alpha', silent: true })).rejects.toBeInstanceOf(RuntimeCallError)
-    const after = store.getSnapshot()
-    // The server map, phase and global error are untouched; the per-server
-    // failure is recorded in the store-owned refresh action session (the UI
-    // needs a terminal state for the retry path), never in the global error.
-    expect(after.servers).toEqual(before.servers)
-    expect(after.phase).toBe(before.phase)
-    expect(after.at).toBe(before.at)
-    expect(after.error).toBe(before.error)
-    expect(after.actions?.alpha?.refresh?.state).toBe('failed')
-  })
 })
 
 describe('acceptance optimality: publishes and notifications', () => {
@@ -139,12 +107,12 @@ describe('acceptance optimality: publishes and notifications', () => {
       fetchLike: async () => statusOk(2, [view('a')]),
     })
     await store.refresh()
-    const notifications: string[] = []
+    let notifications = 0
     store.subscribe(() => {
-      notifications.push(JSON.stringify(store.getSnapshot()))
+      notifications += 1
     })
     await store.refresh({ silent: true })
-    expect(notifications).toHaveLength(1)
+    expect(notifications).toBe(1)
     expect(store.getSnapshot().phase).toBe('ready')
   })
 

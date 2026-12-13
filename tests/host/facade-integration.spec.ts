@@ -11,14 +11,12 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createManager, type ManagerHandle } from '../../src/manager.js'
 import type { McpScopeDoc, ServerDef } from '../../src/shared/model.js'
 import { startHttpMcpFixture, type HttpFixture } from '../support/http-fixture.js'
 import { makeLogger, stdioDef, waitFor } from '../support/fixture-kit.js'
+import { phaseOf } from '../support/manager-kit.js'
 import { mountReal } from '../support/mount-real.js'
 
 const TOKEN = 'fixture-token'
@@ -92,10 +90,6 @@ async function boot(options: { doc: McpScopeDoc; credentials?: Record<string, st
   }
 }
 
-function phaseOf(manager: ManagerHandle, name: string): string {
-  return manager.runtimeStatus(name).servers[0]?.phase ?? 'missing'
-}
-
 describe('facade integration over the official instance', () => {
   it('mounts an auth-required HTTP server through the credentials facade and executes a captured tool', async () => {
     const url = fixture.url
@@ -163,7 +157,6 @@ describe('facade integration over the official instance', () => {
   }, 40_000)
 
   it('resolves a stdio env credential through the facade without leaking the value to status or logs', async () => {
-    const work = realpathSync(mkdtempSync(join(tmpdir(), 'mcp-scope-env-')))
     const b = await boot({
       doc: {
         servers: [
@@ -180,10 +173,6 @@ describe('facade integration over the official instance', () => {
       await waitFor(() => phaseOf(b.manager, 'fix') === 'connected', 'stdio fixture connected', 20_000)
       const probe = b.ctx.tools.get('mcp__fix__env_probe')
       expect(probe).toBeUndefined() // never global
-      // The child actually received the credential value: spawn a per-agent
-      // scope and execute the captured definition through it.
-      const { factoryCtx } = { factoryCtx: undefined as unknown as Context }
-      void factoryCtx
       const status = JSON.stringify(b.manager.runtimeStatus())
       const tools = JSON.stringify(b.manager.toolList('fix'))
       expect(status).not.toContain(ENV_SECRET)
@@ -191,7 +180,6 @@ describe('facade integration over the official instance', () => {
       expect(b.lines.some((line) => line.message.includes(ENV_SECRET))).toBe(false)
       expect(b.lines.filter((line) => line.level === 'error')).toEqual([])
     } finally {
-      rmSync(work, { recursive: true, force: true })
       await b.dispose()
     }
   }, 40_000)

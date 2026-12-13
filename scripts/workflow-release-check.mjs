@@ -9,6 +9,11 @@
  *
  * Contract:
  * - concurrency group release-publish with cancel-in-progress:false;
+ * - `on.push.tags` is exactly `['v*']`, and `workflow_dispatch` exposes the
+ *   `version` (required string) and `dry_run` (boolean, required:false,
+ *   default:false) inputs;
+ * - the `release` job declares `permissions: contents: write` (creating the
+ *   GitHub Release + attaching assets);
  * - every step has exactly one run:/uses: from the allowlist; any other
  *   command or action fails the gate;
  * - Full gate `run:` is exactly `npm run check`, has no if: and no uses:;
@@ -16,7 +21,10 @@
  *   (outer parentheses/whitespace/quote variants allowed) and its `run:` is
  *   exactly `node scripts/release-guard.mjs "$PKG_VERSION"`;
  * - publish `uses:` is a 40-hex softprops/action-gh-release pin, the same
- *   exact `if:`, and `with.tag_name` is `${{ github.ref_name }}`;
+ *   exact `if:`, and its `with:` is pinned field-for-field (tag_name, name,
+ *   prerelease, body_path, files, fail_on_unmatched_files; unknown keys fail);
+ * - npm publishing stays disabled: no enabled `npm publish` command/action may
+ *   appear (the commented-out step is stripped before every check);
  * - only `continue-on-error: false` and `shell: bash` are tolerated; a
  *   block scalar in the protected steps is rejected;
  * - a step may not define both run: and uses:; reusable-workflow jobs and
@@ -38,6 +46,28 @@ const EXPECTED_GUARD_RUN = 'node scripts/release-guard.mjs "$PKG_VERSION"'
 const EXPECTED_TAG = 'github.ref_name'
 const TAG_SANITY_STEP = 'Tag/version sanity'
 const SIDECAR_STEP = 'Write tgz sha256 sidecar'
+const BLOCK_SCALAR_VALUE = /^[|>][+-]?\d*$/
+
+/** `on.push.tags` and the documented manual-dispatch inputs. */
+const EXPECTED_PUSH_TAGS = ['v*']
+const EXPECTED_DISPATCH_INPUTS = [
+  ['version', { required: 'true', type: 'string' }],
+  ['dry_run', { required: 'false', default: 'false', type: 'boolean' }],
+]
+
+/** The publish step's `with:` surface (field -> pinned scalar). */
+const EXPECTED_PUBLISH_WITH = [
+  ['name', '@dsh-chamber/mcp v${{ env.PKG_VERSION }}'],
+  ['prerelease', "${{ contains(env.PKG_VERSION, '-') }}"],
+  ['body_path', '.smoke/release-notes.md'],
+  ['fail_on_unmatched_files', 'true'],
+]
+const EXPECTED_PUBLISH_FILES = ['.smoke/verify/dist/*.tgz', '.smoke/verify/dist/*.tgz.sha256']
+const ALLOWED_PUBLISH_WITH = new Set([
+  'tag_name',
+  ...EXPECTED_PUBLISH_WITH.map(([key]) => key),
+  'files',
+])
 
 /** The Tag/version sanity block must keep these exact content lines. */
 const TAG_SANITY_LINES = {
@@ -77,6 +107,11 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 /** Quote/expression-aware inline-comment strip (a `#` in YAML scalar code). */
 function stripInlineComments(text) {
   return String(text).split('\n').map(stripLineComment).join('\n')
+}
+
+/** Comment-stripped workflow text, shared with verify-workflow-action-pins.mjs. */
+export function stripWorkflowComments(yamlText) {
+  return stripInlineComments(typeof yamlText === 'string' ? yamlText : '')
 }
 
 function stripLineComment(line) {
@@ -135,6 +170,129 @@ function yamlScalar(value) {
     if ((first === "'" && last === "'") || (first === '"' && last === '"')) return trimmed.slice(1, -1)
   }
   return trimmed
+}
+
+/**
+ * Parse indentation-delimited YAML mapping lines into a tree of
+ * `{ value, lines, children }` nodes. `lines` keeps deeper non-key lines
+ * (block-scalar content and sequence items) so trigger inputs, job permissions
+ * and the publish `with:` mapping can be asserted without a YAML dependency.
+ */
+function parseMapping(lines) {
+  const root = { value: '', lines: [], children: new Map() }
+  const stack = [{ indent: -1, node: root }]
+  for (const line of lines) {
+    if (line.trim() === '') continue
+    const indent = indentOf(line)
+    while (stack.length > 1 && indent <= stack[stack.length - 1].indent) stack.pop()
+    const parent = stack[stack.length - 1]
+    const current = parent.node
+    const inBlockScalar = current.value !== '' && BLOCK_SCALAR_VALUE.test(current.value)
+    if (!inBlockScalar && indent > parent.indent) {
+      const match = /^[ \t]*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))[ \t]*:[ \t]*(.*)$/.exec(line)
+      if (match !== null) {
+        const node = { value: (match[4] ?? '').trim(), lines: [], children: new Map() }
+        current.children.set(match[1] ?? match[2] ?? match[3] ?? '', node)
+        stack.push({ indent, node })
+        continue
+      }
+    }
+    current.lines.push(line)
+  }
+  return root
+}
+
+/** Flow (`['v*']`) or block (`- 'v*'`) YAML string list; undefined when absent. */
+function stringList(node) {
+  if (node === undefined) return undefined
+  if (node.value !== '') {
+    const value = yamlScalar(node.value)
+    if (value.startsWith('[') && value.endsWith(']')) {
+      const inner = value.slice(1, -1).trim()
+      if (inner === '') return []
+      return inner.split(',').map((part) => yamlScalar(part.trim())).filter((part) => part !== '')
+    }
+    return [value]
+  }
+  return node.lines
+    .map((line) => /^[ \t]*-[ \t]+(.*)$/.exec(line))
+    .filter((match) => match !== null)
+    .map((match) => yamlScalar((match[1] ?? '').trim()))
+}
+
+/** Trigger assertions: push tags [v*] and the manual-dispatch input schema. */
+function onProblems(text) {
+  const problems = []
+  const on = parseMapping(text.split('\n')).children.get('on')
+  if (on === undefined) {
+    problems.push('release.yml: missing the on: trigger block')
+    return problems
+  }
+  const push = on.children.get('push')
+  const tags = stringList(push?.children.get('tags'))
+  if (tags === undefined || tags.length !== EXPECTED_PUSH_TAGS.length || tags.some((tag, index) => tag !== EXPECTED_PUSH_TAGS[index])) {
+    problems.push("release.yml: on.push.tags must be exactly ['v*'] (tag pushes drive releases)")
+  }
+  if (push?.children.has('branches')) {
+    problems.push('release.yml: on.push must be tag-only (remove branches)')
+  }
+  const dispatch = on.children.get('workflow_dispatch')
+  if (dispatch === undefined) {
+    problems.push('release.yml: missing the workflow_dispatch trigger (manual release + dry-run)')
+    return problems
+  }
+  const inputs = dispatch.children.get('inputs')
+  if (inputs === undefined) {
+    problems.push('release.yml: workflow_dispatch.inputs is missing')
+    return problems
+  }
+  for (const [name, fields] of EXPECTED_DISPATCH_INPUTS) {
+    const input = inputs.children.get(name)
+    if (input === undefined) {
+      problems.push('release.yml: workflow_dispatch.inputs.' + name + ' is missing')
+      continue
+    }
+    for (const [field, expected] of Object.entries(fields)) {
+      const attr = input.children.get(field)
+      const actual = attr === undefined ? undefined : yamlScalar(attr.value)
+      if (actual !== expected) {
+        problems.push(
+          'release.yml: workflow_dispatch.inputs.' + name + '.' + field + ' must be ' + expected
+          + ' (found ' + (actual === undefined ? 'missing' : actual) + ')',
+        )
+      }
+    }
+  }
+  return problems
+}
+
+/** The release job must carry the narrow write permission the release needs. */
+function releaseJobProblems(jobs) {
+  const problems = []
+  const releaseJobs = jobs.filter((job) => job.name === 'release')
+  if (releaseJobs.length !== 1) {
+    problems.push('release.yml: expected exactly one "release" job (found ' + String(releaseJobs.length) + ')')
+    return problems
+  }
+  const permissions = parseMapping(releaseJobs[0].lines).children.get('permissions')
+  if (permissions === undefined) {
+    problems.push('release.yml: the release job must declare permissions: contents: write')
+    return problems
+  }
+  if (permissions.value !== '') {
+    problems.push('release.yml: the release job permissions must be a mapping with contents: write')
+    return problems
+  }
+  const contents = permissions.children.get('contents')
+  if (contents === undefined || yamlScalar(contents.value) !== 'write') {
+    problems.push('release.yml: the release job permissions.contents must be write (create the GitHub Release + attach assets)')
+  }
+  for (const key of permissions.children.keys()) {
+    if (key !== 'contents') {
+      problems.push('release.yml: the release job permissions.' + key + ' is not allowed (only contents: write)')
+    }
+  }
+  return problems
 }
 
 /** Parse the workflow's `jobs:` mapping into `{ name, indent, lines }` blocks. */
@@ -253,7 +411,7 @@ function attribute(step, key) {
 }
 
 function blockScalar(attr) {
-  return /^[|>][+-]?\d*$/.test(attr.value)
+  return BLOCK_SCALAR_VALUE.test(attr.value)
 }
 
 /** The executable text of a run attribute (a flow/block scalar alike). */
@@ -337,14 +495,42 @@ function canonicalCommand(attr) {
   return yamlScalar(attr.value).replace(/'/g, '"').replace(/[ \t]+/g, ' ').trim()
 }
 
-function tagNameOf(step) {
+/** Publish `with:` fields are pinned; an unknown key can silently change release semantics. */
+function publishWithProblems(step) {
   const withs = attribute(step, 'with')
-  if (withs.length !== 1) return undefined
-  const values = withs[0].lines
-    .map((line) => /^[ \t]*tag_name[ \t]*:[ \t]*(.*)$/.exec(line))
-    .filter((match) => match !== null)
-    .map((match) => yamlScalar((match[1] ?? '').trim()))
-  return values.length === 1 ? values[0] : undefined
+  if (withs.length !== 1 || withs[0].value !== '') {
+    return ['release.yml: the publish step must define a single block with: mapping']
+  }
+  const entries = parseMapping(withs[0].lines).children
+  const problems = []
+  for (const [key, expected] of EXPECTED_PUBLISH_WITH) {
+    const attr = entries.get(key)
+    const actual = attr === undefined ? undefined : yamlScalar(attr.value)
+    if (actual !== expected) {
+      problems.push(
+        'release.yml: the publish step with.' + key + ' must be ' + expected
+        + ' (found ' + (actual === undefined ? 'missing' : actual) + ')',
+      )
+    }
+  }
+  const tag = entries.get('tag_name')
+  if (tag === undefined || expressionBody(yamlScalar(tag.value)) !== EXPECTED_TAG) {
+    problems.push('release.yml: the publish step must set with.tag_name: $' + '{{ ' + EXPECTED_TAG + ' }}')
+  }
+  const files = entries.get('files')
+  const fileLines = files !== undefined && BLOCK_SCALAR_VALUE.test(files.value)
+    ? files.lines.map((line) => line.trim()).filter((line) => line !== '')
+    : undefined
+  if (fileLines === undefined || fileLines.length !== EXPECTED_PUBLISH_FILES.length
+      || fileLines.some((line, index) => line !== EXPECTED_PUBLISH_FILES[index])) {
+    problems.push('release.yml: the publish step with.files must be exactly the packed tgz + .tgz.sha256 list')
+  }
+  for (const key of entries.keys()) {
+    if (!ALLOWED_PUBLISH_WITH.has(key)) {
+      problems.push('release.yml: the publish step has an unexpected with key: ' + key)
+    }
+  }
+  return problems
 }
 
 /** Split a shell script on unquoted separators, keeping quoted text intact. */
@@ -584,6 +770,7 @@ function commandIssue(command, args) {
   if (command === 'npm') {
     if (args[0] === 'ci') return undefined
     if (args[0] === 'run' && args[1] === 'check' && args.length === 2) return undefined
+    if (args[0] === 'publish') return 'npm publish is disabled in release.yml (releases ship the packed tgz asset)'
     return 'npm subcommand is not allowlisted'
   }
   if (command === 'git') {
@@ -745,9 +932,7 @@ function stepPolicyProblems(step, name) {
     if (uses.length !== 1 || !/^softprops\/action-gh-release@[0-9a-f]{40}$/.test(yamlScalar(uses[0]?.value ?? ''))) {
       problems.push('release.yml: the publish step uses: must be exactly softprops/action-gh-release@<40-hex sha>')
     }
-    if (expressionBody(tagNameOf(step) ?? '') !== EXPECTED_TAG) {
-      problems.push('release.yml: the publish step must set tag_name: $' + '{{ ' + EXPECTED_TAG + ' }}')
-    }
+    problems.push(...publishWithProblems(step))
   }
 
   problems.push(...usesProblems(step, name))
@@ -764,7 +949,7 @@ function stepPolicyProblems(step, name) {
  */
 export function checkReleaseWorkflow(yamlText) {
   const problems = []
-  const text = stripInlineComments(typeof yamlText === 'string' ? yamlText : '')
+  const text = stripWorkflowComments(yamlText)
 
   if (!/concurrency:[ \t]*\n[ \t]*group:[ \t]*release-publish\b/.test(text)) {
     problems.push('release.yml: missing concurrency.group: release-publish')
@@ -772,9 +957,11 @@ export function checkReleaseWorkflow(yamlText) {
   if (!/cancel-in-progress:[ \t]*false\b/.test(text)) {
     problems.push('release.yml: concurrency.cancel-in-progress must be false')
   }
+  problems.push(...onProblems(text))
 
   const steps = []
   const jobs = parseJobs(text)
+  problems.push(...releaseJobProblems(jobs))
   for (const job of jobs) {
     const parsed = parseJobSteps(job)
     if (parsed.reusableUses) {

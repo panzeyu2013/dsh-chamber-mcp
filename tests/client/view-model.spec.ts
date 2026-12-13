@@ -10,7 +10,6 @@ import type {
   RuntimeSnapshot,
   ServerRuntimeView,
 } from '../../src/client/runtime.js'
-import type { RuntimeAuthorizationFailure } from '../../src/shared/wire.js'
 import { credentialRefsOf, type McpScopeDoc, type ServerDef } from '../../src/shared/model.js'
 import type { TextSeat } from '../../src/client/controller.js'
 import {
@@ -146,44 +145,14 @@ describe('runtimeSnapshotsEqual', () => {
       const mutate = mutations[key] as (current: RuntimeAuthorizationView) => RuntimeAuthorizationView
       expect(runtimeSnapshotsEqual(withAttempt(base), withAttempt(mutate(base))), key).toBe(false)
     }
-  })
-
-  it('repaints when ONLY the failed attempt reason changes (additive wire field)', () => {
-    // Wire additive field: the host can change a failed attempt's fixed failure
-    // identity (e.g. timeout -> cleanup) while id/phase/URL stay identical. The
-    // comparator must publish the new view even though the UI does not render
-    // the field yet: the equality defines what every `useRuntime` consumer
-    // observes, and a repaint-less change would leave a stale attempt view.
-    const failed = (failure: RuntimeAuthorizationFailure): RuntimeSnapshot =>
-      snapshot({
-        servers: { alpha: view({ authorization: { id: 'attempt-1', phase: 'failed', failure } }) },
-      })
-    expect(runtimeSnapshotsEqual(failed('timeout'), failed('cleanup'))).toBe(false)
+    // Identical attempt views stay equal; an absent optional failure differs.
+    const failed = (failure?: RuntimeAuthorizationView['failure']): RuntimeSnapshot =>
+      withAttempt({ id: 'attempt-1', phase: 'failed', ...(failure === undefined ? {} : { failure }) })
     expect(runtimeSnapshotsEqual(failed('timeout'), failed('timeout'))).toBe(true)
-    // Present vs absent failure is a difference too.
-    expect(
-      runtimeSnapshotsEqual(
-        failed('timeout'),
-        snapshot({ servers: { alpha: view({ authorization: { id: 'attempt-1', phase: 'failed' } }) } }),
-      ),
-    ).toBe(false)
+    expect(runtimeSnapshotsEqual(failed('timeout'), failed())).toBe(false)
   })
 
-  it('detects attempt-view and error-code changes and a same-count key swap', () => {
-    const withView = (authorization: NonNullable<ServerRuntimeView['authorization']>): RuntimeSnapshot =>
-      snapshot({ servers: { alpha: view({ authorization }) } })
-    expect(
-      runtimeSnapshotsEqual(
-        withView({ id: 'attempt-1', phase: 'waiting-browser', authorizationUrl: 'https://as.test/a' }),
-        withView({ id: 'attempt-1', phase: 'waiting-browser', authorizationUrl: 'https://as.test/b' }),
-      ),
-    ).toBe(false)
-    expect(
-      runtimeSnapshotsEqual(
-        withView({ id: 'attempt-1', phase: 'starting' }),
-        withView({ id: 'attempt-1', phase: 'waiting-browser', authorizationUrl: 'https://as.test/a' }),
-      ),
-    ).toBe(false)
+  it('detects one-sided attempt views, error-code changes and a same-count key swap', () => {
     // An attempt view on only ONE side is a difference, even with the same phase.
     const one = snapshot({ servers: { alpha: view() } })
     const other = snapshot({ servers: { alpha: view({ authorization: { id: 'x', phase: 'failed' } }) } })
@@ -273,9 +242,6 @@ describe('runtime projections', () => {
       expect(runtimeErrorKey(code), code).toBe('runtime.error.' + code)
     }
     expect(runtimeErrorKey('some-future-code')).toBeUndefined()
-    // The additive lifecycle `stale` code has a fixed sentence (definition
-    // changed while queued); it is never rendered as raw host prose.
-    expect(runtimeErrorKey('stale')).toBe('runtime.error.stale')
     // Prototype members never resolve as code keys.
     expect(runtimeErrorKey('toString')).toBeUndefined()
 

@@ -4,7 +4,7 @@
  * draft persistence, validation/focus, secrets, queueing and removal confirm.
  * Mount/helper plumbing lives in tests/support/section-kit.ts.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { webcrypto } from 'node:crypto'
 import type { ServerSaveInput } from '../../src/client/controller.ts'
 import { deriveCredentialKeyFromName } from '../../src/client/credential-key.ts'
@@ -37,9 +37,6 @@ const oauthHttp = (serverName: string, credentialKey?: string): ServerDef => ({
   transport: 'streamable-http',
   url: 'https://example.test/mcp',
   oauth: { clientId: 'client-1', ...(credentialKey === undefined ? {} : { credentialKey }) },
-})
-beforeEach(() => {
-  sessionStorage.clear()
 })
 
 describe('editor', () => {
@@ -654,7 +651,7 @@ describe('editor', () => {
   })
 
 
-describe('editor: alpha.2 advanced fields', () => {
+describe('editor: advanced fields', () => {
   it('saves the four exposed fields in ONE servers write', async () => {
     const added: ServerSaveInput[] = []
     const mounted = mountSection(

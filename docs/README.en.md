@@ -1,4 +1,4 @@
-# dsh-chamber-mcp
+# @dsh-chamber/mcp
 
 [![CI](https://github.com/panzeyu2013/dsh-chamber-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/panzeyu2013/dsh-chamber-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/panzeyu2013/dsh-chamber-mcp?display_name=tag)](https://github.com/panzeyu2013/dsh-chamber-mcp/releases)
@@ -28,6 +28,7 @@ This plugin supplies that missing piece: a **per-workspace injection gate** on t
 | Advantage | What it means |
 | --- | --- |
 | **Settings-native management** | Add, edit and remove servers in *Settings → MCP servers*, never touching `cordis.patch.yml`. UI writes commit into the **running** plugin and only cycle the affected servers — no instance restart |
+| **Codex / Claude Code import** | The host scans only the two user-level Codex/Claude Code MCP configs read-only; preview, multi-select, local-command risk confirmation and stale re-scan. Import writes the plugin's own document and enables the new servers for **all currently registered workspaces (including 0-session ones)**; future workspaces stay off and sessions outside every workspace stay invisible |
 | **Per-workspace injection, off by default** | A new server is off for **every** workspace; a new workspace or a fresh session never silently gains MCP tools. Switching a workspace off **revokes** `mcp__<serverName>__*` from that workspace's tool list — a model-visible change, not just an execution-time block |
 | **Credential refs, not secrets** | The settings document stores `${credential:REF}` template strings only — the mounted official instance resolves them at connect time and never writes a value back; values live in the dsh credentials domain, are **write-only**, and never ride an API response or a log line |
 | **An MCP-specific transcript row** | A call renders as an MCP row registered through the keyed `tool.call.toolview` slot: plug mark, `server · tool` title, transport tag, running/settled/failed/interrupted states, expandable arguments and result — not the shipped generic card |
@@ -38,18 +39,26 @@ This plugin supplies that missing piece: a **per-workspace injection gate** on t
 
 ## Quick start
 
-**v0.3.0 targets dsh 0.3.0-alpha.1**. Use Node.js `^24.22.3 || >=26.13.1`, pnpm and `dsh` on your PATH. For dsh 0.2.3-alpha.4 use [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9).
+**v0.3.1 targets dsh 0.3.0-alpha.1**. Use Node.js `^24.22.3 || >=26.13.1`, pnpm and `dsh` on your PATH. For dsh 0.2.3-alpha.4 use [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9).
+
+Starting with v0.3.1 the package is `@dsh-chamber/mcp`. The GitHub Release asset keeps npm's flattened scoped-tarball filename pattern `dsh-chamber-mcp-<version>.tgz` (for v0.3.1: `dsh-chamber-mcp-0.3.1.tgz`); once the v0.3.1 Release is published, install it with the URL below:
 
 ```sh
-dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.0/dsh-chamber-mcp-0.3.0.tgz
+dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.1/dsh-chamber-mcp-0.3.1.tgz
 # Restart dsh after installation, then open Settings.
 ```
 
-1. Open *Settings → MCP servers → Add server*. Enter a stdio command and arguments or a Streamable HTTP URL. **Import JSON or TOML…** lets you paste one or several servers and review one entry at a time. Saving and testing runs the command or connects to the remote endpoint.
+**Migrating from the old `dsh-chamber-mcp` package** (same profile already has it installed):
+
+- Remove the old package, then install the v0.3.1 asset above: `dsh plugin --profile web remove dsh-chamber-mcp`. The configuration entry id remains `mcp-scope`.
+- Edit the `id: mcp-scope` row in `$DSH_HOME/profiles/<profile>/cordis.patch.yml`: change `name: dsh-chamber-mcp` to the quoted `name: '@dsh-chamber/mcp'` (YAML requires quotes for a value starting with `@`), or delete the row's `name` key and keep only `id` and `config`.
+- Restart dsh. Without this edit the loader skips the whole row as a name mismatch (the default `dsh web` output does not surface that diagnostic), so the existing `servers` / `overrides` do not take effect (Settings shows an empty document while the data stays in the file). Do not save through Settings before fixing the row: the empty document would be written while the old configuration remains in the file.
+
+1. Open *Settings → MCP servers → Add server*. Enter a stdio command and arguments or a Streamable HTTP URL. **Import from Codex / Claude Code…** scans the two user-level configs (multi-select, local-command risk confirmation, successful-write results), or **Import JSON or TOML…** lets you paste one or several servers and review one entry at a time. Saving and testing runs the command or connects to the remote endpoint.
 2. A list row shows **status, scope and tool count** only. Open it for the detail: **Workspaces** switches this server on or off per workspace (immediate and undoable), while **Allow to run** under **Availability** is the global switch (not allowed = not started and no tools anywhere; the configuration stays on disk). A new server is **off in every workspace** by default.
 3. The **Workspaces** tab answers the mirror question — which servers a workspace can use — and batches servers on or off. The detail also carries **Tools** (search and copy), **Configuration** (definition, credential references, copy JSON), live status / diagnostics, and a **Danger zone** removal that names the affected workspaces and credentials. The list supports name and state filters.
 
-**Importing from other clients.** Paste Codex `[mcp_servers.<name>]` tables from `config.toml` or Claude Code user and project servers from `.claude.json`. Project paths distinguish duplicate names and supply the working directory for local commands. Parsing stays in the browser. Import never scans files, changes the Host MCP settings or enables a workspace. Configure environment variables, headers, OAuth and tool restrictions separately for Codex TOML and Claude Code files with projects. Remove sensitive information from arguments, URLs and paths before pasting.
+**Import from Codex / Claude Code (scan).** The Settings-header **Import from Codex / Claude Code…** action lets the host read exactly two user-level files read-only: Codex `${CODEX_HOME:-~/.codex}/config.toml` (blank env var = unset; relative paths resolve from the host cwd) and Claude Code `${CLAUDE_CONFIG_DIR:-~}/.claude.json` (user-scope entries plus each `projects.<dir>` local stdio entries and `disabledMcpServers`); repo `.mcp.json`/`.codex/config.toml` and other sources are never read. Project paths are only the local-command cwd and grouping label — they never infer a workspace. The preview lists every entry with fixed blocked reasons, source-disabled tags and exact-name exclusivity; default picks exclude project-local and source-disabled entries, and local commands require an acknowledged **risk confirmation** showing the complete command/arguments/cwd before any write. Confirming forces a second scan matched by id+digest; changed/gone/newly-blocked/newly-name-taken entries are skipped; a failed write or all-skipped never writes and returns to the preview (stale triggers a new scan), and a successful result page is always shown with `enabled in all N workspaces` and an N=0 hint. The write uses the plugin's own `mcp-scope` document in one revision-fenced mutate: new rows, an override for every currently registered workspace (including 0-session workspaces), and clearing the imported names' stale global `disabled` entries while preserving all other rows/overrides/disabled. **Future workspaces remain off by default and sessions outside every workspace still get no tools.** Scan/import reads only name/type/environment_id/command/args/cwd/url plus source disable markers (Codex `enabled`, Claude `disabledMcpServers`) and Claude project scope markers (`projects.<dir>`) and never reads or writes env/headers/OAuth/tokens/tool policies; it never writes the official mcpManager config or credentials, and rejects `${...}`, URL query/userinfo/fragment, inline credentials/control characters and edge-whitespace args more strictly than upstream. The existing **Import JSON or TOML…** paste entry keeps its independent tolerant parsing, warnings and "source disabled → global disabled" semantics.
 
 ## What one session receives
 
@@ -72,7 +81,7 @@ The configuration *is* the plugin's own Loader-entry Config — one row in the p
 
 ```yaml
 - id: mcp-scope
-  name: dsh-chamber-mcp
+  name: '@dsh-chamber/mcp'
   config:
     servers:                        # serverName is the identity
       - serverName: github
@@ -118,6 +127,8 @@ Temporary files, the Node compile cache and intermediate coverage reports live i
 
 The job limit defaults to the smaller of 14 and the available CPU count. Set `DSH_TEST_JOBS` or override it with `--jobs 4`. The coverage summary is in `.coverage/coverage-summary.json` and profiles are under `.scratch/check-profiles/`. The full gate retains `lib/` and `.smoke/verify/dist/*.tgz`.
 
+The GitHub Release asset is the install entry point (see the [release guide](RELEASE.md)). To build a local candidate from the repository root, `npm run pack:tgz` writes `.smoke/dsh-chamber-mcp-<version>.tgz`, installable with `dsh plugin --profile web add ./.smoke/dsh-chamber-mcp-<version>.tgz`.
+
 ## Troubleshooting
 
 | Symptom | What to do |
@@ -137,7 +148,7 @@ The job limit defaults to the smaller of 14 and the available CPU count. Set `DS
 ## Uninstall
 
 ```sh
-dsh plugin --profile web remove dsh-chamber-mcp   # then restart the instance
+dsh plugin --profile web remove @dsh-chamber/mcp   # then restart the instance
 ```
 
 Removing the package stops the servers and drops the settings section; the data remains in the profile patch row `- id: mcp-scope` (delete that row to remove it) and the related refs must be deleted from `$DSH_HOME/.credentials.yaml` by hand (values are write-only, so the UI cannot read them back). OAuth grants live in the same credentials domain (`mcp-client/` namespace) and must be deleted by hand too.
@@ -148,11 +159,11 @@ Removing the package stops the servers and drops the settings section; the data 
 | --- | --- |
 | [`../README.md`](../README.md) | The Chinese README (primary) |
 | [`design.md`](design.md) | Architecture: host/browser halves, mounted-official-instance + per-workspace injection model, settings document, seat lifecycle, OAuth O2, wire vocabulary, behaviour-change ledger, UI layout reference |
-| [`acceptance.md`](acceptance.md) | Requirement/cut matrix (R1–R4 / E1–E15 / C1–C6), known limitations and verification for 0.2.7–0.3.0 |
+| [`acceptance.md`](acceptance.md) | Requirement/cut matrix (R1–R4 / E1–E16 / C1–C6), known limitations and verification for 0.2.7–0.3.1 |
 | [`RELEASE.md`](RELEASE.md) | Release & CI runbook |
 
 ## License
 
 [MIT](../LICENSE). Adopted from the reference implementation `@deepseek-ai/dsh-mcp-client` (Copyright © 2026 DeepSeek, MIT) are the capture-façade/applier glue, the `mcp__` tool-naming contract and the OAuth credential-key / sign-out semantics; transport and sync/generation-swap are owned by the mounted official instance and are no longer mirrored here. See `LICENSE` for the attribution notice.
 
-The browser bundle includes `smol-toml` under BSD-3-Clause. See [LICENSE](../LICENSE) for the notice.
+The host runtime (`dependencies`, emitted un-bundled by tsc) and the browser bundle both use `smol-toml` under BSD-3-Clause. See [LICENSE](../LICENSE) for the notice.

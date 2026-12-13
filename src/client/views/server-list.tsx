@@ -42,6 +42,7 @@ export interface ServerListViewProps {
   onOpen(serverName: string): void
   onAdd(): void
   onImport(): void
+  onImportScan(): void
   writable: boolean
 }
 
@@ -207,6 +208,14 @@ export function ServerListView(props: ServerListViewProps): ReactNode {
                 onClick={props.onImport}
               >
                 {t('empty.importClipboard')}
+              </button>
+              <button
+                type="button"
+                className={cx(styles.button, styles.buttonOutline)}
+                disabled={!props.writable}
+                onClick={props.onImportScan}
+              >
+                {t('importScan.action')}
               </button>
             </>
           }

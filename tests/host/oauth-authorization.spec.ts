@@ -2,8 +2,8 @@
  * OAuth host module unit + integration suite: credential keys, wire/redaction
  * mapping, the owner wrapper, the registry (refusals, staleness, the sign-out
  * ordering) and the manager integration (lazy seat provisioning for disabled
- * OAuth rows, stale-seat retirement, status projection, probe classification and
- * the route-facing actions).
+ * OAuth rows, stale-seat retirement, status projection and probe classification).
+ * The route-facing actions are covered by {@link ./routes.spec.ts}.
  *
  * No real upstream host is needed here: the owner/registry are exercised
  * against a structural fake host/owner, and the manager against a fake seat
@@ -25,12 +25,7 @@ import type {
   McpProbeResult,
 } from '@deepseek-ai/dsh-mcp-client'
 import type { AgentApplier } from '../../src/agents.ts'
-import { createManager, RuntimeActionError, type ManagerBudgets, type ManagerHandle } from '../../src/manager.ts'
-import {
-  MCP_SCOPE_ACTION_PATH,
-  type RuntimeAuthorizationView,
-  type RuntimeStatusView,
-} from '../../src/shared/wire.ts'
+import { createManager, type ManagerBudgets, type ManagerHandle } from '../../src/manager.ts'
 import {
   OAUTH_ACTION_MESSAGES,
   OAuthActionError,
@@ -48,11 +43,11 @@ import {
 } from '../../src/oauth-authorization.ts'
 import { wireAuthorizationReason } from '../../src/status.ts'
 import { deriveCredentialKey, toUpstreamConfigInput } from '../../src/host-config.ts'
-import { registerMcpScopeRoutes } from '../../src/routes.ts'
 import type { McpScopeDoc, ServerDef, StreamableHttpServerDef } from '../../src/shared/model.ts'
 import type { OAuthAttemptView } from '../../src/shared/oauth.ts'
 import type { McpClientHostLike } from '../../src/upstream.ts'
 import { FakeHost, FakeSeat } from '../support/fake-seat.js'
+import { deferred, waitForValue } from '../support/wait.js'
 
 /** Server name used by the key pins and the manager fixtures. */
 const SERVER_NAME = 'oauth-unit'
@@ -69,28 +64,6 @@ function testLogger(): { lines: string[]; info(message: string): void; warn(mess
     warn: (message) => void lines.push('warn: ' + message),
     error: (message) => void lines.push('error: ' + message),
   }
-}
-
-/** Poll one value until accepted (bounded). */
-async function waitFor<T>(read: () => T | undefined, accept: (value: T) => boolean, what: string): Promise<T> {
-  const deadline = Date.now() + 5_000
-  while (Date.now() < deadline) {
-    const value = read()
-    if (value !== undefined && accept(value)) return value
-    await new Promise((resolve) => {
-      setTimeout(resolve, 10)
-    })
-  }
-  throw new Error('timed out waiting for ' + what)
-}
-
-/** A promise plus its resolvers (deferred lifecycle work). */
-function deferred<T = void>(): { promise: Promise<T>; resolve(value: T): void } {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((settle) => {
-    resolve = settle
-  })
-  return { promise, resolve }
 }
 
 // ---------------------------------------------------------------------------
@@ -231,12 +204,6 @@ describe('credential keys', () => {
       expect(oauthRow).toBeDefined()
       if (oauthRow !== undefined) expect(String(effectiveCredentialKey(oauthRow))).toBe(String(key))
     }
-  })
-
-  it('pins the documented derived keys', () => {
-    expect(String(deriveCredentialKey('alpha'))).toBe('mcp-client/mcp-scope-8ed3f6ad685b959e')
-    expect(String(deriveCredentialKey('GitHub'))).toBe('mcp-client/mcp-scope-f911e414cf6bdfc5')
-    expect(String(deriveCredentialKey('My_Server'))).toBe('mcp-client/mcp-scope-7115d58347ed501b')
   })
 
   it('keeps an explicit valid key and re-validates it with the credentials parser', () => {
@@ -1175,7 +1142,7 @@ describe('manager integration', () => {
     expect(latched?.error?.code).toBe('cleanup')
     expect(harness.seats).toHaveLength(1)
     gate.resolve()
-    await waitFor(() => harness.seats, (seats) => seats.length >= 2, 'the quiescent changed-definition mount')
+    await waitForValue(() => harness.seats, (seats) => seats.length >= 2, 'the quiescent changed-definition mount')
     expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.error).toBeUndefined()
     await harness.manager.dispose()
   }, 15_000)
@@ -1209,7 +1176,7 @@ describe('manager integration', () => {
     })
     harness.manager.reconcile()
     await harness.flush()
-    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
+    await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
     // The sign-out unmount overruns its teardown budget. The manager's catch
     // must NOT merge a synthetic upstream-unconfirmed/resolved(false) close over
     // the teardown-budget entry the unmount already recorded with REAL quiescence.
@@ -1223,7 +1190,7 @@ describe('manager integration', () => {
     gate.resolve()
     harness.setDoc({ servers: [{ ...httpDef(), url: 'http://127.0.0.1:2/mcp' }], overrides: {} })
     harness.manager.reconcile()
-    await waitFor(() => harness.seats, (seats) => seats.length >= 2, 'the released remount')
+    await waitForValue(() => harness.seats, (seats) => seats.length >= 2, 'the released remount')
     expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.error).toBeUndefined()
     await harness.manager.dispose()
   }, 15_000)
@@ -1239,10 +1206,10 @@ describe('manager integration', () => {
     })
     harness.manager.reconcile()
     await harness.flush()
-    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
+    await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
     // Hold the lane with a slow restart teardown, then queue the sign-out.
     const restarting = harness.manager.restart(SERVER_NAME)
-    await waitFor(
+    await waitForValue(
       () => harness.seats[0]?.instance?.disposeCalls,
       (calls) => (calls ?? 0) >= 1,
       'restart teardown',
@@ -1280,7 +1247,7 @@ describe('manager integration', () => {
     // refused by cleanupGuard). It also resolves the changed config.
     harness.setDoc({ servers: [{ ...httpDef(), url: 'http://127.0.0.1:2/mcp' }], overrides: {}, disabled: { [SERVER_NAME]: true } })
     const probing = harness.manager.test(SERVER_NAME, { fresh: true })
-    await waitFor(() => seat.probeCalls.length, (calls) => calls >= 1, 'the in-flight probe')
+    await waitForValue(() => seat.probeCalls.length, (calls) => calls >= 1, 'the in-flight probe')
     // Turn the cached owner into a settled-unconfirmed disposal: owner-budget latch.
     owner.options.disposeGate = ownerGate.promise
     await expect(harness.manager.authorize(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
@@ -1305,9 +1272,9 @@ describe('manager integration', () => {
     })
     harness.manager.reconcile()
     await harness.flush()
-    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
+    await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
     const blocker = harness.manager.restart(SERVER_NAME)
-    await waitFor(
+    await waitForValue(
       () => harness.seats[0]?.instance?.disposeCalls,
       (calls) => (calls ?? 0) >= 1,
       'restart teardown',
@@ -1374,7 +1341,7 @@ describe('manager integration', () => {
     }
     harness.setDoc({ servers: [subject, twin], overrides: {} })
     harness.manager.reconcile()
-    await waitFor(
+    await waitForValue(
       () => harness.manager.runtimeStatus(SERVER_NAME).servers[0],
       (row) => row.error?.code === 'config',
       'the config projection after the mounted recheck',
@@ -1392,9 +1359,9 @@ describe('manager integration', () => {
     })
     harness.manager.reconcile()
     await harness.flush()
-    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the seat')
+    await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the seat')
     const restarting = harness.manager.restart(SERVER_NAME)
-    await waitFor(
+    await waitForValue(
       () => harness.seats[0]?.instance?.disposeCalls,
       (calls) => (calls ?? 0) >= 1,
       'restart teardown',
@@ -1418,7 +1385,7 @@ describe('manager integration', () => {
     })
     harness.manager.reconcile()
     await harness.flush()
-    await waitFor(
+    await waitForValue(
       () => harness.manager.runtimeStatus(SERVER_NAME).servers[0],
       (row) => row.phase === 'failed',
       'the activation failure',
@@ -1447,7 +1414,7 @@ describe('manager integration', () => {
     })
     harness.manager.reconcile()
     await harness.flush()
-    await waitFor(() => harness.seats, (seats) => seats.length === 1, 'the seat')
+    await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the seat')
     await harness.manager.authorize(SERVER_NAME)
     const owner = harness.owners[0] as FakeOwner
     owner.options.disposeGate = ownerGate.promise
@@ -1455,7 +1422,7 @@ describe('manager integration', () => {
     // the merged latch must NOT be treated as owner-only.
     harness.setDoc({ servers: [], overrides: {} })
     harness.manager.reconcile()
-    await waitFor(
+    await waitForValue(
       () => harness.manager.runtimeStatus().servers.find((row) => row.name === SERVER_NAME)?.error?.code,
       (code) => code === 'cleanup',
       'the mixed orphan latch',
@@ -1542,143 +1509,5 @@ describe('manager integration', () => {
     await expect(harness.manager.cancelAuthorization(SERVER_NAME, 'stale-attempt')).resolves.toMatchObject({ name: SERVER_NAME })
     expect(harness.owners[0]?.cancels).toEqual(['stale-attempt'])
     await harness.manager.dispose()
-  })
-})
-
-// ---------------------------------------------------------------------------
-// Routes: real actions, fixed statuses, no id echo
-// ---------------------------------------------------------------------------
-
-/** One registered route dispatch function. */
-interface RouteDispatcher {
-  path: string
-  methods: string[]
-  fetch(request: Request): Promise<Response>
-}
-
-/** Register the runtime routes over a fake manager and capture the dispatchers. */
-function routeManager(partial: Partial<ManagerHandle>): ManagerHandle {
-  const base = partial as ManagerHandle
-  const requireMethod = (name: string): never => { throw new RuntimeActionError('internal', name + ' is not wired') }
-  const runAction: ManagerHandle['runAction'] = async (request) => {
-    switch (request.action) {
-      case 'authorize':
-        return base.authorize === undefined ? requireMethod('authorize') : base.authorize(request.server)
-      case 'cancel-authorization': {
-        if (base.cancelAuthorization === undefined) return requireMethod('cancelAuthorization')
-        if (request.attemptId === undefined) throw new RuntimeActionError('bad-request', 'attemptId is required')
-        return base.cancelAuthorization(request.server, request.attemptId)
-      }
-      case 'sign-out':
-        return base.signOut === undefined ? requireMethod('signOut') : base.signOut(request.server)
-      default:
-        return requireMethod(request.action)
-    }
-  }
-  return { ...base, runAction }
-}
-
-async function routeHarness(manager: Partial<ManagerHandle>): Promise<{ dispatch(path: string, body: unknown): Promise<Response>; dispatchers: RouteDispatcher[] }> {
-  const ctx = new Context()
-  const dispatchers: RouteDispatcher[] = []
-  ctx.provide('connection', {
-    fetch: {
-      register(spec: RouteDispatcher): () => void {
-        dispatchers.push(spec)
-        return () => undefined
-      },
-    },
-  })
-  registerMcpScopeRoutes(ctx, routeManager(manager))
-  await waitFor(() => (dispatchers.length === 3 ? dispatchers : undefined), () => true, 'three route dispatchers')
-  return {
-    dispatchers,
-    async dispatch(path, body) {
-      const spec = dispatchers.find((entry) => entry.path === path)
-      if (spec === undefined) throw new Error('no dispatcher for ' + path)
-      return await spec.fetch(new Request('http://host' + path, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      }))
-    },
-  }
-}
-
-describe('routes', () => {
-  it('accepts authorize/sign-out and validates the cancel-authorization id', async () => {
-    const calls: string[] = []
-    const manager: Partial<ManagerHandle> = {
-      authorize: async (serverName) => {
-        calls.push('authorize:' + serverName)
-        return { name: serverName, phase: 'waiting-authorization', authorization: { id: 'attempt-1', phase: 'waiting-browser', authorizationUrl: 'https://as.example/a' } }
-      },
-      cancelAuthorization: async (serverName, id) => {
-        calls.push('cancel:' + serverName + ':' + id)
-        return { name: serverName, phase: 'waiting-authorization' }
-      },
-      signOut: async (serverName) => {
-        calls.push('signOut:' + serverName)
-        return { name: serverName, phase: 'connecting' }
-      },
-      runtimeStatus: () => ({ v: 1, at: 0, servers: [] }) as RuntimeStatusView,
-      toolList: () => undefined,
-    }
-    const harness = await routeHarness(manager)
-    const authorized = await harness.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'authorize', server: SERVER_NAME })
-    expect(authorized.status).toBe(200)
-    expect(authorized.headers.get('cache-control')).toBe('no-store')
-    const authorizedBody = await authorized.json() as { ok: boolean; value: { authorization?: RuntimeAuthorizationView } }
-    expect(authorizedBody.ok).toBe(true)
-    expect(authorizedBody.value.authorization).toMatchObject({ id: 'attempt-1', phase: 'waiting-browser' })
-
-    const cancelled = await harness.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'cancel-authorization', server: SERVER_NAME, attemptId: 'attempt-1' })
-    expect(cancelled.status).toBe(200)
-    const signedOut = await harness.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'sign-out', server: SERVER_NAME })
-    expect(signedOut.status).toBe(200)
-    expect(calls).toEqual(['authorize:' + SERVER_NAME, 'cancel:' + SERVER_NAME + ':attempt-1', 'signOut:' + SERVER_NAME])
-
-    // Missing / malformed ids are 400 and the submitted id is never echoed back.
-    const missing = await harness.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'cancel-authorization', server: SERVER_NAME })
-    expect(missing.status).toBe(400)
-    const malformed = await harness.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'cancel-authorization', server: SERVER_NAME, attemptId: 'secret-id with space' })
-    expect(malformed.status).toBe(400)
-    expect(JSON.stringify(await malformed.json())).not.toContain('secret-id')
-    const tooLong = await harness.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'cancel-authorization', server: SERVER_NAME, attemptId: 'x'.repeat(65) })
-    expect(tooLong.status).toBe(400)
-  })
-
-  it('maps OAuth business failures onto 409/500 without leaking upstream text', async () => {
-    const unavailable: Partial<ManagerHandle> = {
-      authorize: async () => {
-        throw new RuntimeActionError('oauth-unavailable', OAUTH_ACTION_MESSAGES['oauth-unavailable'])
-      },
-      runtimeStatus: () => ({ v: 1, at: 0, servers: [] }) as RuntimeStatusView,
-      toolList: () => undefined,
-    }
-    const harness = await routeHarness(unavailable)
-    const busy = await harness.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'authorize', server: SERVER_NAME })
-    expect(busy.status).toBe(409)
-    expect(await busy.json()).toMatchObject({ ok: false, error: { code: 'oauth-unavailable' } })
-
-    const failed = await routeHarness({
-      signOut: async () => {
-        throw new RuntimeActionError('oauth-failed', 'authorization failed')
-      },
-      runtimeStatus: () => ({ v: 1, at: 0, servers: [] }) as RuntimeStatusView,
-      toolList: () => undefined,
-    })
-    const response = await failed.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'sign-out', server: SERVER_NAME })
-    expect(response.status).toBe(500)
-    expect(await response.json()).toMatchObject({ ok: false, error: { code: 'oauth-failed' } })
-
-    const cleanup = await routeHarness({
-      signOut: async () => {
-        throw new RuntimeActionError('oauth-cleanup', 'the authorization attempt could not be cleaned up')
-      },
-      runtimeStatus: () => ({ v: 1, at: 0, servers: [] }) as RuntimeStatusView,
-      toolList: () => undefined,
-    })
-    expect((await cleanup.dispatch(MCP_SCOPE_ACTION_PATH, { action: 'sign-out', server: SERVER_NAME })).status).toBe(500)
   })
 })

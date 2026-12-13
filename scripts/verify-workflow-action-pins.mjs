@@ -19,15 +19,18 @@
  *   correctly ordered, their `if:` must negate dry_run and be push-only, and
  *   no other step may mutate a GitHub Release.
  * - ci.yml runs the same chain on push main/master, tags v*, and PRs, and is
- *   also dispatchable (self-hosted smoke lane).
- * - Installs use `npm ci` (frozen) — never bare `npm install`.
+ *   also dispatchable (self-hosted smoke lane); the trigger checks run on the
+ *   comment-stripped text so a commented-out `# tags: ['v*']` / `# workflow_dispatch:`
+ *   cannot satisfy them.
+ * - Installs use `npm ci` (frozen) — never `npm install`, including inside
+ *   `run: |` / `run: >` block scalars.
  *
  * Run: node scripts/verify-workflow-action-pins.mjs  (npm run verify:workflows)
  */
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkReleaseWorkflow } from './workflow-release-check.mjs'
+import { checkReleaseWorkflow, stripWorkflowComments } from './workflow-release-check.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const workflowsDir = join(root, '.github', 'workflows')
@@ -83,22 +86,62 @@ for (const file of workflowFiles) {
   }
 }
 
+/**
+ * Executable `run:` values of a comment-stripped workflow: inline scalars and
+ * the full bodies of `run: |` / `run: >` block scalars (deeper-indented lines
+ * belong to the block until a line returns to the key's indentation).
+ */
+function runScripts(text) {
+  const scripts = []
+  const lines = text.split('\n')
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    const match = /^([ \t]*)(?:-[ \t]+)?(?:"run"|'run'|run)[ \t]*:[ \t]*(.*)$/.exec(line)
+    if (match === null) continue
+    const indent = (match[1] ?? '').length
+    const value = (match[2] ?? '').trim()
+    if (/^[|>][+-]?\d*$/.test(value)) {
+      const body = []
+      let cursor = index + 1
+      for (; cursor < lines.length; cursor += 1) {
+        const child = lines[cursor] ?? ''
+        if (child.trim() === '') {
+          body.push('')
+          continue
+        }
+        if ((/^[ \t]*/.exec(child)?.[0].length ?? 0) <= indent) break
+        body.push(child)
+      }
+      scripts.push(body.join('\n'))
+      index = cursor - 1
+      continue
+    }
+    scripts.push(value)
+  }
+  return scripts
+}
+
 // Structural release invariants (pure, mutation-tested in
 // tests/host/release-workflow.spec.ts): this script only reads, prints and exits.
 for (const problem of checkReleaseWorkflow(releaseYaml)) fail(problem)
 
-// ci.yml trigger parity
-if (!/tags:\s*\n\s*- 'v\*'|tags:\s*\[['\"]v\*['\"]\]/.test(ciYaml)) {
+// ci.yml trigger parity — on the comment-stripped text, so comments can never
+// masquerade as a real trigger.
+const ciActive = stripWorkflowComments(ciYaml)
+if (!/(?:tags:[ \t]*\[[ \t]*['"]v\*['"][ \t]*\])|(?:tags:[ \t]*\n[ \t]*-[ \t]+['"]v\*['"])/.test(ciActive)) {
   fail('ci.yml: push tags [v*] must run the same validation chain as main/PR (chamber norm)')
 }
-if (!/workflow_dispatch/.test(ciYaml)) {
+if (!/^[ \t]*['"]?workflow_dispatch['"]?[ \t]*:/m.test(ciActive)) {
   fail('ci.yml: workflow_dispatch missing (self-hosted smoke job is dead config without it)')
 }
 
-// Frozen installs only
+// Frozen installs only: inspect every inline run: and every |/> block body.
 for (const [name, text] of [['ci.yml', ciYaml], ['release.yml', releaseYaml]]) {
-  if (/run:\s*[^\n]*\bnpm install\b(?!\s*--)/.test(text)) {
-    fail(`${name}: bare npm install would silently rewrite the lockfile — use npm ci`)
+  for (const script of runScripts(stripWorkflowComments(text))) {
+    if (/\bnpm install\b/.test(script)) {
+      fail(`${name}: npm install would silently rewrite the lockfile — use npm ci`)
+      break
+    }
   }
 }
 

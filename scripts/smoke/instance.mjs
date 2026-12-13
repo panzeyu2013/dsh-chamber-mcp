@@ -85,7 +85,9 @@ export function packPluginTgz() {
     // npm must never write to the (possibly read-only) user HOME.
     env: { ...process.env, npm_config_cache: join(WORK, 'npm-cache') },
   })
-  packed = join(SMOKE, `${meta.name}-${meta.version}.tgz`)
+  // npm flattens @scope/name to scope-name in the tarball filename.
+  const stem = meta.name.replace(/^@/u, '').replace('/', '-')
+  packed = join(SMOKE, `${stem}-${meta.version}.tgz`)
   return packed
 }
 
@@ -183,7 +185,7 @@ export class Instance {
     const anchorVersion = cliVersion(ANCHOR_CLI)
     if (!semver.satisfies(anchorVersion, PEER_RANGE, { includePrerelease: true })) {
       throw new Error(
-        `anchor CLI is dsh@${anchorVersion} (${ANCHOR_CLI}); dsh-chamber-mcp declares its @deepseek-ai/dsh-* peers as "${PEER_RANGE}" — ` +
+        `anchor CLI is dsh@${anchorVersion} (${ANCHOR_CLI}); @dsh-chamber/mcp declares its @deepseek-ai/dsh-* peers as "${PEER_RANGE}" — ` +
         'point DSH_ANCHOR_CLI at a CLI inside that range (see docs/RELEASE.md §Pre-tag checklist)',
       )
     }

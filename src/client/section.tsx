@@ -29,6 +29,7 @@ import type {
   RuntimeRefreshOptions,
   RuntimeSnapshot,
   RuntimeTestResult,
+  ScanResult,
   ServerActionSessions,
   ToolListView,
 } from './runtime.js'
@@ -39,6 +40,7 @@ import { WorkspaceListView } from './views/workspace-list.js'
 import { WorkspaceDetailView } from './views/workspace-detail.js'
 import { HostListView } from './views/host-list.js'
 import { ServerEditor } from './views/server-editor.js'
+import { ImportDialog } from './views/import-dialog.js'
 import { ConfirmDialog, InlineNotice, Tabs } from './components/ui.js'
 import { useWriteQueue } from './hooks/use-write-queue.js'
 import { EMPTY_DRAFT, draftFromServer } from './draft.js'
@@ -57,6 +59,17 @@ import {
   workspaceListStatusOf,
   type WorkspaceListHook,
 } from './workspaces.js'
+import type { ImportResultView, ImportSaveOutcome } from '../shared/wire.js'
+import {
+  defaultImportPicks,
+  importItemsOf,
+  importServerInputsOf,
+  isImportable,
+  saveFailureKey,
+  scanErrorKey,
+  toggleImportPick,
+  type ImportDialogState,
+} from './import-flow.js'
 
 /** Locale seat type of this section's namespace. */
 export type SectionT = TranslateNS<typeof NS>
@@ -99,6 +112,10 @@ export interface McpScopeSectionProps {
   cancelAuthorization(serverName: string, attemptId: string): Promise<void>
   signOutServer(serverName: string): Promise<void>
   loadTools(serverName: string): Promise<ToolListView>
+  /** Read-only host-file import scan (new additive route, never raw text). */
+  scanServerImports(): Promise<ScanResult>
+  /** Atomic host-file import write through the existing controller pipeline. */
+  importServers: McpScopeFace['importServers']
 }
 
 type BaseView =
@@ -279,6 +296,8 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   const activeConfirmId = useRef<number | null>(null)
   const [autoTestName, setAutoTestName] = useState<string | null>(null)
   const [editorAutoImport, setEditorAutoImport] = useState(false)
+  const [importState, setImportState] = useState<ImportDialogState>({ phase: 'closed' })
+  const importScanSeq = useRef(0)
   /** Popup-blocked fallback URL per server (the attempt itself is host-owned). */
   const [authorizationFallback, setAuthorizationFallback] = useState<Readonly<Record<string, string>>>({})
   /** A mutating retry awaiting its second confirmation (unknown outcome). */
@@ -864,6 +883,251 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     setView({ kind: 'editor', mode: 'edit', name: serverName, returnTo: { kind: 'server', name: serverName } })
   }
 
+  /** Run one scan (open / rescan / retry); only the latest sequence publishes. */
+  function requestImportScan(): Promise<ScanResult> {
+    try {
+      return Promise.resolve(props.scanServerImports())
+    } catch {
+      return Promise.resolve({ ok: false, code: 'internal' })
+    }
+  }
+
+  function beginImportScan(failedStale = false, stalePreview = false): void {
+    const scan = ++importScanSeq.current
+    setImportState({ phase: 'scanning' })
+    void requestImportScan()
+      .then((result) => {
+        if (!alive.current || scan !== importScanSeq.current) return
+        if (!result.ok) {
+          setImportState({
+            phase: 'failed',
+            messageKey: scanErrorKey(result.code),
+            ...(failedStale || stalePreview ? { stale: true } : {}),
+          })
+          return
+        }
+        const value = result.value
+        setImportState({
+          phase: 'preview',
+          scan,
+          sources: value.sources,
+          workspaceIds: value.workspaceIds,
+          picks: defaultImportPicks(value.sources),
+          stale: stalePreview,
+          risk: { phase: 'idle' },
+          importing: false,
+        })
+      })
+      .catch(() => {
+        if (!alive.current || scan !== importScanSeq.current) return
+        setImportState({
+          phase: 'failed',
+          messageKey: 'importScan.error.internal',
+          ...(failedStale || stalePreview ? { stale: true } : {}),
+        })
+      })
+  }
+
+  function openImportScan(): void {
+    if (!writable) return
+    setFailure(null)
+    setAutoTestName(null)
+    beginImportScan()
+  }
+
+  function rescanImportDialog(): void {
+    if (importState.phase === 'preview' && importState.importing) return
+    beginImportScan()
+  }
+
+  function retryImportScan(): void {
+    const stale = importState.phase === 'failed' && importState.stale === true
+    beginImportScan(stale, stale)
+  }
+
+  function closeImportDialog(): void {
+    if (importState.phase === 'preview' && importState.importing) return
+    importScanSeq.current += 1
+    setImportState({ phase: 'closed' })
+  }
+
+  function doneImportDialog(): void {
+    importScanSeq.current += 1
+    setImportState({ phase: 'closed' })
+    setServerQuery('')
+    setServerFilter('all')
+    setView({ kind: 'servers' })
+    void props.refreshRuntime({ silent: false }).catch(() => {})
+    window.setTimeout(() => {
+      if (!alive.current) return
+      const target =
+        document.querySelector<HTMLElement>('[data-mcp-servers-view] [data-server] button') ??
+        document.querySelector<HTMLElement>('[data-mcp-servers-view] button') ??
+        document.querySelector<HTMLElement>('[data-dsh-chamber-mcp-section] button')
+      target?.focus()
+    }, 0)
+  }
+
+  function toggleImportPickInDialog(id: string): void {
+    setImportState((prev) => {
+      if (prev.phase !== 'preview' || prev.importing) return prev
+      const picks = toggleImportPick(prev.sources, prev.picks, id)
+      if (picks === prev.picks) return prev
+      return { ...prev, picks, risk: { phase: 'idle' } }
+    })
+  }
+
+  function enterImportRisk(): void {
+    setImportState((prev) =>
+      prev.phase === 'preview' && !prev.importing && prev.risk.phase === 'idle'
+        ? { ...prev, risk: { phase: 'confirming', acknowledged: false } }
+        : prev,
+    )
+  }
+
+  function cancelImportRisk(): void {
+    setImportState((prev) =>
+      prev.phase === 'preview' && prev.risk.phase === 'confirming'
+        ? { ...prev, risk: { phase: 'idle' } }
+        : prev,
+    )
+  }
+
+  function acknowledgeImportRisk(next: boolean): void {
+    setImportState((prev) =>
+      prev.phase === 'preview' && prev.risk.phase === 'confirming'
+        ? { ...prev, risk: { phase: 'confirming', acknowledged: next } }
+        : prev,
+    )
+  }
+
+  function confirmImport(): void {
+    const current = importState
+    if (current.phase !== 'preview' || current.importing) return
+    if (current.risk.phase === 'confirming' && !current.risk.acknowledged) return
+    const scan = ++importScanSeq.current
+    setImportState({ ...current, importing: true, risk: { phase: 'idle' }, failureKey: undefined })
+    void requestImportScan()
+      .then(async (result) => {
+        if (!alive.current || scan !== importScanSeq.current) return
+        if (!result.ok) {
+          setImportState((prev) =>
+            prev.phase === 'preview'
+              ? { ...prev, importing: false, risk: { phase: 'idle' }, failureKey: scanErrorKey(result.code) }
+              : prev,
+          )
+          return
+        }
+        const fresh = result.value
+        const freshItems = importItemsOf(fresh.sources)
+        const freshById = new Map(freshItems.map((item) => [item.id, item]))
+        const picked = importItemsOf(current.sources).filter((item) => current.picks.has(item.id))
+        const originalNameCounts = new Map<string, number>()
+        for (const item of importItemsOf(current.sources)) {
+          originalNameCounts.set(item.name, (originalNameCounts.get(item.name) ?? 0) + 1)
+        }
+        const freshNameCounts = new Map<string, number>()
+        for (const item of freshItems) {
+          freshNameCounts.set(item.name, (freshNameCounts.get(item.name) ?? 0) + 1)
+        }
+        const freshSkipped: ImportResultView[] = []
+        const validPicks = new Set<string>()
+        for (const item of picked) {
+          const freshItem = freshById.get(item.id)
+          if (freshItem === undefined) {
+            freshSkipped.push({ id: item.id, name: item.name, status: 'skipped', code: 'gone' })
+            continue
+          }
+          if ((freshNameCounts.get(item.name) ?? 0) > (originalNameCounts.get(item.name) ?? 0)) {
+            freshSkipped.push({ id: item.id, name: item.name, status: 'skipped', code: 'name-taken' })
+            continue
+          }
+          if (freshItem.digest !== item.digest || !isImportable(freshItem)) {
+            const code =
+              freshItem.blocked === undefined
+                ? 'changed'
+                : freshItem.blocked.kind === 'name-taken'
+                  ? 'name-taken'
+                  : 'blocked'
+            freshSkipped.push({ id: item.id, name: item.name, status: 'skipped', code })
+            continue
+          }
+          validPicks.add(item.id)
+        }
+        if (validPicks.size === 0) {
+          setImportState({
+            phase: 'preview',
+            scan,
+            sources: fresh.sources,
+            workspaceIds: fresh.workspaceIds,
+            picks: defaultImportPicks(fresh.sources),
+            stale: true,
+            risk: { phase: 'idle' },
+            importing: false,
+          })
+          return
+        }
+        const inputs = importServerInputsOf(fresh.sources, validPicks)
+        let outcome: ImportSaveOutcome
+        try {
+          outcome = await queue.run(() =>
+            props.importServers({ servers: inputs, workspaceIds: fresh.workspaceIds }),
+          )
+        } catch {
+          outcome = { ok: false, reason: 'save-failed' }
+        }
+        if (!alive.current || scan !== importScanSeq.current) return
+        if (!outcome.ok) {
+          setImportState((prev) =>
+            prev.phase === 'preview'
+              ? {
+                  ...prev,
+                  importing: false,
+                  risk: { phase: 'idle' },
+                  failureKey: saveFailureKey(outcome.reason, outcome.uncertain),
+                }
+              : prev,
+          )
+          return
+        }
+        const byId = new Map(outcome.results.map((row) => [row.id, row]))
+        const skippedById = new Map(freshSkipped.map((row) => [row.id, row]))
+        const merged: ImportResultView[] = []
+        for (const item of picked) {
+          const skipped = skippedById.get(item.id)
+          if (skipped !== undefined) {
+            merged.push(skipped)
+            continue
+          }
+          const row = byId.get(item.id)
+          merged.push(row ?? { id: item.id, name: item.name, status: 'skipped', code: 'invalid' })
+        }
+        if (merged.every((row) => row.status === 'skipped')) {
+          beginImportScan(false, true)
+          return
+        }
+        setImportState({
+          phase: 'done',
+          sources: fresh.sources,
+          results: merged,
+          enabledWorkspaces: outcome.enabledWorkspaces,
+        })
+      })
+      .catch(() => {
+        if (!alive.current || scan !== importScanSeq.current) return
+        setImportState((prev) =>
+          prev.phase === 'preview'
+            ? {
+                ...prev,
+                importing: false,
+                risk: { phase: 'idle' },
+                failureKey: 'importScan.error.internal',
+              }
+            : prev,
+        )
+      })
+  }
+
   async function saveEditor(input: ServerSaveInput): Promise<SaveOutcome> {
     if (view.kind !== 'editor') return { ok: false, reason: 'invalid' }
     try {
@@ -1327,6 +1591,13 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
             <button
               type="button"
               className={cx(styles.button, styles.buttonOutline)}
+              onClick={openImportScan}
+            >
+              {t('importScan.action')}
+            </button>
+            <button
+              type="button"
+              className={cx(styles.button, styles.buttonOutline)}
               onClick={() => openAdd(false)}
             >
               {t('add.add')}
@@ -1447,6 +1718,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
           onOpen={(name) => go({ kind: 'server', name })}
           onAdd={() => openAdd(false)}
           onImport={() => openAdd(true)}
+          onImportScan={openImportScan}
           writable={writable}
         />
       )}
@@ -1558,6 +1830,22 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       })()}
       </div>
       {confirmDialog}
+      {importState.phase !== 'closed' && (
+        <ImportDialog
+          t={t}
+          state={importState}
+          writable={writable}
+          onClose={closeImportDialog}
+          onScanAgain={rescanImportDialog}
+          onRetryScan={retryImportScan}
+          onTogglePick={toggleImportPickInDialog}
+          onEnterRisk={enterImportRisk}
+          onRiskCancel={cancelImportRisk}
+          onRiskAck={acknowledgeImportRisk}
+          onConfirmImport={confirmImport}
+          onDone={doneImportDialog}
+        />
+      )}
       <ConfirmDialog
         open={uncertainRetry !== null}
         title={t('action.retryUnknownTitle')}

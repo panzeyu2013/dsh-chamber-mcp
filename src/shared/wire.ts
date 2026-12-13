@@ -5,7 +5,7 @@
  * **Zero imports — on purpose.** The browser bundle may only require react, so
  * every module reachable from `src/client/index.ts` must have no runtime
  * dependency (in particular no `@deepseek-ai/*` value import and no
- * `node:crypto`). This file is the single declaration of the three route
+ * `node:crypto`). This file is the single declaration of the four route
  * payloads and the runtime vocabulary; the host half imports it for typing and
  * the browser half re-exports the types, so the two halves cannot drift.
  *
@@ -14,6 +14,12 @@
  *   descriptions / probe `serverInfo`) cross the wire — never upstream
  *   diagnostic text, tokens, grants or credential values (upstream errors can
  *   embed secrets);
+ * - the additive import route (`GET /api/mcp-scope.imports`) carries one
+ *   explicitly bounded exception: `workspaceIds`, the allowlisted
+ *   `ImportDefinitionView` (trimmed command/URL, already-validated args, raw
+ *   Claude project cwd, or http(s) URL with no query/userinfo/fragment) and
+ *   sanitized bounded display `path`/name/project; blocked items never carry
+ *   a definition and item ids are bounded hashes;
  * - every payload is plain JSON (numbers, strings, booleans, arrays, objects);
  * - additive evolution only: a new phase/code is an explicit member here, so
  *   the host projection and the browser switch stay exhaustive at compile time.
@@ -446,3 +452,143 @@ export const RUNTIME_CHAIN_JOB_KINDS = {
   action: true,
   reconcile: true,
 } satisfies Record<RuntimeChainJobView['kind'], true>
+
+/** Exact Fetch path of the additive read-only Codex/Claude MCP config scan route. */
+export const MCP_SCOPE_IMPORTS_PATH = '/api/mcp-scope.imports'
+
+/** The two client-tool configuration sources the host scans. */
+export type ImportSourceKind = 'codex' | 'claude-code'
+
+/** Closed skip reasons reported for an import item that was not written. */
+export type ImportSkipCode = 'gone' | 'changed' | 'blocked' | 'name-taken' | 'invalid' | 'duplicate'
+
+/** Closed reasons a found source entry cannot be imported. */
+export type ImportBlockKind =
+  | 'app-entry'
+  | 'template'
+  | 'directory'
+  | 'credential'
+  | 'transport'
+  | 'environment'
+  | 'entry'
+  | 'name-invalid'
+  | 'reserved'
+  | 'name-taken'
+  | 'limit'
+
+/** Fixed detail vocabulary for an {@link ImportBlockView}. */
+export interface ImportBlockView {
+  readonly kind: ImportBlockKind
+  readonly detail?: string
+}
+
+/** The exact final values the client writes for a server definition. */
+export type ImportDefinitionView =
+  | {
+      readonly transport: 'stdio'
+      readonly command: string
+      readonly args?: readonly string[]
+      readonly cwd?: string
+    }
+  | {
+      readonly transport: 'streamable-http'
+      readonly url: string
+    }
+
+/** One scanned server entry; blocked items never carry a definition. */
+export interface ImportItemView {
+  readonly id: string
+  readonly digest: string
+  readonly name: string
+  readonly project?: string
+  readonly disabled: boolean
+  readonly blocked?: ImportBlockView
+  readonly definition?: ImportDefinitionView
+}
+
+/** One configuration source's state and candidate items. */
+export type ImportSourceView =
+  | { readonly kind: ImportSourceKind; readonly path: string; readonly state: 'missing' }
+  | {
+      readonly kind: ImportSourceKind
+      readonly path: string
+      readonly state: 'unreadable'
+      readonly reason: 'access' | 'syntax' | 'limit'
+    }
+  | {
+      readonly kind: ImportSourceKind
+      readonly path: string
+      readonly state: 'read'
+      readonly servers: readonly ImportItemView[]
+    }
+
+/** Successful scan response payload: sources in Codex → Claude Code order. */
+export interface ImportScanView {
+  readonly v: 1
+  readonly workspaceIds: readonly string[]
+  readonly sources: readonly ImportSourceView[]
+}
+
+/** Fixed route failure codes of the scan route. */
+export type ImportErrorCode = 'bad-request' | 'unavailable' | 'too-many' | 'internal'
+
+/** Fixed browser-side scan failure codes (route codes plus local timeout). */
+export type ImportClientFailureCode = ImportErrorCode | 'timeout'
+
+/** Result of the browser runtime's scan call; never throws raw host text. */
+export type ScanResult =
+  | { readonly ok: true; readonly value: ImportScanView }
+  | { readonly ok: false; readonly code: ImportClientFailureCode }
+
+/** One definition the controller is asked to import. */
+export interface ImportServerInput {
+  readonly id: string
+  readonly name: string
+  readonly definition: ImportDefinitionView
+}
+
+/** One per-input import outcome (imported carries no code; skipped requires one). */
+export type ImportResultView =
+  | { readonly id: string; readonly name: string; readonly status: 'imported' }
+  | { readonly id: string; readonly name: string; readonly status: 'skipped'; readonly code: ImportSkipCode }
+
+/** Result of the controller's atomic import write. */
+export type ImportSaveOutcome =
+  | { readonly ok: true; readonly results: readonly ImportResultView[]; readonly enabledWorkspaces: number }
+  | {
+      readonly ok: false
+      readonly reason: 'invalid' | 'conflict' | 'save-failed' | 'transport'
+      readonly uncertain?: true
+    }
+
+/** Closed tables used by the browser runtime's DTO validation. */
+export const IMPORT_BLOCK_KINDS = {
+  'app-entry': true,
+  template: true,
+  directory: true,
+  credential: true,
+  transport: true,
+  environment: true,
+  entry: true,
+  'name-invalid': true,
+  reserved: true,
+  'name-taken': true,
+  limit: true,
+} satisfies Record<ImportBlockKind, true>
+
+export const IMPORT_SKIP_CODES = {
+  gone: true,
+  changed: true,
+  blocked: true,
+  'name-taken': true,
+  invalid: true,
+  duplicate: true,
+} satisfies Record<ImportSkipCode, true>
+
+export const IMPORT_CLIENT_FAILURE_CODES = {
+  'bad-request': true,
+  unavailable: true,
+  'too-many': true,
+  timeout: true,
+  internal: true,
+} satisfies Record<ImportClientFailureCode, true>

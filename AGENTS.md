@@ -1,11 +1,11 @@
 # AGENTS.md — repository map & invariants
 
-`dsh-chamber-mcp` is a standalone third-party dsh plugin: MCP servers are
-managed from the dsh Settings UI and injected into the tool scopes of the
-workspaces that explicitly enable them. **MCP is OFF by default** — a new
-server, a new workspace and a fresh session register no tools until the pair is
-turned on. Loader entry id (Settings form and legacy `settings.yaml` import):
-`mcp-scope`.
+`@dsh-chamber/mcp` (repository `dsh-chamber-mcp`) is a standalone third-party
+dsh plugin: MCP servers are managed from the dsh Settings UI and injected into
+the tool scopes of the workspaces that explicitly enable them. **MCP is OFF by
+default** — a new server, a new workspace and a fresh session register no tools
+until the pair is turned on. Loader entry id (Settings form and legacy
+`settings.yaml` import): `mcp-scope`.
 
 Releases are GitHub Releases carrying the packed tgz + `.sha256` (npm publishing
 is disabled). **Tagging, pushing and publishing are maintainer actions**: do
@@ -40,12 +40,23 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   the Host MCP tab), `status.ts` (pure status classifier/projection +
   wire mapping), `log.ts` (the one host logger surface + sanitizer),
   `agents.ts` + `delegation.ts` (the ONLY per-agent fan-out and the subagent
-  narrowing), `routes.ts`, `schema.ts`, `workspace.ts`; shared pure contract `src/shared/{model,defaults,wire,oauth}.ts`
-  (edit `model.ts`/`defaults.ts`/`wire.ts` only with their tests;
-  `wire.ts`/`oauth.ts` must keep ZERO runtime imports for the browser bundle;
-  `oauth.ts` may import TYPES from `wire.ts`).
+  narrowing), `routes.ts`, `schema.ts`, `workspace.ts`, `import-host.ts`
+  (read-only Codex/Claude user-config scanner + singleton HMAC importer:
+  injectable I/O/environment/name/workspace ports; never writes documents or
+  connects/starts servers); shared pure contract
+  `src/shared/{model,defaults,wire,import-rules,oauth}.ts`
+  (edit `model.ts`/`defaults.ts`/`wire.ts`/`import-rules.ts` only with their
+  tests; `wire.ts`/`oauth.ts` must keep ZERO runtime imports for the browser
+  bundle; `oauth.ts` may import TYPES from `wire.ts`; `import-rules.ts` is the
+  browser-safe predicate/validation layer shared by host scan, controller
+  `importServers` and runtime `scanImports`, with no Node/third-party runtime
+  imports, while scan-only canonical normalization lives in host+controller and
+  paste import stays on its independent rules).
   **Browser half** `src/client/`: the settings section, browser-local JSON
-  and TOML import (`import.ts` and `import-sources.ts`), its official
+  and TOML paste import (`import.ts` and `import-sources.ts`, independent of
+  the host scan rules), the new host-file import flow/dialog
+  (`import-flow.ts`, `views/import-dialog.tsx`, `controller.importServers`,
+  `runtime.scanImports`), its official
   `settings.section.icon` seat, the Host MCP tab (`views/host-list.tsx`, a
   read-only official-plane ledger), `tool-card/` (MCP tool identity + keyed
   `tool.call.toolview` rows), `credential-key.ts` (stable OAuth record keys) and
@@ -56,11 +67,17 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 - `tests/` — vitest, host + client (jsdom render flows); shared harnesses and
   fixtures live in `tests/support/` (the 0.3.0 real-service mount recipe
   `mount-real.ts`; `agent-kit`/`manager-kit`/`fake-seat`/`fixture-kit`;
-  `http-fixture.ts`), the spawnable stdio server in
+  `http-fixture.ts`; `runtime-fixtures.ts`/`settings-scope.ts`; the section
+  harnesses; per-test `setup.ts` and `wait.ts` helpers), the spawnable stdio server in
   `tests/fixture/mcp-fixture-server.mjs` and the fake OAuth authorization
   server in `tests/fixture/oauth-auth-server.mjs`. The production seam gate is
   `tests/host/upstream-mount-gate.spec.ts`. The runner and filesystem
-  lifecycle tests live under `tests/scripts/`.
+  lifecycle tests live under `tests/scripts/`. New import coverage adds
+  `tests/host/import-{route,gate}.spec.ts` (`route` includes the scanner,
+  apply/env-reader and route suites), client import/controller/runtime/dialog
+  suites,
+  `tests/acceptance/import-rules.spec.ts` and
+  `tests/acceptance/import.acceptance.spec.tsx`.
 - `scripts/` — `run-checks.mjs` coordinates local and CI checks.
   `lib/test-ram.mjs` owns per-run scratch and caches (Linux tmpfs, macOS
   APFS RAM disk, explicit system temp via `DSH_TEST_RAM=0`). Keep fixture
@@ -88,6 +105,29 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 - The Host MCP tab is READ-ONLY: it projects `mcpManager.list()` onto fixed
   wire fields and never calls probe/restart/authorize/sign-out, never writes the
   official settings namespace, and never registers a global tool.
+- Codex / Claude Code import is read-only on the host: `GET
+  /api/mcp-scope.imports` scans exactly two user-level files
+  (`CODEX_HOME`/`~/.codex/config.toml` and
+  `CLAUDE_CONFIG_DIR`/`~/.claude.json`; never repo `.mcp.json` or
+  `.codex/config.toml`), reads only name/type/environment_id/command/args/cwd/
+  url plus source disable markers (Codex `enabled`, Claude
+  `disabledMcpServers`) and Claude project scope markers (`projects.<dir>`) and
+  never env/headers/tokens/OAuth/tool policies,
+  never writes settings or credentials, never connects/starts a server, never
+  returns raw parser/OS/file text beyond the bounded allowlisted import
+  view/definition, and never logs raw commands/URLs/file text. It uses one host
+  importer/HMAC key created in the plugin `apply` closure; the browser forces a
+  second scan and matches id+digest before writing. Import writes only its own
+  `mcp-scope` document through the existing client controller pipeline: new
+  rows plus `overrides` for EVERY currently registered workspace (including
+  0-session workspaces), clearing stale own-key `disabled[name]`, in one
+  revision-fenced mutate that preserves other rows/overrides/disabled. Future
+  workspaces stay OFF and sessions outside every workspace stay invisible
+  (limitation, no wildcard). Names are exact-only (existing rows + full
+  `managedPlaneNames` + `manager.runtimeStatus()` tracked/orphan names +
+  `manager.cleanupLatchNames()` process-wide latch names) and never overwrite
+  existing rows; the existing paste import keeps its
+  independent rules and `enabled:false → disabled` semantics.
 - Architecture A: one seat child fiber per configured server definition; the
   mounted official instance's registrations are CAPTURED by the isolated
   façades and never reach a real global layer; `src/agents.ts` is the ONLY
@@ -110,6 +150,13 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   code for a retried/queued/joined action whose bound definition changed — retry
   with a NEW id, and a mutating second execution is outside the at-most-once
   window (the client never auto-retries).
+  The additive fourth route (`GET /api/mcp-scope.imports`) uses the same
+  fixed-code/no-raw-text rule with one explicitly bounded exception:
+  `workspaceIds`, the allowlisted `ImportDefinitionView` (trimmed command/URL,
+  already-validated args, raw Claude project cwd, or http(s) URL with no
+  query/userinfo/fragment) and sanitized bounded display `path`/name/project may
+  cross the wire for the browser controller to write; blocked items never carry
+  a definition, and item ids are bounded hashes.
 - OAuth (O2): the browser flow runs only through a seat's PRIVATE isolated
   `McpClientHost` (`host.authorization`); grants are read/refreshed/redacted by
   the mounted instance and are never read by the plugin (sign-out is the only
@@ -136,6 +183,11 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 - Client bundle purity: the built `lib/client.js` may require ONLY
   react/react/jsx-runtime; every `@deepseek-ai/*` import is type-only.
   `verify:package` asserts this on the packed build.
+- Runtime dependency gate: `smol-toml` is a production dependency (the host
+  tsc build emits it un-bundled; the browser bundle also bundles it). Host
+  runtime value imports (including dynamic imports) must stay within
+  `dependencies ∪ peerDependencies`; any new external value import needs a
+  matching manifest/lock update and static gate test.
 - Transcript lane: one MCP row per EXACT wire name through the keyed
   `tool.call.toolview` slot (no wildcard exists), at shadowing rank 1, discovered
   client-side from the staged session's event window — `request/header` tools,
@@ -182,3 +234,7 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 smoke (`npm run test:smoke`) **once per declared support line** — there is
 exactly one, dsh `0.3.0-alpha.1` — with `DSH_ANCHOR_CLI` pointing at that line's
 CLI (the CI smoke job requires `DSH_SMOKE_ANCHORS`). Details: `docs/RELEASE.md`.
+Run the checklist on the clean release commit; a stable tag also requires the
+real-browser pass (or an explicit maintainer waiver), a green CI run on `main`,
+and one release-workflow dry run before the annotated tag. Details:
+`docs/RELEASE.md` §3a–3c and §Pre-tag checklist.

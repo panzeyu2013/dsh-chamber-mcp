@@ -1,9 +1,10 @@
 /**
  * Runtime-status HTTP routes of the mcp-scope host half.
  *
- * The browser half reads live server state and drives manual actions through
- * three small routes on the SAME Connection carrier every official host feature
- * uses (`ctx.connection.fetch.register`, e.g. `/api/present.host`,
+ * The browser half reads live server state, drives manual actions and scans the
+ * two read-only Codex / Claude user config files through four small routes on
+ * the SAME Connection carrier every official host feature uses
+ * (`ctx.connection.fetch.register`, e.g. `/api/present.host`,
  * `/api/session.export`) — so the chamber gateway's reverse proxy, Host/Origin
  * fence and browser authentication all apply unchanged. Nothing else is added:
  * no new remote namespace, no new transport.
@@ -16,6 +17,8 @@
  *                                              RuntimeTestResult }
  *                                              | { ok:false, error:{code,message} }
  *   GET  /api/mcp-scope.tools?server=NAME → { ok, value: ToolListView }
+ *   GET  /api/mcp-scope.imports           → { ok, value: ImportScanView }
+ *        (no query/path/body parameters; fixed error status map 400/413/503/500)
  *
  * The seven action kinds are all real: `connect`, `disconnect`, `restart`,
  * `test`, `authorize`, `cancel-authorization` and `sign-out`. `authorize`
@@ -37,13 +40,17 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { RuntimeActionError, type ManagerHandle } from './manager.js'
 import { readHostFleet } from './fleet.js'
+import type { HostImporter } from './import-host.js'
+import { isImportScanView } from './shared/import-rules.js'
 import type { HostLogger } from './log.js'
 import { SERVER_NAME_PATTERN } from './shared/model.js'
 import {
   MCP_SCOPE_ACTION_PATH,
+  MCP_SCOPE_IMPORTS_PATH,
   RUNTIME_ACTION_KINDS,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
+  type ImportErrorCode,
   type RuntimeActionKind,
   type RuntimeActionErrorCode,
   type RuntimeActionRequest,
@@ -54,7 +61,7 @@ import {
 } from './shared/wire.js'
 
 /** Exact Fetch routes this plugin owns below `/api` (re-exported wire constants). */
-export { MCP_SCOPE_STATUS_PATH, MCP_SCOPE_ACTION_PATH, MCP_SCOPE_TOOLS_PATH }
+export { MCP_SCOPE_STATUS_PATH, MCP_SCOPE_ACTION_PATH, MCP_SCOPE_TOOLS_PATH, MCP_SCOPE_IMPORTS_PATH }
 
 const json = (value: unknown, status = 200): Response =>
   Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
@@ -110,6 +117,24 @@ export interface McpScopeRouteOptions {
   readonly now?: () => number
   /** Slow-action warning threshold in milliseconds. */
   readonly slowMs?: number
+  /** Unique host importer instance created in the plugin apply closure. */
+  readonly importHost?: HostImporter
+}
+
+/** Fixed route status mapping for the import scan (never 404). */
+const IMPORT_ERROR_STATUS: Readonly<Record<ImportErrorCode, number>> = {
+  'bad-request': 400,
+  'too-many': 413,
+  unavailable: 503,
+  internal: 500,
+}
+
+/** Fixed route messages of the import scan (never raw host/parser text). */
+const IMPORT_ERROR_MESSAGE: Readonly<Record<ImportErrorCode, string>> = {
+  'bad-request': 'invalid import scan request',
+  'too-many': 'import scan result exceeds limits',
+  unavailable: 'import scan is unavailable',
+  internal: 'import scan failed',
 }
 
 /** Sentinel returned when the reply deadline wins the race. */
@@ -288,7 +313,8 @@ function readProbeOptions(value: unknown): RuntimeProbeOptions | Response {
 }
 
 /**
- * Register the three runtime routes when the Connection carrier is present.
+ * Register the runtime routes (status/action/tools plus the read-only import
+ * scan) when the Connection carrier is present.
  * The nested `ctx.inject` keeps headless hosts (no web carrier) fully
  * functional: the routes simply never mount and the browser UI degrades to
  * "runtime status unavailable". Disposers are fiber-owned (HMR-safe).
@@ -301,6 +327,7 @@ export function registerMcpScopeRoutes(
 ): void {
   const now = options.now ?? ((): number => Date.now())
   const slowMs = options.slowMs ?? SLOW_ACTION_MS
+  const importHost = options.importHost
   ctx.inject(['connection'], (scope) => {
     scope.effect(() => {
       const dispatchers = [
@@ -405,8 +432,62 @@ export function registerMcpScopeRoutes(
             }
           },
         }),
+        scope.connection.fetch.register({
+          path: MCP_SCOPE_IMPORTS_PATH,
+          methods: ['GET'],
+          requestBody: 'buffered',
+          fetch: async (request) => {
+            let url: URL
+            try {
+              url = new URL(request.url)
+            } catch {
+              logger?.warn('mcp-scope(import): event=rejected code=bad-request')
+              return failure('bad-request', IMPORT_ERROR_MESSAGE['bad-request'], IMPORT_ERROR_STATUS['bad-request'])
+            }
+            try {
+              const requestBody = (request as { body?: unknown }).body
+              const hasBody =
+                (requestBody !== null && requestBody !== undefined) ||
+                (() => {
+                  const length = request.headers.get('content-length')
+                  return (length !== null && length !== '0') || request.headers.get('transfer-encoding') !== null
+                })()
+              if (
+                request.method !== 'GET' ||
+                request.url.includes('?') ||
+                url.search !== '' ||
+                url.hash !== '' ||
+                [...url.searchParams.keys()].length > 0 ||
+                hasBody
+              ) {
+                logger?.warn('mcp-scope(import): event=rejected code=bad-request')
+                return failure('bad-request', IMPORT_ERROR_MESSAGE['bad-request'], IMPORT_ERROR_STATUS['bad-request'])
+              }
+              if (importHost === undefined) {
+                logger?.warn('mcp-scope(import): event=unavailable')
+                return failure('unavailable', IMPORT_ERROR_MESSAGE.unavailable, IMPORT_ERROR_STATUS.unavailable)
+              }
+              const outcome = await importHost.scan()
+              if (!outcome.ok) {
+                const code = typeof outcome.code === 'string' && Object.hasOwn(IMPORT_ERROR_STATUS, outcome.code)
+                  ? outcome.code
+                  : 'internal'
+                logger?.warn('mcp-scope(import): event=failed code=' + code)
+                return failure(code, IMPORT_ERROR_MESSAGE[code], IMPORT_ERROR_STATUS[code])
+              }
+              if (!isImportScanView(outcome.value)) {
+                logger?.warn('mcp-scope(import): event=failed code=internal')
+                return failure('internal', IMPORT_ERROR_MESSAGE.internal, IMPORT_ERROR_STATUS.internal)
+              }
+              return json({ ok: true, value: outcome.value })
+            } catch {
+              logger?.warn('mcp-scope(import): event=failed code=internal')
+              return failure('internal', IMPORT_ERROR_MESSAGE.internal, IMPORT_ERROR_STATUS.internal)
+            }
+          },
+        }),
       ]
-      logger?.info('mcp-scope: runtime routes mounted (/api/mcp-scope.status|action|tools)')
+      logger?.info('mcp-scope: runtime routes mounted (/api/mcp-scope.status|action|tools|imports)')
       return () => {
         for (const dispose of dispatchers) void dispose()
       }

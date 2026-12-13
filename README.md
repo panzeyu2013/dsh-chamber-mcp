@@ -1,4 +1,4 @@
-# dsh-chamber-mcp
+# @dsh-chamber/mcp
 
 [![CI](https://github.com/panzeyu2013/dsh-chamber-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/panzeyu2013/dsh-chamber-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/panzeyu2013/dsh-chamber-mcp?display_name=tag)](https://github.com/panzeyu2013/dsh-chamber-mcp/releases)
@@ -28,6 +28,7 @@ dsh 0.3.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager
 | 优点 | 具体表现 |
 | --- | --- |
 | **设置界面原生管理** | *设置 → MCP 服务器* 里增删改查，不碰 `cordis.patch.yml`；UI 写入提交到**正在运行**的插件上，只重启受影响的服务器，不重启实例 |
+| **Codex / Claude Code 导入** | 宿主只读扫描 Codex 与 Claude Code 的两处用户级 MCP 配置；覆盖预览、多选、风险确认与过期重扫；导入写入自有文档并**为当前所有已注册 workspace（含 0-session）开启**，之后新建 workspace 仍默认关闭、无 workspace 会话仍不可见 |
 | **按工作区注入，默认全关** | 新服务器对**每个**工作区都是关的；新工作区、新会话不会凭空多出 MCP 工具。关掉某工作区 = 从该工作区会话的**工具表**里撤销 `mcp__<serverName>__*`——模型可见层面的变化，不只是执行时拦截 |
 | **凭据引用，不是密钥** | 设置文档里只有 `${credential:REF}` 模板字符串（连接时由挂载的官方实例解析，值从不回写）；值存在 dsh 凭据域、**只写不可读**，永远不出现在设置文档、API 响应或日志行里 |
 | **MCP 专用转录行** | 调用渲染为插件通过 keyed `tool.call.toolview` 槽注册的 MCP 行：插头标记、`server · tool` 标题、传输标签、运行/成功/失败/中断状态，可展开参数与结果——而不是官方通用卡片 |
@@ -38,18 +39,27 @@ dsh 0.3.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager
 
 ## 30 秒上手
 
-**v0.3.0 适配 dsh 0.3.0-alpha.1**，需要 Node.js `^24.22.3 || >=26.13.1`、pnpm 和 PATH 中的 `dsh`。如果仍在使用 dsh 0.2.3-alpha.4，请安装 [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9)。
+**v0.3.1 适配 dsh 0.3.0-alpha.1**，需要 Node.js `^24.22.3 || >=26.13.1`、pnpm 和 PATH 中的 `dsh`。如果仍在使用 dsh 0.2.3-alpha.4，请安装 [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9)。
+
+从 v0.3.1 起包名为 `@dsh-chamber/mcp`。GitHub Release 资产沿用 npm 对 scoped 包的扁平化文件名 `dsh-chamber-mcp-<version>.tgz`（v0.3.1 为 `dsh-chamber-mcp-0.3.1.tgz`）；v0.3.1 Release 发布后使用下列 URL 安装：
 
 ```sh
-dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.0/dsh-chamber-mcp-0.3.0.tgz
+dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.1/dsh-chamber-mcp-0.3.1.tgz
 # 安装后重启 dsh，再打开设置。
 ```
 
-1. 打开 *设置 → MCP 服务器* → **添加服务器**，填写 stdio 命令和参数或 Streamable HTTP 地址。也可以点击 **导入 JSON 或 TOML…**，粘贴单台或多台服务器的配置，选一台核对后再保存。保存并测试会运行所选命令或连接远端。
+**从旧版 `dsh-chamber-mcp` 迁移**（同一 profile 已安装旧包时）：
+
+- 先卸载旧包，再安装上面的 v0.3.1 资产：`dsh plugin --profile web remove dsh-chamber-mcp`。配置条目 id 仍是 `mcp-scope`。
+- 编辑 `$DSH_HOME/profiles/<profile>/cordis.patch.yml` 中 `id: mcp-scope` 的那一行：把 `name: dsh-chamber-mcp` 改成带引号的 `name: '@dsh-chamber/mcp'`（YAML 中 `@` 开头的值必须加引号），或者删除这一行的 `name` 键、只保留 `id` 与 `config`。
+- 重启 dsh。若不改这一步，loader 会按 name mismatch 跳过整行（默认 `dsh web` 输出不会显示该诊断），原有的 `servers` / `overrides` 不会生效（设置页显示为空配置，数据仍留在文件里）。
+- 在修正该行之前不要通过设置页保存配置；此时设置页看到的是空文档，而旧配置仍在文件里，先修正 patch 行再启动/保存。
+
+1. 打开 *设置 → MCP 服务器* → **添加服务器**，填写 stdio 命令和参数或 Streamable HTTP 地址。也可以使用 **从 Codex / Claude Code 导入…** 扫描两处用户配置（多选、本地命令风险确认、成功写入后始终显示结果页），或点击 **导入 JSON 或 TOML…** 粘贴单台或多台服务器的配置，选一台核对后再保存。保存并测试会运行所选命令或连接远端。
 2. 列表行只显示**状态、范围与工具数**。点一行进入详情：**Workspaces** 区块逐个开关这台服务器的工作区（改动立即生效，可撤销），**Availability** 的 **允许运行** 才是全局开关（不允许 = 不启动、哪里都不注册工具，配置留在盘上）。新服务器默认**对每个工作区都是关的**。
 3. 页签 **Workspaces** 反过来回答"这个 workspace 能用哪些服务器"，支持跨服务器批量开启/关闭。详情还包含 **Tools**（搜索、复制）、**Configuration**（定义与凭据引用、复制 JSON）、实时状态 / 诊断、以及 **Danger zone** 的移除（会具体列出受影响的 workspace 和将被清理的凭据）。列表支持名称过滤和状态筛选。
 
-**从其他客户端导入**。支持粘贴 Codex `config.toml` 的 `[mcp_servers.<名称>]` 段，以及 Claude Code `.claude.json` 中的用户和项目服务器。项目路径会作为本地命令的工作目录，项目同名条目可分别选择。插件只在浏览器中解析粘贴内容，不扫描文件、不写入宿主 MCP 配置、不自动启用工作区。导入上述 TOML 或含项目的 Claude Code 配置时，环境变量、请求头、OAuth 和工具限制需另行配置。粘贴前请移除参数、网址和路径中的敏感信息。
+**从 Codex / Claude Code 导入（扫描）**。设置页头部的 **从 Codex / Claude Code 导入…** 由宿主只读扫描两处用户级文件：Codex 的 `${CODEX_HOME:-~/.codex}/config.toml`（空环境变量视为未设、相对路径按 Host cwd 解析）与 Claude Code 的 `${CLAUDE_CONFIG_DIR:-~}/.claude.json`（用户级条目 + 各 `projects.<dir>` 的本地 stdio 条目 + `disabledMcpServers`）；不读仓库 `.mcp.json`/`.codex/config.toml` 或其他来源。项目路径只作本地命令 cwd 与分组展示，不推断 workspace。预览列出所有条目（含 blocked 固定原因、来源停用标签、同名互斥），多选默认排除来源停用与项目条目；仅本地命令在写入前要求**风险确认**并展示完整命令/参数/cwd。确认时会强制重新扫描并匹配 id+digest，变化/失效/新 blocked/新同名条目跳过；写请求失败或全部 skipped 不写入并回到预览（stale 时重新扫描），成功结果页始终显示（含 `enabled in all N workspaces` 与 N=0 提示）。写入通过本插件自有 `mcp-scope` 设置文档一次性完成：新增行、为当前所有已注册 workspace（含 0-session）写 override、清除同名陈旧全局 disabled，并保留其他行/override/disabled；**之后新建 workspace 仍默认关闭，不属于任何 workspace 的 session 仍看不到工具**。扫描与导入只处理 name/type/environment_id/command/args/cwd/url 与来源停用标记（Codex `enabled`、Claude `disabledMcpServers`）及 Claude 项目范围标记（`projects.<dir>`），不读取或写入 env/headers/OAuth/令牌/工具策略，不写官方 mcpManager 配置或凭据；对 `${...}`、URL query/userinfo/hash、内联凭据/控制字符、args 空白等比上游更严。既有 **导入 JSON 或 TOML…** 粘贴入口保留原有宽松解析、warnings 与“来源停用→全局 disabled”的独立语义。
 
 ## 一次会话能拿到什么
 
@@ -72,7 +82,7 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 
 ```yaml
 - id: mcp-scope
-  name: dsh-chamber-mcp
+  name: '@dsh-chamber/mcp'
   config:
     servers:                        # serverName 是身份
       - serverName: github
@@ -118,6 +128,8 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 
 并发数默认取可用 CPU 数与 14 中的较小值。可用 `DSH_TEST_JOBS` 或 `--jobs 4` 设置，命令行优先。覆盖率摘要在 `.coverage/coverage-summary.json`，计时报告在 `.scratch/check-profiles/`。完整检查还会保留 `lib/` 和 `.smoke/verify/dist/*.tgz`。
 
+安装入口以 GitHub Release 资产为准（见[验证指南](docs/RELEASE.md)）。本地候选包在仓库根目录用 `npm run pack:tgz` 生成 `.smoke/dsh-chamber-mcp-<version>.tgz`，可用 `dsh plugin --profile web add ./.smoke/dsh-chamber-mcp-<version>.tgz` 安装验证。
+
 ## 排障
 
 | 现象 | 处理 |
@@ -137,7 +149,7 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 ## 卸载
 
 ```sh
-dsh plugin --profile web remove dsh-chamber-mcp   # 之后重启实例
+dsh plugin --profile web remove @dsh-chamber/mcp   # 之后重启实例
 ```
 
 卸载会停掉服务器并移除设置分区；数据仍留在 profile 补丁的 `- id: mcp-scope` 行里（删掉该行即清除），相关 ref 需从 `$DSH_HOME/.credentials.yaml` 手工删除（值只写，UI 读不回来）。OAuth 授权记录同样存于凭据域（`mcp-client/` 命名空间），卸载后也需手工删除。
@@ -148,11 +160,11 @@ dsh plugin --profile web remove dsh-chamber-mcp   # 之后重启实例
 | --- | --- |
 | [`docs/README.en.md`](docs/README.en.md) | 本 README 的英文版 |
 | [`docs/design.md`](docs/design.md) | 架构：宿主/浏览器两半、官方实例挂载 + 按工作区注入模型、设置文档、启动时序、OAuth O2、wire 词汇、行为变化账本、UI 布局参考 |
-| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E15 / C1–C6）、已知限制和 0.2.7–0.3.0 验证记录 |
+| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E16 / C1–C6）、已知限制和 0.2.7–0.3.1 验证记录 |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 发布与 CI 运行手册 |
 
 ## License
 
 [MIT](LICENSE)。本插件取自官方参考实现 `@deepseek-ai/dsh-mcp-client`（Copyright © 2026 DeepSeek, MIT）的是：捕获 façade 与 applier 的胶水代码、`mcp__` 工具命名契约，以及 OAuth 凭据 key / 退出登录语义；transport 与同步/世代切换归挂载的官方实例所有，不再镜像。署名声明见 `LICENSE`。
 
-浏览器端打包了 BSD-3-Clause 许可的 `smol-toml`，声明见 [LICENSE](LICENSE)。
+宿主运行时（`dependencies`，tsc 输出不打包）与浏览器端（bundle 打包）都使用 BSD-3-Clause 许可的 `smol-toml`，声明见 [LICENSE](LICENSE)。

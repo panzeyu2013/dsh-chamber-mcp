@@ -11,6 +11,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { EMPTY_DRAFT } from '../../src/client/draft.ts'
 import { ServerListView } from '../../src/client/views/server-list.tsx'
 import { ServerEditor } from '../../src/client/views/server-editor.tsx'
+import { ImportDialog } from '../../src/client/views/import-dialog.tsx'
+import type { ImportDialogState } from '../../src/client/import-flow.ts'
 import {
   STYLE_PLUGIN,
   STYLE_TAG_ID,
@@ -262,10 +264,13 @@ describe('mcp-scope stylesheet', () => {
         '.mcpScope_button:focus-visible',
         '.mcpScope_buttonPrimary',
         '.mcpScope_buttonPrimary:hover:not(:disabled)',
+        '.mcpScope_checkboxInput',
+        '.mcpScope_checkboxInput:focus-visible',
         '.mcpScope_choiceInput:focus-visible + .mcpScope_choicePill',
         '.mcpScope_detailBack:focus-visible',
         '.mcpScope_editorAdvanced:focus-visible',
         '.mcpScope_editorErrorLink:focus-visible',
+        '.mcpScope_fieldProblem:focus-visible',
         '.mcpScope_filterChip:focus-visible',
         '.mcpScope_iconButton:focus-visible',
         // the registered-tools notice is a shipped-chrome disclosure row: only
@@ -448,6 +453,7 @@ describe('components consume the style seat', () => {
         onOpen={() => {}}
         onAdd={() => {}}
         onImport={() => {}}
+        onImportScan={() => {}}
         writable
       />,
     )
@@ -520,5 +526,125 @@ describe('components consume the style seat', () => {
     }
     expect(markup).toContain('mcp-scope-editor-name')
     expect(markup).toContain(t('editor.saveAndTest'))
+  })
+
+  it('renders the import dialog checkbox, grouped source, risk and result classes from the class map', () => {
+    const item = (suffix: string) => ({
+      id: 'imp_' + suffix.repeat(32),
+      digest: suffix.repeat(64),
+      name: 'server-' + suffix,
+      disabled: false,
+      definition: { transport: 'streamable-http' as const, url: 'https://example.test/mcp' },
+    })
+    const base = {
+      phase: 'preview' as const,
+      scan: 1,
+      sources: [
+        {
+          kind: 'codex' as const,
+          path: '/home/u/.codex/config.toml',
+          state: 'read' as const,
+          servers: [
+            item('a'),
+            { ...item('b'), disabled: true },
+            {
+              id: 'imp_' + 'c'.repeat(32),
+              digest: 'c'.repeat(64),
+              name: 'blocked',
+              disabled: false,
+              blocked: { kind: 'credential' as const },
+            },
+            { ...item('d'), project: '/repo/app' },
+          ],
+        },
+        { kind: 'claude-code' as const, path: '/home/u/.claude.json', state: 'missing' as const },
+      ],
+      workspaceIds: ['ws-1'],
+      picks: new Set(['imp_' + 'a'.repeat(32)]),
+      stale: false,
+      risk: { phase: 'idle' as const },
+      importing: false,
+    }
+    const props = {
+      t,
+      writable: true,
+      onClose: () => {},
+      onScanAgain: () => {},
+      onRetryScan: () => {},
+      onTogglePick: () => {},
+      onEnterRisk: () => {},
+      onRiskCancel: () => {},
+      onRiskAck: () => {},
+      onConfirmImport: () => {},
+      onDone: () => {},
+    }
+    const preview = renderToStaticMarkup(<ImportDialog {...props} state={base} />)
+    const previewClasses = classesOf(preview)
+    for (const name of [
+      styles.checkboxInput,
+      styles.importBody,
+      styles.importSource,
+      styles.importSourceTitle,
+      styles.importSourcePath,
+      styles.importGroup,
+      styles.importGroupTitle,
+      styles.importList,
+      styles.importRow,
+      styles.importRowMain,
+      styles.importRowHead,
+      styles.importRowName,
+      styles.importTags,
+    ]) {
+      expect(previewClasses.has(name), 'missing ' + name).toBe(true)
+    }
+    const risky: ImportDialogState = {
+      ...base,
+      sources: [
+        {
+          kind: 'codex',
+          path: '/c',
+          state: 'read',
+          servers: [
+            {
+              ...item('a'),
+              definition: { transport: 'stdio', command: 'node', args: ['server.js'], cwd: '/work' },
+            },
+          ],
+        },
+        { kind: 'claude-code', path: '/h', state: 'read', servers: [] },
+      ],
+      risk: { phase: 'confirming', acknowledged: false },
+    }
+    const riskMarkup = renderToStaticMarkup(<ImportDialog {...props} state={risky} />)
+    const riskClasses = classesOf(riskMarkup)
+    for (const name of [
+      styles.importCommands,
+      styles.importCommand,
+      styles.configValue,
+      styles.checkboxRow,
+      styles.checkboxInput,
+      styles.checkboxLabel,
+    ]) {
+      expect(riskClasses.has(name), 'missing ' + name).toBe(true)
+    }
+    const done: ImportDialogState = {
+      phase: 'done',
+      sources: base.sources,
+      results: [
+        { id: 'imp_' + 'a'.repeat(32), name: 'server-a', status: 'imported' },
+        { id: 'imp_' + 'b'.repeat(32), name: 'server-b', status: 'skipped', code: 'changed' },
+      ],
+      enabledWorkspaces: 1,
+    }
+    const doneMarkup = renderToStaticMarkup(<ImportDialog {...props} state={done} />)
+    const doneClasses = classesOf(doneMarkup)
+    for (const name of [
+      styles.importSummary,
+      styles.importResultList,
+      styles.importResultItem,
+      styles.statusPill,
+    ]) {
+      expect(doneClasses.has(name), 'missing ' + name).toBe(true)
+    }
   })
 })

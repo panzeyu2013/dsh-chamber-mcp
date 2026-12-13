@@ -1,5 +1,5 @@
 /**
- * Browser half of dsh-chamber-mcp: registers the `mcp-scope` settings section
+ * Browser half of @dsh-chamber/mcp: registers the `mcp-scope` settings section
  * and its navigation icon (locale + section + `settings.section.icon`
  * registrations + controller wiring).
  *
@@ -83,7 +83,7 @@ interface McpRemoteWire {
 }
 
 // Type-only re-exports: the entry is the one exported browser subpath
-// (`dsh-chamber-mcp/client`), so only the types a typed consumer actually names
+// (`@dsh-chamber/mcp/client`), so only the types a typed consumer actually names
 // are re-exported. The consumer-types gate (scripts/verify-package.mjs) is
 // authoritative: it pins exactly the five types below, and every other
 // component/controller type the browser half defines is internal.
@@ -287,6 +287,7 @@ export function apply(ctx: Context): void {
                 runtime.cancelAuthorization(serverName, attemptId),
               signOutServer: (serverName: string) => runtime.signOut(serverName),
               loadTools: (serverName: string) => runtime.tools(serverName),
+              scanServerImports: () => runtime.scanImports(),
             }),
           },
           McpScopeSection,

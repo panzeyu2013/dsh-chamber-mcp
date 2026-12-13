@@ -372,27 +372,38 @@ export function templatedValuesOf(server: ServerDef): TemplatedValue[] {
   if (server.transport === 'stdio') {
     // Legacy container first (the historical emitted order), and only while the
     // env map is absent: the map wins and the ignored envKeys must not look
-    // like it contributes refs or enables expansion.
-    if (server.env === undefined) {
-      for (const ref of server.envKeys ?? []) {
-        values.push({ field: 'envKeys', value: credentialTemplateFor(ref), kind: 'generated' })
+    // like it contributes refs or enables expansion. Every field is shape-
+    // checked because canonicalDoc keeps unclassifiable hand-edited rows
+    // verbatim for validateDoc; credential bookkeeping must never throw on
+    // one of those rows.
+    const env = (server as { env?: unknown }).env
+    if (env === undefined && Array.isArray(server.envKeys)) {
+      for (const ref of server.envKeys) {
+        if (typeof ref === 'string') values.push({ field: 'envKeys', value: credentialTemplateFor(ref), kind: 'generated' })
       }
     }
-    values.push({ field: 'command', value: server.command, kind: 'free' })
-    for (const [index, arg] of (server.args ?? []).entries()) {
-      values.push({ field: 'args[' + index + ']', value: arg, kind: 'free' })
+    if (typeof server.command === 'string') values.push({ field: 'command', value: server.command, kind: 'free' })
+    const args: unknown = (server as { args?: unknown }).args
+    if (Array.isArray(args)) {
+      for (const [index, arg] of args.entries()) {
+        if (typeof arg === 'string') values.push({ field: 'args[' + index + ']', value: arg, kind: 'free' })
+      }
     }
-    if (server.cwd !== undefined) values.push({ field: 'cwd', value: server.cwd, kind: 'free' })
-    for (const [key, value] of Object.entries(server.env ?? {})) {
-      values.push({ field: 'env[' + key + ']', value, kind: 'free' })
+    if (typeof server.cwd === 'string') values.push({ field: 'cwd', value: server.cwd, kind: 'free' })
+    if (isRecord(env)) {
+      for (const [key, value] of Object.entries(env)) {
+        if (typeof value === 'string') values.push({ field: 'env[' + key + ']', value, kind: 'free' })
+      }
     }
     return values
   }
-  values.push({ field: 'url', value: server.url, kind: 'free' })
+  if (typeof server.url === 'string') values.push({ field: 'url', value: server.url, kind: 'free' })
   const headers: unknown = server.headers
   if (Array.isArray(headers)) {
     for (const row of headers as readonly ServerHeaderRow[]) {
-      values.push({ field: 'headers[' + row.name + ']', value: credentialTemplateFor(row.ref), kind: 'generated' })
+      if (isRecord(row) && typeof row.name === 'string' && typeof row.ref === 'string') {
+        values.push({ field: 'headers[' + row.name + ']', value: credentialTemplateFor(row.ref), kind: 'generated' })
+      }
     }
   } else if (isRecord(headers)) {
     for (const [key, value] of Object.entries(headers)) {

@@ -1,6 +1,17 @@
-import { readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { checkReleaseWorkflow } from '../../scripts/workflow-release-check.mjs'
+import {
+  decideExistingRelease,
+  isMain,
+  parseHttpCode,
+  parseProbeStatus,
+  parseStatus,
+} from '../../scripts/release-guard.mjs'
 
 const PUBLISH_SHA = 'efb35369e0ad2afab669f228072c1b0d510eae64'
 const REFUSE = 'Refuse re-publishing an existing release (fail closed)'
@@ -16,6 +27,16 @@ const validWorkflow = () => [
   '  push:',
   "    tags: ['v*']",
   '  workflow_dispatch:',
+  '    inputs:',
+  '      version:',
+  "        description: 'Version to release'",
+  '        required: true',
+  '        type: string',
+  '      dry_run:',
+  "        description: 'Dry run'",
+  '        required: false',
+  '        default: false',
+  '        type: boolean',
   '',
   'concurrency:',
   '  group: release-publish',
@@ -23,6 +44,8 @@ const validWorkflow = () => [
   '',
   'jobs:',
   '  release:',
+  '    permissions:',
+  '      contents: write',
   '    runs-on: ubuntu-latest',
   '    steps:',
   '      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0',
@@ -50,7 +73,7 @@ const validWorkflow = () => [
   '            echo "::error::package.json version $pkg_ver does not match requested v$tag_ver"',
   '            exit 1',
   '          }',
-  '          echo "Releasing dsh-chamber-mcp@$pkg_ver"',
+  '          echo "Releasing @dsh-chamber/mcp@$pkg_ver"',
   '          echo "PKG_VERSION=$pkg_ver" >> "$GITHUB_ENV"',
   '      - name: Write tgz sha256 sidecar',
   '        run: |',
@@ -67,6 +90,13 @@ const validWorkflow = () => [
   `        uses: softprops/action-gh-release@${PUBLISH_SHA} # v3.0.3`,
   '        with:',
   '          tag_name: ${{ github.ref_name }}',
+  "          name: '@dsh-chamber/mcp v${{ env.PKG_VERSION }}'",
+  "          prerelease: ${{ contains(env.PKG_VERSION, '-') }}",
+  '          body_path: .smoke/release-notes.md',
+  '          files: |',
+  '            .smoke/verify/dist/*.tgz',
+  '            .smoke/verify/dist/*.tgz.sha256',
+  '          fail_on_unmatched_files: true',
   '      - name: Attach packed tarball artifact',
   `        uses: actions/upload-artifact@${PUBLISH_SHA} # v6.0.0`,
   '',
@@ -102,6 +132,110 @@ const stepRange = (text: string, name: string): { start: number; end: number } =
 }
 
 const problemsOf = (text: string): string => checkReleaseWorkflow(text).join('\n')
+
+const guardScript = fileURLToPath(new URL('../../scripts/release-guard.mjs', import.meta.url))
+const guardUrl = pathToFileURL(guardScript).href
+
+// Keep the executable in the checkout. Linux tmpfs may be mounted noexec.
+// Never allow a missing fixture to fall through to a real gh on the user's PATH.
+const bin = fileURLToPath(new URL('../fixture/bin', import.meta.url))
+function runWithFakeGh(scenario: 'body' | 'draft' | 'missing', entry = guardScript) {
+  return spawnSync(process.execPath, [entry, '9.9.9'], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: bin, MCP_GH_FIXTURE: scenario, GH_TOKEN: 'test' },
+  })
+}
+
+describe('release-guard decision table', () => {
+  it('proceeds only on 404', () => {
+    expect(decideExistingRelease(404, undefined)).toBe('proceed')
+  })
+  it('deletes a stale draft and proceeds', () => {
+    expect(decideExistingRelease(200, true)).toBe('delete-draft')
+  })
+  it('fails closed on a published release', () => {
+    expect(decideExistingRelease(200, false)).toBe('fail-published')
+  })
+  it('fails closed on auth/network/other errors', () => {
+    expect(decideExistingRelease(401, undefined)).toBe('fail-error')
+    expect(decideExistingRelease(403, undefined)).toBe('fail-error')
+    expect(decideExistingRelease(599, undefined)).toBe('fail-error')
+  })
+})
+
+describe('gh api status parsing (stdout + stderr)', () => {
+  it('parses the status line of gh api --include', () => {
+    expect(parseStatus('HTTP/2.0 201 Created\n{}')).toBe(201)
+    expect(parseStatus('HTTP/2.0 404 Not Found\n')).toBe(404)
+    expect(parseStatus('not a status')).toBeUndefined()
+  })
+  it('parses the (HTTP NNN) prose gh prints on its failure path', () => {
+    expect(parseHttpCode('gh: Not Found (HTTP 404)')).toBe(404)
+    expect(parseHttpCode('gh: Bad credentials (HTTP 401)')).toBe(401)
+    expect(parseHttpCode('HTTP/2.0 404 Not Found\n')).toBeUndefined()
+  })
+  it('prefers a status line in either stream over the prose fallback', () => {
+    expect(parseProbeStatus('HTTP/2.0 404 Not Found\n', '')).toBe(404)
+    expect(parseProbeStatus('', 'HTTP/1.1 404 Not Found\n')).toBe(404)
+    expect(parseProbeStatus('', 'gh: Not Found (HTTP 404)')).toBe(404)
+    expect(parseProbeStatus('HTTP/2.0 500 Internal Server Error\n', 'gh: Not Found (HTTP 404)')).toBe(500)
+    expect(parseProbeStatus('', '')).toBeUndefined()
+    expect(parseProbeStatus('garbage', 'garbage')).toBeUndefined()
+  })
+})
+
+describe('release-guard probe fail-closed (process level)', () => {
+  // Success path: a 200 body WITHOUT a status line must not be read as 404,
+  // even when the body text quotes "(HTTP 404)".
+  it.skipIf(process.platform === 'win32')('fails closed when a 2xx stdout body mentions (HTTP 404)', () => {
+    const result = runWithFakeGh('body')
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('could not prove')
+  })
+
+  it.skipIf(process.platform === 'win32')('still proceeds on a real 200+draft status line', () => {
+    const result = runWithFakeGh('draft')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('deleting it')
+  })
+})
+
+describe('release-guard entry-point detection (symlink-safe)', () => {
+  it('recognises the real script path', () => {
+    expect(isMain(guardScript, guardUrl)).toBe(true)
+  })
+  it('ignores a missing argv[1] and unrelated/nonexistent paths', () => {
+    expect(isMain(undefined, guardUrl)).toBe(false)
+    expect(isMain('', guardUrl)).toBe(false)
+    expect(isMain(fileURLToPath(import.meta.url), guardUrl)).toBe(false)
+    expect(isMain(join(tmpdir(), 'release-guard-does-not-exist.mjs'), guardUrl)).toBe(false)
+  })
+  it('recognises a symlinked invocation (the silent fail-open regression)', () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'release-guard-main-'))
+    try {
+      const link = join(scratch, 'guard.mjs')
+      symlinkSync(guardScript, link)
+      expect(isMain(link, guardUrl)).toBe(true)
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+  // End-to-end proof that the wiring (not just the helper) runs main() through
+  // a symlink: a fake gh only writes the (HTTP 404) prose to STDERR, so a
+  // silent no-op exits 0 without the 'proceeding' line.
+  it.skipIf(process.platform === 'win32')('runs main through a symlink and reads a stderr-only 404', () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'release-guard-e2e-'))
+    try {
+      const link = join(scratch, 'guard.mjs')
+      symlinkSync(guardScript, link)
+      const { status, stdout } = runWithFakeGh('missing', link)
+      expect(status).toBe(0)
+      expect(stdout).toContain('no release for v9.9.9; proceeding')
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+})
 
 describe('release workflow structure gate', () => {
   it('accepts the minimal valid fixture', () => {
@@ -291,7 +425,6 @@ describe('release workflow structure gate', () => {
   it('requires Full gate, refuse and publish in the SAME job', () => {
     expect(problemsOf(moveStepToSecondJob(PUBLISH))).toContain('SAME job')
     expect(problemsOf(moveStepToSecondJob(REFUSE))).toContain('SAME job')
-    expect(checkReleaseWorkflow(validWorkflow())).toEqual([])
   })
 
   const secondJobCases: Array<[string, string, string]> = [
@@ -362,4 +495,176 @@ describe('release workflow structure gate', () => {
     expect(text).toContain('concurrency.group: release-publish')
     expect(text).toContain('cancel-in-progress must be false')
   })
+
+  it('rejects a push tag trigger other than [v*]', () => {
+    expect(problemsOf(validWorkflow().replace("    tags: ['v*']", "    tags: ['v1*']"))).toContain('on.push.tags')
+    expect(problemsOf(validWorkflow().replace("    tags: ['v*']\n", ''))).toContain('on.push.tags')
+    expect(problemsOf(validWorkflow().replace("    tags: ['v*']", "    tags: ['v*']\n    branches: [main]"))).toContain('on.push must be tag-only')
+  })
+
+  it('rejects missing or altered workflow_dispatch inputs', () => {
+    expect(problemsOf(validWorkflow().replace('  workflow_dispatch:', '  # workflow_dispatch:'))).toContain('workflow_dispatch trigger')
+    expect(problemsOf(validWorkflow().replace('    inputs:', '    # inputs:'))).toContain('workflow_dispatch.inputs')
+    expect(problemsOf(validWorkflow().replace('        required: true', '        required: false'))).toContain('inputs.version.required')
+    expect(problemsOf(validWorkflow().replace('        type: string', '        type: number'))).toContain('inputs.version.type')
+    expect(problemsOf(validWorkflow().replace('        required: false', '        required: true'))).toContain('inputs.dry_run.required')
+    expect(problemsOf(validWorkflow().replace('        default: false', '        default: true'))).toContain('inputs.dry_run.default')
+    expect(problemsOf(validWorkflow().replace('        type: boolean', '        type: string'))).toContain('inputs.dry_run.type')
+  })
+
+  it('requires contents: write permission on the release job', () => {
+    expect(problemsOf(validWorkflow().replace('      contents: write', '      contents: read'))).toContain('permissions.contents')
+    expect(problemsOf(validWorkflow().replace('    permissions:\n      contents: write\n', ''))).toContain('release job must declare permissions')
+    expect(problemsOf(validWorkflow().replace('  release:\n', '  publish:\n'))).toContain('"release" job')
+    expect(problemsOf(validWorkflow().replace('      contents: write', '      contents: write\n      packages: write'))).toContain('permissions.packages')
+  })
+
+  it('pins every publish with: field', () => {
+    const name = validWorkflow().replace("          name: '@dsh-chamber/mcp v${{ env.PKG_VERSION }}'", "          name: 'other'")
+    expect(problemsOf(name)).toContain('with.name')
+    const prerelease = validWorkflow().replace("          prerelease: ${{ contains(env.PKG_VERSION, '-') }}", '          prerelease: false')
+    expect(problemsOf(prerelease)).toContain('with.prerelease')
+    const body = validWorkflow().replace('          body_path: .smoke/release-notes.md', '          body_path: notes.md')
+    expect(problemsOf(body)).toContain('with.body_path')
+    const files = validWorkflow().replace('            .smoke/verify/dist/*.tgz.sha256\n', '')
+    expect(problemsOf(files)).toContain('with.files')
+    const failUnmatched = validWorkflow().replace('          fail_on_unmatched_files: true', '          fail_on_unmatched_files: false')
+    expect(problemsOf(failUnmatched)).toContain('with.fail_on_unmatched_files')
+    const unknown = validWorkflow().replace('          fail_on_unmatched_files: true', '          fail_on_unmatched_files: true\n          draft: true')
+    expect(problemsOf(unknown)).toContain('unexpected with key: draft')
+  })
+
+  it('rejects an enabled npm publish step', () => {
+    const inline = withStep([
+      '      - name: Publish to npm',
+      '        run: npm publish --provenance',
+    ])
+    expect(problemsOf(inline)).toContain('npm publish')
+    const block = withStep([
+      '      - name: Publish to npm (block)',
+      '        run: |',
+      '          npm publish --provenance',
+    ])
+    expect(problemsOf(block)).toContain('npm publish')
+    const action = withStep([
+      '      - name: Publish to npm (action)',
+      '        uses: JS-DevTools/npm-publish@' + PUBLISH_SHA,
+    ])
+    expect(problemsOf(action)).toContain('outside the release allowlist')
+  })
+
+  it('accepts a commented-out publish-to-npm block', () => {
+    const commented = validWorkflow().replace(
+      '      - name: Attach packed tarball artifact',
+      [
+        '      # - name: Publish to npm',
+        '      #   run: npm publish --provenance',
+        '      - name: Attach packed tarball artifact',
+      ].join('\n'),
+    )
+    expect(checkReleaseWorkflow(commented)).toEqual([])
+  })
+})
+
+const realCi = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')
+const realRelease = readFileSync(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8')
+const pinsScript = fileURLToPath(new URL('../../scripts/verify-workflow-action-pins.mjs', import.meta.url))
+const workflowCheckScript = fileURLToPath(new URL('../../scripts/workflow-release-check.mjs', import.meta.url))
+const releaseNotesScript = fileURLToPath(new URL('../../scripts/release-notes.mjs', import.meta.url))
+
+/** Run the real verifier entry point against a copy of the workflows. */
+function runWorkflowPins(ci: string, release: string) {
+  const scratch = mkdtempSync(join(tmpdir(), 'action-pins-'))
+  try {
+    mkdirSync(join(scratch, 'scripts'), { recursive: true })
+    mkdirSync(join(scratch, '.github', 'workflows'), { recursive: true })
+    copyFileSync(pinsScript, join(scratch, 'scripts', 'verify-workflow-action-pins.mjs'))
+    copyFileSync(workflowCheckScript, join(scratch, 'scripts', 'workflow-release-check.mjs'))
+    writeFileSync(join(scratch, '.github', 'workflows', 'ci.yml'), ci)
+    writeFileSync(join(scratch, '.github', 'workflows', 'release.yml'), release)
+    return spawnSync(process.execPath, [join(scratch, 'scripts', 'verify-workflow-action-pins.mjs')], {
+      encoding: 'utf8',
+    })
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+describe('workflow action pins (process level)', () => {
+  it('accepts the repository workflows', () => {
+    const result = runWorkflowPins(realCi, realRelease)
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('verify-workflow-action-pins: PASS')
+  })
+
+  it('does not accept a commented-out ci push tag trigger', () => {
+    const mutated = realCi.replace("    tags: ['v*']", "    # tags: ['v*']")
+    const result = runWorkflowPins(mutated, realRelease)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('push tags [v*]')
+  })
+
+  it('does not accept a commented-out ci workflow_dispatch trigger', () => {
+    const mutated = realCi.replace('  workflow_dispatch:', '  # workflow_dispatch:')
+    const result = runWorkflowPins(mutated, realRelease)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('workflow_dispatch missing')
+  })
+
+  it.each([
+    ['run: |', realCi.replace('          set -euo pipefail\n', '          set -euo pipefail\n          npm install\n')],
+    ['run: >', realCi.replace('        run: npm ci --no-audit --no-fund', '        run: >\n          npm install\n')],
+    ['run: | with flags', realCi.replace('          set -euo pipefail\n', '          set -euo pipefail\n          npm install --no-audit --no-fund\n')],
+  ])('rejects bare npm install inside a %s block', (_label, ci) => {
+    const result = runWorkflowPins(ci, realRelease)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('npm install would silently rewrite')
+  })
+})
+
+/** Run the real release-notes entry point against a temporary CHANGELOG.md. */
+function runReleaseNotes(changelog: string, version = '0.3.1') {
+  const scratch = mkdtempSync(join(tmpdir(), 'release-notes-'))
+  try {
+    mkdirSync(join(scratch, 'scripts'), { recursive: true })
+    copyFileSync(releaseNotesScript, join(scratch, 'scripts', 'release-notes.mjs'))
+    writeFileSync(join(scratch, 'CHANGELOG.md'), changelog)
+    return spawnSync(process.execPath, [join(scratch, 'scripts', 'release-notes.mjs'), version], {
+      encoding: 'utf8',
+    })
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+describe('release-notes date validation', () => {
+  const changelog = (date: string): string => [
+    '# Changelog',
+    '',
+    '## [Unreleased]',
+    '> Move entries into the dated section before tagging.',
+    '',
+    '## [0.3.1] - ' + date,
+    '',
+    '- Shipped the hardened gates.',
+    '',
+  ].join('\n')
+
+  it('composes notes for a real calendar date', () => {
+    const result = runReleaseNotes(changelog('2026-12-15'))
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('## 0.3.1 - 2026-12-15')
+    expect(result.stdout).toContain('- Shipped the hardened gates.')
+    expect(result.stderr).not.toContain('WARNING')
+  })
+
+  it.each(['2026-02-30', '2025-02-29', '2026-13-01', '2026-00-10', '2026-1-5', 'soon', '2026-12-15T00:00'])(
+    'rejects invalid date %s',
+    (date) => {
+      const result = runReleaseNotes(changelog(date))
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain('invalid date')
+      expect(result.stdout).toBe('')
+    },
+  )
 })

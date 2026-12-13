@@ -17,6 +17,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { RuntimeActionError, type ManagerHandle } from '../../src/manager.js'
 import {
   MCP_SCOPE_ACTION_PATH,
+  MCP_SCOPE_IMPORTS_PATH,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
   type McpScopeRouteOptions,
@@ -166,16 +167,18 @@ const actionUrl = 'http://local' + MCP_SCOPE_ACTION_PATH
 const toolsUrl = (query: string): string => 'http://local' + MCP_SCOPE_TOOLS_PATH + query
 
 describe('mcp-scope runtime routes', () => {
-  it('registers exactly the three routes on the connection carrier', async () => {
+  it('registers exactly the four routes on the connection carrier', async () => {
     const { routes, ready } = await mount(fakeManager())
     await ready
     expect([...routes.keys()].sort()).toEqual(
-      [MCP_SCOPE_STATUS_PATH, MCP_SCOPE_ACTION_PATH, MCP_SCOPE_TOOLS_PATH].sort(),
+      [MCP_SCOPE_STATUS_PATH, MCP_SCOPE_ACTION_PATH, MCP_SCOPE_TOOLS_PATH, MCP_SCOPE_IMPORTS_PATH].sort(),
     )
     expect(routes.get(MCP_SCOPE_STATUS_PATH)?.methods).toEqual(['GET'])
     expect(routes.get(MCP_SCOPE_ACTION_PATH)?.methods).toEqual(['POST'])
     expect(routes.get(MCP_SCOPE_TOOLS_PATH)?.methods).toEqual(['GET'])
+    expect(routes.get(MCP_SCOPE_IMPORTS_PATH)?.methods).toEqual(['GET'])
     expect(routes.get(MCP_SCOPE_STATUS_PATH)?.requestBody).toBe('buffered')
+    expect(routes.get(MCP_SCOPE_IMPORTS_PATH)?.requestBody).toBe('buffered')
   })
 
   it('degrades without a Connection carrier: no route, no throw', async () => {
@@ -357,15 +360,21 @@ describe('mcp-scope runtime routes', () => {
     )
     await ready
     const route = routes.get(MCP_SCOPE_ACTION_PATH)
-    const results = [
-      await (await post(route, actionUrl, { action: 'connect', server: 'x' })).json(),
-      await (await post(route, actionUrl, { action: 'disconnect', server: 'x' })).json(),
-      await (await post(route, actionUrl, { action: 'restart', server: 'x' })).json(),
-      await (await post(route, actionUrl, { action: 'test', server: 'x' })).json(),
-      await (await post(route, actionUrl, { action: 'authorize', server: 'x' })).json(),
-      await (await post(route, actionUrl, { action: 'cancel-authorization', server: 'x', attemptId: 'attempt-1' })).json(),
-      await (await post(route, actionUrl, { action: 'sign-out', server: 'x' })).json(),
+    const responses = [
+      await post(route, actionUrl, { action: 'connect', server: 'x' }),
+      await post(route, actionUrl, { action: 'disconnect', server: 'x' }),
+      await post(route, actionUrl, { action: 'restart', server: 'x' }),
+      await post(route, actionUrl, { action: 'test', server: 'x' }),
+      await post(route, actionUrl, { action: 'authorize', server: 'x' }),
+      await post(route, actionUrl, { action: 'cancel-authorization', server: 'x', attemptId: 'attempt-1' }),
+      await post(route, actionUrl, { action: 'sign-out', server: 'x' }),
     ]
+    const results: unknown[] = []
+    for (const response of responses) {
+      expect(response.status).toBe(200)
+      expect(response.headers.get('cache-control')).toBe('no-store')
+      results.push(await response.json())
+    }
     expect(results[0]).toEqual({ ok: true, value: action('x') })
     expect(results[1]).toEqual({ ok: true, value: action('x', 'stopped') })
     expect(results[2]).toEqual({ ok: true, value: action('x') })
@@ -665,7 +674,7 @@ describe('mcp-scope runtime routes', () => {
   it('disposes its dispatchers with the owning fiber', async () => {
     const mounted = await mount(fakeManager())
     await mounted.ready
-    expect(mounted.routes.size).toBe(3)
+    expect(mounted.routes.size).toBe(4)
     await mounted.ctx.fiber.dispose()
     expect(mounted.routes.size).toBe(0)
   })

@@ -1,5 +1,7 @@
 /** Shared action/mount helpers for the settings-section render suites. */
-import { buttonsOf, flush, mountSection as mountShared, t, type Harness, type MountOptions } from './section-harness.tsx'
+import { expect } from 'vitest'
+import { buttonsOf, mountSection as mountShared, type Harness, type MountOptions } from './section-harness.tsx'
+import { flush, httpServer, overridesOf, runtimeWith, stdioServer, t } from './section-fixtures.ts'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import type { McpScopeDoc } from '../../src/shared/model.ts'
 import type { SaveOutcome, ServerSaveInput } from '../../src/client/controller.ts'
@@ -7,8 +9,10 @@ import type {
   RuntimeAuthorizeResult,
   RuntimeProbeOptions,
   RuntimeTestResult,
+  ScanResult,
   ToolListView,
 } from '../../src/client/runtime.ts'
+import type { ImportSaveOutcome } from '../../src/shared/wire.ts'
 
 interface Actions {
   addServer?(input: ServerSaveInput): Promise<SaveOutcome>
@@ -20,6 +24,8 @@ interface Actions {
   restoreScopeValues?(entries: readonly { workspaceId: string; serverName: string; enabled: boolean }[]): Promise<SaveOutcome>
   setServerEnabled?(serverName: string, enabled: boolean): Promise<SaveOutcome>
   unsetCredential?(ref: string): Promise<SaveOutcome>
+  scanServerImports?(): Promise<ScanResult>
+  importServers?(input: unknown): Promise<ImportSaveOutcome>
   connectServer?(serverName: string): Promise<unknown>
   disconnectServer?(serverName: string): Promise<unknown>
   restartServer?(serverName: string): Promise<unknown>
@@ -85,6 +91,34 @@ export function dialog(): HTMLElement {
   return element
 }
 
+export function labelCheckbox(root: ParentNode, text: string): HTMLInputElement {
+  const label = Array.from(root.querySelectorAll<HTMLLabelElement>('label')).find(
+    (candidate) => (candidate.textContent ?? '').trim() === text,
+  )
+  if (label === undefined) throw new Error('missing label ' + text)
+  const input = document.getElementById(label.htmlFor)
+  if (input === null || input.tagName !== 'INPUT') throw new Error('missing checkbox for ' + text)
+  return input as HTMLInputElement
+}
+
+export interface OpenImportOptions {
+  /** Import entry label; defaults to the frozen English action key. */
+  actionLabel?: string
+  /** Wait after clicking the entry before reading the dialog. */
+  settleMs: number
+}
+
+export async function openImport(
+  mounted: Mounted,
+  { actionLabel = t('importScan.action'), settleMs }: OpenImportOptions,
+): Promise<HTMLElement> {
+  const button = buttonByText(mounted.host, actionLabel)
+  expect(button, 'import entry button').toBeDefined()
+  button!.click()
+  await flush(settleMs)
+  return dialog()
+}
+
 export const view = (configured: boolean, writable = true): CredentialInfo => ({ configured, writable })
 
 export const WS = [
@@ -93,4 +127,4 @@ export const WS = [
   { workspaceId: 'ws-c', title: 'gamma', path: '/proj/gamma' },
 ]
 
-export { buttonsOf, flush, httpServer, overridesOf, runtimeWith, stdioServer, t } from './section-harness.tsx'
+export { buttonsOf, flush, httpServer, overridesOf, runtimeWith, stdioServer, t }
