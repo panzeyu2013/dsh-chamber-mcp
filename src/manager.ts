@@ -63,6 +63,7 @@ import type {
 } from '@deepseek-ai/dsh-mcp-client'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { PLUGIN_CREDENTIAL_KEY_PATTERN, RECONNECT_DEFAULTS, SERVER_DEFAULTS } from './shared/defaults.js'
+import { BUDGET_EXPIRED, withBudget } from './budget.js'
 import { safeErrorText, sanitizeLogText, type HostLogger } from './log.js'
 import {
   capToolList,
@@ -735,32 +736,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     promise: Promise<RuntimeActionResult | RuntimeTestResult>
     signal?: AbortSignal
     onAbort?: () => void
-  }
-
-  /** Symbol returned by {@link withBudget} when the seam misses its budget. */
-  const BUDGET_EXPIRED = Symbol('mcp-scope.budget-expired')
-
-  /**
-   * Await `work` or `budgetMs`, whichever settles first. The timer is unref'd
-   * so a test process is never kept alive by a seam budget. The loser stays
-   * running (Promises are not cancellable) — callers MUST route late results
-   * through {@link contain} and a token/late-reaper, never through record writes.
-   */
-  function withBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | typeof BUDGET_EXPIRED> {
-    if (!Number.isFinite(budgetMs) || budgetMs <= 0) return work
-    return new Promise<T | typeof BUDGET_EXPIRED>((resolve, reject) => {
-      const timer = setTimeout(() => resolve(BUDGET_EXPIRED), budgetMs)
-      timer.unref?.()
-      work.then(
-        (value) => { clearTimeout(timer); resolve(value) },
-        (error: unknown) => { clearTimeout(timer); reject(error) },
-      )
-    })
-  }
-
-  /** Attach a no-op handler so an abandoned seam can never surface as unhandled. */
-  function contain(work: Promise<unknown>): void {
-    void work.then(() => undefined, () => undefined)
   }
 
   /**
@@ -1451,7 +1426,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       return false
     }
     if (outcome === BUDGET_EXPIRED) {
-      contain(work)
       recordCleanup(serverName, fingerprint, cause, work.then(confirmed, (): boolean => false))
       logger.warn('mcp-scope(' + serverName + '): ' + cause + ' exceeded its budget; the teardown stays latched')
       return false
@@ -1495,7 +1469,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     }
     void withBudget(work, budgetMs).then((outcome) => {
       if (outcome === BUDGET_EXPIRED) {
-        contain(work)
         latch(cause, work.then(confirmed, (): boolean => false))
         logger.warn('mcp-scope(' + serverName + '): ' + cause + ' exceeded its budget (off-lane teardown)')
       } else if (!confirmed(outcome)) {
@@ -1620,7 +1593,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         const upstreamPending = (options.upstream ?? loadUpstreamMcpClient)()
         const loaded = await withBudget(upstreamPending, budgetMs)
         if (loaded === BUDGET_EXPIRED) {
-          contain(upstreamPending)
           throw new RuntimeActionError('load', 'the official MCP client host did not load before the host budget')
         }
         if (disposed) throw new Error('mcp-scope: the manager is disposed')
@@ -1656,7 +1628,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     if (outcome === BUDGET_EXPIRED) {
       // Late reaper: the abandoned seat must never enter the record or live on,
       // unless another caller adopted the same creation in the meantime.
-      contain(pendingSeat.then((seat) => {
+      void pendingSeat.then((seat) => {
         if (rec.seatRef === seat) {
           if (rec.seat === creation) rec.seat = undefined
           return
@@ -1677,7 +1649,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         )
       }, () => {
         if (rec.seat === creation) rec.seat = undefined
-      }))
+      }).catch(() => {})
       throw new RuntimeActionError('timeout', 'the server seat did not settle before the host budget')
     }
     const seat = outcome
@@ -1722,6 +1694,17 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     }
   }
 
+  /** Abort probes before disposing their instance or seat, even if a probe ignores abort. */
+  async function drainProbes(rec: ServerRecord): Promise<void> {
+    const pending = [...rec.probes.values()]
+    for (const controller of [...rec.probes.keys()]) controller.abort()
+    rec.probes.clear()
+    const drained = await withBudget(Promise.allSettled(pending), rec.seatBudgets?.probeDrainMs ?? probeDrainBudget())
+    if (drained === BUDGET_EXPIRED) {
+      logger.warn('mcp-scope(' + rec.serverName + '): the probe drain exceeded its budget; continuing the teardown')
+    }
+  }
+
   /** The actual seat teardown (caller owns the per-server coalescing promise). */
   async function dropSeatInternal(rec: ServerRecord): Promise<void> {
     const name = rec.serverName
@@ -1741,18 +1724,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     rec.seatRef = undefined
     rec.seatFingerprint = undefined
     rec.publishedVersion = undefined
-    const pendingProbes = [...rec.probes.values()]
-    for (const controller of [...rec.probes.keys()]) controller.abort()
-    rec.probes.clear()
-    const drained = await withBudget(
-      Promise.allSettled(pendingProbes).then(() => undefined),
-      rec.seatBudgets?.probeDrainMs ?? probeDrainBudget(),
-    )
-    if (drained === BUDGET_EXPIRED) {
-      // Bounded drain: a probe that ignores its abort must not wedge the teardown.
-      contain(Promise.allSettled(pendingProbes))
-      logger.warn('mcp-scope(' + name + '): the probe drain exceeded its budget during seat teardown; continuing')
-    }
+    await drainProbes(rec)
     // The OAuth owner's attempt effects (callback listener, flow registration)
     // live on the seat fiber: retire and dispose it while the fiber is still
     // live, otherwise its effect disposers abort the attempt but lose the
@@ -2261,20 +2233,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
     const instance = rec.instance
     rec.instance = undefined
     notifyStatusWaiters()
-    const pendingProbes = [...rec.probes.values()]
-    for (const controller of [...rec.probes.keys()]) controller.abort()
-    rec.probes.clear()
-    // Drain before disposing the seat/host the probe uses (upstream allSettled).
-    // Bounded (H3): a probe that ignores its abort must not wedge the teardown;
-    // the late result is discarded (the caller's test already returned timeout).
-    const drained = await withBudget(
-      Promise.allSettled(pendingProbes).then(() => undefined),
-      rec.seatBudgets?.probeDrainMs ?? probeDrainBudget(),
-    )
-    if (drained === BUDGET_EXPIRED) {
-      contain(Promise.allSettled(pendingProbes))
-      logger.warn('mcp-scope(' + rec.serverName + '): the probe drain exceeded its budget; continuing the teardown')
-    }
+    await drainProbes(rec)
     // Bounded instance teardown (upstream closeTimeoutMs is only the connection
     // cleanup; its outer fiber disposal is unbounded). An expired budget is an
     // unconfirmed cleanup -> per-server quarantine (I5), never a silent continue.
@@ -2992,7 +2951,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
         )
         if (probeOutcome === BUDGET_EXPIRED) {
           controller.abort()
-          contain(probePromise)
           logger.warn('mcp-scope(' + serverName + '): the manual probe exceeded its wait budget; answering timeout')
           return { ok: false, stage: 'connect', code: 'timeout' }
         }
@@ -3086,7 +3044,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
           const budget = Math.min(SEAM_HARD_CAP_MS, authorizeStartBudget() + mountBudget(serverName))
           const outcome = await withBudget(work, budget)
           if (outcome === BUDGET_EXPIRED) {
-            contain(work)
             throw new RuntimeActionError('timeout', 'authorization did not start before the host budget')
           }
           return outcome
@@ -3126,7 +3083,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
           const pending = oauth.cancel(serverName, attemptId)
           const outcome = await withBudget(pending, cancelBudget())
           if (outcome === BUDGET_EXPIRED) {
-            contain(pending)
             throw new RuntimeActionError('timeout', 'authorization cancellation did not settle before the host budget')
           }
         })
@@ -3346,7 +3302,6 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       })()
       const outcome = await withBudget(teardown, pluginDisposeMs)
       if (outcome === BUDGET_EXPIRED) {
-        contain(teardown)
         // The abandoned teardown may still own a live instance/seat — or have
         // reached dropSeat, which clears instance/seatRef BEFORE awaiting the
         // seat fiber. Latch EVERY tracked record with the quiescence of its own

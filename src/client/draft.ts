@@ -5,7 +5,7 @@
  * Secrets stay as write-only literals in the draft; draftToServer is the only
  * place they are materialized for the credentials domain.
  *
- * Document shape (0.2.6 line): the draft writes the UPSTREAM credential forms a
+ * The draft writes the credential forms a
  * mounted client consumes — stdio env / http headers maps whose values are
  * ${credential:REF} templates (see src/host-config.ts). Legacy envKeys /
  * {name,ref} header containers are READ-COMPAT only: draftFromServer accepts

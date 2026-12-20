@@ -13,85 +13,20 @@
  */
 
 import { describe, expect, it, vi } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
-import { RuntimeActionError, type ManagerHandle } from '../../src/manager.js'
+import { action, authorizeResult, fakeManager, mountRoutes, type RegisteredRoute } from '../support/route-kit.js'
+import { RuntimeActionError } from '../../src/manager.js'
 import {
   MCP_SCOPE_ACTION_PATH,
   MCP_SCOPE_IMPORTS_PATH,
   MCP_SCOPE_STATUS_PATH,
   MCP_SCOPE_TOOLS_PATH,
-  type McpScopeRouteOptions,
-  registerMcpScopeRoutes,
 } from '../../src/routes.js'
-import type { HostLogger } from '../../src/log.js'
 import { makeLogger } from '../support/fixture-kit.ts'
 import type {
-  RuntimeActionResult,
-  RuntimeAuthorizeResult,
   RuntimePhase,
   ServerRuntimeView,
   ToolListView,
 } from '../../src/shared/wire.js'
-
-interface RegisteredRoute {
-  path: string
-  methods: readonly string[]
-  requestBody: string
-  fetch: (request: Request) => Promise<Response>
-}
-
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20))
-
-const action = (name: string, phase: RuntimePhase = 'connecting'): RuntimeActionResult => ({ name, phase })
-
-const authorizeResult = (name: string): RuntimeAuthorizeResult => ({
-  name,
-  phase: 'waiting-authorization',
-  authorization: { id: 'attempt-1', phase: 'waiting-browser', authorizationUrl: 'https://as.example/auth' },
-})
-
-/** Full ManagerHandle stub; every method is overridable per test. */
-function fakeManager(patch: Partial<ManagerHandle> = {}): ManagerHandle {
-  const base: ManagerHandle = {
-    reconcile: () => {},
-    dispose: async () => {},
-    runtimeStatus: () => ({ v: 1 as const, at: 42, servers: [] }),
-    toolList: () => undefined,
-    connect: async (name: string) => action(name),
-    disconnect: async (name: string) => action(name, 'stopped'),
-    restart: async (name: string) => action(name),
-    test: async () => ({ ok: true, toolCount: 3 }),
-    waitForChange: async () => {},
-    authorize: async (name: string) => authorizeResult(name),
-    cancelAuthorization: async (name: string) => action(name, 'waiting-authorization'),
-    signOut: async (name: string) => action(name, 'waiting-authorization'),
-    // Replaced below with a dispatcher over the MERGED handle so a patched
-    // method (e.g. a restart that never settles) is what the route awaits.
-    runAction: async () => { throw new Error('fakeManager: runAction not wired') },
-  }
-  const merged: ManagerHandle = { ...base, ...patch }
-  if (patch.runAction === undefined) {
-    merged.runAction = async (request, options) => {
-      switch (request.action) {
-        case 'connect':
-          return merged.connect(request.server)
-        case 'disconnect':
-          return merged.disconnect(request.server)
-        case 'restart':
-          return merged.restart(request.server)
-        case 'test':
-          return merged.test(request.server, request.probe, options?.signal)
-        case 'authorize':
-          return merged.authorize(request.server)
-        case 'cancel-authorization':
-          return merged.cancelAuthorization(request.server, request.attemptId as string)
-        case 'sign-out':
-          return merged.signOut(request.server)
-      }
-    }
-  }
-  return merged
-}
 
 const serverView = (name: string, phase: RuntimePhase = 'connected'): ServerRuntimeView => ({
   name,
@@ -108,45 +43,6 @@ const definitions = (): ToolListView => ({
   truncated: false,
   total: 1,
 })
-
-interface Mounted {
-  routes: Map<string, RegisteredRoute>
-  ctx: Context
-  /** Flush pending inject activations. */
-  ready: Promise<void>
-}
-
-async function mount(
-  manager: ManagerHandle,
-  options: {
-    connection?: boolean
-    mcpManager?: unknown
-    logger?: HostLogger
-    routeOptions?: McpScopeRouteOptions
-  } = {},
-): Promise<Mounted> {
-  const routes = new Map<string, RegisteredRoute>()
-  const disposers: Array<() => Promise<void>> = []
-  const ctx = new Context()
-  if (options.mcpManager !== undefined) ctx.provide('mcpManager', options.mcpManager as never)
-  if (options.connection !== false) {
-    ctx.provide('connection', {
-      fetch: {
-        register: (route: RegisteredRoute) => {
-          routes.set(route.path, route)
-          const off = async (): Promise<void> => {
-            routes.delete(route.path)
-          }
-          disposers.push(off)
-          return off
-        },
-      },
-    } as never)
-  }
-  registerMcpScopeRoutes(ctx, manager, options.logger, options.routeOptions)
-  const ready = flush()
-  return { routes, ctx, ready }
-}
 
 const get = (route: RegisteredRoute | undefined, url: string): Promise<Response> => {
   if (route === undefined) throw new Error('route not registered')
@@ -168,8 +64,7 @@ const toolsUrl = (query: string): string => 'http://local' + MCP_SCOPE_TOOLS_PAT
 
 describe('mcp-scope runtime routes', () => {
   it('registers exactly the four routes on the connection carrier', async () => {
-    const { routes, ready } = await mount(fakeManager())
-    await ready
+    const { routes } = await mountRoutes(fakeManager())
     expect([...routes.keys()].sort()).toEqual(
       [MCP_SCOPE_STATUS_PATH, MCP_SCOPE_ACTION_PATH, MCP_SCOPE_TOOLS_PATH, MCP_SCOPE_IMPORTS_PATH].sort(),
     )
@@ -182,15 +77,13 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('degrades without a Connection carrier: no route, no throw', async () => {
-    const mounted = await mount(fakeManager(), { connection: false })
-    await mounted.ready
+    const mounted = await mountRoutes(fakeManager(), { connection: false })
     expect(mounted.routes.size).toBe(0)
   })
 
   it('serves the versioned runtime status envelope with no-store', async () => {
     const view = { v: 1 as const, at: 7, servers: [serverView('github')] }
-    const { routes, ready } = await mount(fakeManager({ runtimeStatus: () => view }))
-    await ready
+    const { routes } = await mountRoutes(fakeManager({ runtimeStatus: () => view }))
     const response = await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl())
     expect(response.status).toBe(200)
     expect(response.headers.get('cache-control')).toBe('no-store')
@@ -214,8 +107,7 @@ describe('mcp-scope runtime routes', () => {
         },
       ],
     }
-    const { routes, ready } = await mount(fakeManager({ runtimeStatus: () => view }), { mcpManager })
-    await ready
+    const { routes } = await mountRoutes(fakeManager({ runtimeStatus: () => view }), { mcpManager })
     const response = await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl())
     const body = (await response.json()) as {
       ok: boolean
@@ -232,7 +124,7 @@ describe('mcp-scope runtime routes', () => {
   it('long-polls the full status view and marks the wait response', async () => {
     const waits: Array<{ timeoutMs: number; aborted: boolean }> = []
     const view = { v: 1 as const, at: 7, servers: [serverView('github')] }
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         runtimeStatus: () => view,
         waitForChange: async (signal, timeoutMs) => {
@@ -240,7 +132,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const response = await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?wait=1'))
     const body = (await response.json()) as { ok: boolean; value: Record<string, unknown> }
     expect(body.ok).toBe(true)
@@ -251,7 +142,7 @@ describe('mcp-scope runtime routes', () => {
   it('passes the request abort signal to the waiter and still answers', async () => {
     let seen: AbortSignal | undefined
     const view = { v: 1 as const, at: 7, servers: [serverView('github')] }
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         runtimeStatus: () => view,
         waitForChange: async (signal) => {
@@ -263,7 +154,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const controller = new AbortController()
     const pending = routes
       .get(MCP_SCOPE_STATUS_PATH)!
@@ -278,8 +168,7 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('refuses wait on a single-server view and out-of-range waits', async () => {
-    const { routes, ready } = await mount(fakeManager())
-    await ready
+    const { routes } = await mountRoutes(fakeManager())
     expect((await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?server=github&wait=1'))).status).toBe(400)
     expect((await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?wait=0'))).status).toBe(400)
     expect((await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?wait=26'))).status).toBe(400)
@@ -288,7 +177,7 @@ describe('mcp-scope runtime routes', () => {
   it('passes validated probe options to the test action and rejects them elsewhere', async () => {
     const calls: unknown[] = []
     const signals: AbortSignal[] = []
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         test: async (_name, probe, signal) => {
           calls.push(probe)
@@ -297,7 +186,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const ok = await post(routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
       action: 'test',
       server: 'github',
@@ -326,7 +214,7 @@ describe('mcp-scope runtime routes', () => {
 
   it('dispatches all seven actions to the manager and returns their values', async () => {
     const calls: string[] = []
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         connect: async (name) => {
           calls.push('connect:' + name)
@@ -358,7 +246,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const route = routes.get(MCP_SCOPE_ACTION_PATH)
     const responses = [
       await post(route, actionUrl, { action: 'connect', server: 'x' }),
@@ -394,8 +281,7 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('rejects malformed action bodies with 400 and the business envelope', async () => {
-    const { routes, ready } = await mount(fakeManager())
-    await ready
+    const { routes } = await mountRoutes(fakeManager())
     const route = routes.get(MCP_SCOPE_ACTION_PATH)
     for (const body of [{ action: 'nope', server: 'x' }, { action: 'connect' }, { server: 'x' }, {}, []]) {
       const response = await post(route, actionUrl, body)
@@ -412,8 +298,7 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('validates the attempt-id grammar without ever echoing the id', async () => {
-    const { routes, ready } = await mount(fakeManager())
-    await ready
+    const { routes } = await mountRoutes(fakeManager())
     const route = routes.get(MCP_SCOPE_ACTION_PATH)
     const bad = ['x y', 'a'.repeat(65), 'id"with-quote', '<script>', 'a/b']
     for (const attemptId of bad) {
@@ -424,8 +309,7 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('rejects server names outside the contract without echoing them', async () => {
-    const { routes, ready } = await mount(fakeManager())
-    await ready
+    const { routes } = await mountRoutes(fakeManager())
     const long = 'x'.repeat(2_000)
     for (const server of [long, 'has space', '', 'a'.repeat(33)]) {
       const response = await post(routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, { action: 'connect', server })
@@ -439,7 +323,7 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('maps every business failure code to its HTTP status', async () => {
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         connect: async () => {
           throw new RuntimeActionError('not-found', 'server "x" is not configured')
@@ -464,7 +348,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const route = routes.get(MCP_SCOPE_ACTION_PATH)
     const expectStatus = async (body: unknown, status: number, code: string): Promise<void> => {
       const response = await post(route, actionUrl, body)
@@ -482,14 +365,13 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('maps the additive stale action code to 409', async () => {
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         connect: async () => {
           throw new RuntimeActionError('stale', 'the definition changed while the action was queued')
         },
       }),
     )
-    await ready
     const response = await post(routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, { action: 'connect', server: 'x' })
     expect(response.status).toBe(409)
     expect(((await response.json()) as { ok: boolean; error: { code: string } })).toMatchObject({
@@ -499,7 +381,7 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('serves tool identity, distinguishing not-connected from not-found and catalog from definitions', async () => {
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         toolList: (name: string) => {
           if (name === 'ghost') throw new RuntimeActionError('not-found', 'server "ghost" is not configured')
@@ -509,7 +391,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const route = routes.get(MCP_SCOPE_TOOLS_PATH)
     const notConnected = await get(route, toolsUrl('?server=down'))
     expect(notConnected.status).toBe(409)
@@ -531,7 +412,7 @@ describe('mcp-scope runtime routes', () => {
 
   it('serves the full view for an absent or empty server param (backward compatible)', async () => {
     const seen: (string | undefined)[] = []
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         runtimeStatus: (serverName?: string) => {
           seen.push(serverName)
@@ -539,7 +420,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const route = routes.get(MCP_SCOPE_STATUS_PATH)
     for (const url of [statusUrl(), statusUrl('?'), statusUrl('?server='), statusUrl('?other=1')]) {
       const response = await get(route, url)
@@ -561,7 +441,7 @@ describe('mcp-scope runtime routes', () => {
 
   it('filters the runtime status to exactly one entry with ?server=NAME', async () => {
     const seen: (string | undefined)[] = []
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         runtimeStatus: (serverName?: string) => {
           seen.push(serverName)
@@ -574,7 +454,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const response = await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl('?server=linear'))
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({
@@ -589,7 +468,7 @@ describe('mcp-scope runtime routes', () => {
 
   it('resolves a repeated ?server param to its first value deterministically', async () => {
     const seen: (string | undefined)[] = []
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         runtimeStatus: (serverName?: string) => {
           seen.push(serverName)
@@ -603,7 +482,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const route = routes.get(MCP_SCOPE_STATUS_PATH)
     expect(await (await get(route, statusUrl('?server=github&server=linear'))).json()).toEqual({
       ok: true,
@@ -618,7 +496,7 @@ describe('mcp-scope runtime routes', () => {
 
   it('rejects an out-of-contract ?server with the shared 400 envelope, never reading the manager', async () => {
     let reads = 0
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         runtimeStatus: () => {
           reads += 1
@@ -626,7 +504,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const route = routes.get(MCP_SCOPE_STATUS_PATH)
     for (const server of ['x'.repeat(2_000), 'has space', 'a'.repeat(33), 'x@y', 'a/b']) {
       const response = await get(route, statusUrl('?server=' + encodeURIComponent(server)))
@@ -652,7 +529,7 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('never throws a manager read failure into the carrier', async () => {
-    const { routes, ready } = await mount(
+    const { routes } = await mountRoutes(
       fakeManager({
         runtimeStatus: vi.fn(() => {
           throw new Error('status read exploded')
@@ -662,7 +539,6 @@ describe('mcp-scope runtime routes', () => {
         },
       }),
     )
-    await ready
     const status = await get(routes.get(MCP_SCOPE_STATUS_PATH), statusUrl())
     expect(status.status).toBe(500)
     expect(await status.json()).toEqual({ ok: false, error: { code: 'internal', message: 'action failed' } })
@@ -672,8 +548,7 @@ describe('mcp-scope runtime routes', () => {
   })
 
   it('disposes its dispatchers with the owning fiber', async () => {
-    const mounted = await mount(fakeManager())
-    await mounted.ready
+    const mounted = await mountRoutes(fakeManager())
     expect(mounted.routes.size).toBe(4)
     await mounted.ctx.fiber.dispose()
     expect(mounted.routes.size).toBe(0)
@@ -684,14 +559,13 @@ describe('oauth business codes map to 409', () => {
   it.each(['oauth-unavailable', 'oauth-busy', 'oauth-required', 'config', 'load', 'not-connected'] as const)(
     'maps %s',
     async (code) => {
-      const { routes, ready } = await mount(
+      const { routes } = await mountRoutes(
         fakeManager({
           authorize: async () => {
             throw new RuntimeActionError(code, 'fixed refusal')
           },
         }),
       )
-      await ready
       const response = await post(routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, { action: 'authorize', server: 'x' })
       expect(response.status).toBe(409)
       expect(((await response.json()) as { error: { code: string } }).error.code).toBe(code)
@@ -703,11 +577,10 @@ describe('action reply deadline, logs and idempotency key', () => {
   it('answers a fixed 504 when the manager action outlives the reply budget', async () => {
     const logger = makeLogger()
     const stuck = new Promise<never>(() => {})
-    const mounted = await mount(fakeManager({ restart: () => stuck }), {
+    const mounted = await mountRoutes(fakeManager({ restart: () => stuck }), {
       logger,
       routeOptions: { replyBudgetsMs: { restart: 40 } },
     })
-    await mounted.ready
     const startedAt = Date.now()
     const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
       action: 'restart',
@@ -728,7 +601,7 @@ describe('action reply deadline, logs and idempotency key', () => {
   it('logs received/settled with fixed fields and forwards the action id', async () => {
     const logger = makeLogger()
     const seen: Array<{ id?: string; server: string }> = []
-    const mounted = await mount(
+    const mounted = await mountRoutes(
       fakeManager({
         runAction: async (request, options) => {
           seen.push({
@@ -740,7 +613,6 @@ describe('action reply deadline, logs and idempotency key', () => {
       }),
       { logger },
     )
-    await mounted.ready
     const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
       action: 'restart',
       server: 'x',
@@ -758,7 +630,7 @@ describe('action reply deadline, logs and idempotency key', () => {
 
   it('logs one fixed failed event with the business code', async () => {
     const logger = makeLogger()
-    const mounted = await mount(
+    const mounted = await mountRoutes(
       fakeManager({
         restart: async () => {
           throw new RuntimeActionError('cleanup', 'cleanup is incomplete')
@@ -766,7 +638,6 @@ describe('action reply deadline, logs and idempotency key', () => {
       }),
       { logger },
     )
-    await mounted.ready
     const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
       action: 'restart',
       server: 'x',
@@ -779,7 +650,7 @@ describe('action reply deadline, logs and idempotency key', () => {
 
   it('rejects an out-of-grammar actionId without calling the manager', async () => {
     let called = 0
-    const mounted = await mount(
+    const mounted = await mountRoutes(
       fakeManager({
         runAction: async (request) => {
           called += 1
@@ -787,7 +658,6 @@ describe('action reply deadline, logs and idempotency key', () => {
         },
       }),
     )
-    await mounted.ready
     const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
       action: 'restart',
       server: 'x',
@@ -800,7 +670,7 @@ describe('action reply deadline, logs and idempotency key', () => {
 
   it('rejects the host- reserved actionId namespace without calling the manager', async () => {
     let called = 0
-    const mounted = await mount(
+    const mounted = await mountRoutes(
       fakeManager({
         runAction: async (request) => {
           called += 1
@@ -808,7 +678,6 @@ describe('action reply deadline, logs and idempotency key', () => {
         },
       }),
     )
-    await mounted.ready
     const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
       action: 'restart',
       server: 'x',
@@ -821,7 +690,7 @@ describe('action reply deadline, logs and idempotency key', () => {
 
   it('warns once for a slow action that still settles', async () => {
     const logger = makeLogger()
-    const mounted = await mount(
+    const mounted = await mountRoutes(
       fakeManager({
         restart: async (name: string) => {
           await new Promise((resolve) => setTimeout(resolve, 30))
@@ -830,7 +699,6 @@ describe('action reply deadline, logs and idempotency key', () => {
       }),
       { logger, routeOptions: { slowMs: 10 } },
     )
-    await mounted.ready
     const response = await post(mounted.routes.get(MCP_SCOPE_ACTION_PATH), actionUrl, {
       action: 'restart',
       server: 'x',

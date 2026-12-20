@@ -14,13 +14,8 @@
  *   scan of the slot's entries, so an unbounded set would tax every tool row
  *   in the transcript);
  * - {@link startToolCardObserver} — the source. Watches the staged session's
- *   event window for `request/header` tools and feeds the diff. The staged
- *   session is selected through the session list — the legacy scalar on the
- *   0.1.5/0.1.6 line, or the 0.1.7 catalog row the main view retains
- *   (`retainedBy.mainView`) — so a generation that moves selection does not
- *   silently switch every MCP row back to the shipped generic one. A missing
- *   session service is not an error: the feature simply stays off and the
- *   shipped generic row renders.
+ *   event window for MCP tool names. If the service is unavailable, calls
+ *   keep the generic row supplied by dsh.
  *
  * @module
  */
@@ -163,7 +158,7 @@ export function createToolCardRegistry(options: ToolCardRegistryOptions): ToolCa
 }
 
 /** Minimal observable source (getSnapshot + subscribe), no package import. */
-export interface SnapshotSource<Snapshot> {
+interface SnapshotSource<Snapshot> {
   getSnapshot(): Snapshot
   subscribe(listener: () => void): () => void
 }
@@ -174,38 +169,15 @@ interface SessionListRowLike {
   readonly retainedBy?: Readonly<Record<string, number>> | undefined
 }
 
-/**
- * The list snapshot across the supported generations.
- *
- * The 0.1.5/0.1.6 line published the staged session as `current`; the 0.1.7
- * line dropped that scalar and moved selection into each catalog row's
- * `retainedBy` counts (the conversation shell retains the session it shows
- * under `mainView`, and the shipped UI selects it the same way). A lane that
- * only reads `current` therefore discovers NOTHING on the pinned generation:
- * no registration, no custom row, every MCP call back on the shipped generic
- * row — silently, because this lane is degrades-by-design.
- */
+/** Navigation belongs to the view that retains the session. */
 export interface SessionListLike {
-  /** Staged session id on the 0.1.5/0.1.6 line (absent on 0.1.7). */
-  readonly current?: unknown
-  /** Catalog rows keyed by session id (0.1.7). */
-  readonly byId?: Readonly<Record<string, SessionListRowLike | undefined>> | undefined
-  /** Catalog order; a last-resort scan when no row carries a main-view retain. */
-  readonly ids?: readonly unknown[] | undefined
+  readonly byId: Readonly<Record<string, SessionListRowLike | undefined>>
 }
 
-/** The slice of `ctx.sessions` this lane reads. */
+/** The slice of the optional sessions service used by the observer. */
 export interface SessionsLike {
   list: SnapshotSource<SessionListLike>
-  /**
-   * Borrow the staged session's live event window. ABSENT on a generation whose
-   * session service predates this shape (the 0.1.5/0.1.6 line has no such
-   * accessor), so the lane probes for it instead of calling through: this lane
-   * runs inside framework publish paths, and a call into a method that is not
-   * there throws INTO them.
-   */
   binding?(id: string): { eventSource: SnapshotSource<McpToolEventWindow> } | undefined
-  /** Per-session retain observable (0.1.7); absent on older generations. */
   retainInfo?(id: string): SnapshotSource<unknown> | undefined
 }
 
@@ -238,12 +210,8 @@ export function startToolCardObserver(options: ToolCardObserverOptions): () => v
   const { sessions, registry } = options
   if (sessions === undefined) return () => {}
   const noop = () => {}
-  // This lane runs inside framework publish paths (a session-window mutation, a
-  // settings commit) and degrades by design, so every seam of the service is
-  // PROBED before it is called: an accessor a generation does not have would
-  // otherwise throw into that publish path and take the transcript or the
-  // settings UI with it. A shape the lane cannot use leaves every MCP call on
-  // the shipped generic row and reports once.
+  // Probe the service before subscribing. Failures must stay out of the
+  // framework's settings and transcript publish paths.
   const list = sessions.list
   if (
     list === undefined ||
@@ -264,9 +232,6 @@ export function startToolCardObserver(options: ToolCardObserverOptions): () => v
   let boundSource: SnapshotSource<McpToolEventWindow> | undefined
   let readWindow = createMcpToolWindowReader()
   let disposed = false
-  // Names accumulate across sessions: a registration stays valid for the life
-  // of the page, so rows in a revisited session keep their custom view even
-  // when its window no longer reaches the request that first named the tool.
   const seen = new Set<string>()
 
   /** Borrow one window; a throwing or absent accessor degrades to "no window". */
@@ -280,7 +245,7 @@ export function startToolCardObserver(options: ToolCardObserverOptions): () => v
 
   const listSnapshot = (): SessionListLike | undefined => {
     try {
-      return list.getSnapshot() as SessionListLike | undefined
+      return list.getSnapshot()
     } catch {
       return undefined
     }
@@ -305,40 +270,17 @@ export function startToolCardObserver(options: ToolCardObserverOptions): () => v
     if (added) registry.sync([...seen])
   }
 
-  /**
-   * The staged session, resolved across the generations: the legacy scalar
-   * (`current`) when the list still publishes it, else the catalog row the
-   * main view retains (`retainedBy.mainView > 0` — the shipped UI's own
-   * selector), else the first catalog id that already holds a live binding, so
-   * a generation that renames the ownership source still finds the session the
-   * shell holds.
-   */
+  // Keep the current window during a handover with two main-view retains.
+  // Background sessions may have live bindings even when no view is open.
   const stagedId = (): string | undefined => {
-    const snapshot = listSnapshot()
-    if (snapshot === undefined || snapshot === null) return undefined
-    if (typeof snapshot.current === 'string') return snapshot.current
-    const rows = snapshot.byId
-    if (rows !== undefined && rows !== null && typeof rows === 'object') {
-      // Prefer the session already bound while it still carries the retain: a
-      // handover can briefly leave two rows retained, and flapping between them
-      // would detach/re-attach windows for no reason (the shipped UI keeps its
-      // current id for the same reason).
-      if (boundId !== undefined) {
-        const held = rows[boundId]?.retainedBy?.['mainView']
-        if (typeof held === 'number' && held > 0) return boundId
-      }
-      for (const [id, row] of Object.entries(rows)) {
-        const retained = row?.retainedBy?.['mainView']
-        if (typeof retained === 'number' && retained > 0) return id
-      }
+    const rows = listSnapshot()?.byId
+    if (rows == null) return undefined
+    const inMainView = (row: SessionListRowLike | undefined) => {
+      const count = row?.retainedBy?.mainView
+      return typeof count === 'number' && count > 0
     }
-    if (Array.isArray(snapshot.ids)) {
-      for (const id of snapshot.ids) {
-        if (typeof id !== 'string') continue
-        if (borrow(id) !== undefined) return id
-      }
-    }
-    return undefined
+    if (boundId !== undefined && inMainView(rows[boundId])) return boundId
+    return Object.keys(rows).find(id => inMainView(rows[id]))
   }
 
   const bindStaged = () => {

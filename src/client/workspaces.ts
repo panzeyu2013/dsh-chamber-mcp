@@ -1,16 +1,4 @@
-/**
- * Local, minimal workspace-list surface for the section.
- *
- * The framework's global `useWorkspaces` standard hook delivers a
- * `WorkspaceSnapshot` (0.1.5: `@deepseek-ai/dsh-api-workspace-controller/client`,
- * which also declares the `ctx.workspaces` service this plugin injects; the
- * 0.1.2-era `dsh-client-runtime` is off the upstream release train and is no
- * longer a dependency). The section narrows each row to the fields it actually
- * renders through {@link WorkspaceItem}, which `WorkspaceView` structurally
- * satisfies — no cast is needed. The list lifecycle (state/phase) is real and
- * drives the loading/error/empty gating of the workspace rows in the server
- * detail and the Workspaces views (UX-18).
- */
+/** Settings views use the framework workspace list and its loading state. */
 
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 

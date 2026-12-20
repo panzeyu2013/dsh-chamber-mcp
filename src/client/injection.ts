@@ -183,7 +183,7 @@ const DECLARATION_DELIMITER: Record<DeclarationForm, string> = {
  * @param name - candidate name (untrusted).
  * @returns true when it matches the `mcp__<server>__<tool>` contract.
  */
-export function isPublicToolName(name: unknown): name is string {
+function isPublicToolName(name: unknown): name is string {
   return typeof name === 'string' && PUBLIC_TOOL_NAME.test(name)
 }
 

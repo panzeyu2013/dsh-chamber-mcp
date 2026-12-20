@@ -16,7 +16,7 @@
  * the Host refuses the write (the refusal triggers an internal mirror reload
  * and a silent return), so a resolved promise alone never reports success —
  * `applyOps` re-reads the scope after the mutation and compares the landed
- * document against the intended one (FE-1).
+ * document against the intended one.
  */
 
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
@@ -30,6 +30,7 @@ import {
   canonicalDoc,
   credentialRefsOf,
   normalizeServerDef,
+  ownValue,
   pruneEmptyOverrideRows,
   removeServerDisabled,
   removeServerOverrides,
@@ -75,7 +76,7 @@ export function normalizeDoc(doc: McpScopeDoc): McpScopeDoc {
 }
 
 /** Stable structural equality for server lists (arrays: order matters). */
-export function serversEqual(left: readonly ServerDef[], right: readonly ServerDef[]): boolean {
+function serversEqual(left: readonly ServerDef[], right: readonly ServerDef[]): boolean {
   return JSON.stringify(left) === JSON.stringify(right)
 }
 
@@ -167,7 +168,7 @@ export function serverDefEqual(left: ServerDef, right: ServerDef): boolean {
  * Whole-document structural equality over both sides normalized (empty
  * override rows pruned). Servers must match in order, element-wise; override
  * rows are compared as key sets. This is the re-read check that decides
- * whether a mutation actually LANDED (FE-1).
+ * whether a mutation actually LANDED.
  */
 export function docsEqual(left: McpScopeDoc, right: McpScopeDoc): boolean {
   const a = normalizeDoc(left)
@@ -178,41 +179,13 @@ export function docsEqual(left: McpScopeDoc, right: McpScopeDoc): boolean {
     const other = b.servers[index]
     if (server === undefined || other === undefined || !serverDefEqual(server, other)) return false
   }
-  const aKeys = Object.keys(a.overrides)
-  const bKeys = Object.keys(b.overrides)
-  if (aKeys.length !== bKeys.length) return false
-  if (
-    !aKeys.every((workspaceId) => {
-      const aRow = a.overrides[workspaceId]
-      const bRow = b.overrides[workspaceId]
-      if (aRow === undefined || bRow === undefined) return false
-      const aNames = Object.keys(aRow)
-      const bNames = Object.keys(bRow)
-      return aNames.length === bNames.length && aNames.every((name) => Object.hasOwn(bRow, name))
-    })
-  ) {
-    return false
-  }
-  // Global off-switches compared as own-key sets (values are always `true`).
-  const aDisabled = Object.keys(a.disabled ?? {})
-  const bDisabled = Object.keys(b.disabled ?? {})
-  if (aDisabled.length !== bDisabled.length) return false
-  return aDisabled.every((name) => Object.hasOwn(b.disabled ?? {}, name))
+  // Canonical maps contain only own keys with true values.
+  return jsonEqual(a.overrides, b.overrides) && jsonEqual(a.disabled, b.disabled)
 }
 
 /** All credential refs a whole document references, deduplicated, in doc order. */
 export function credentialRefsOfDoc(doc: McpScopeDoc): string[] {
-  const seen = new Set<string>()
-  const refs: string[] = []
-  for (const server of doc.servers) {
-    for (const ref of credentialRefsOf(server)) {
-      if (!seen.has(ref)) {
-        seen.add(ref)
-        refs.push(ref)
-      }
-    }
-  }
-  return refs
+  return [...new Set(doc.servers.flatMap(server => credentialRefsOf(server)))]
 }
 
 /**
@@ -281,8 +254,8 @@ function diffOverrides(prev: McpScopeDoc, next: McpScopeDoc): SettingsPathOpView
   const ops: SettingsPathOpView[] = []
   const workspaceIds = new Set([...Object.keys(prev.overrides), ...Object.keys(next.overrides)])
   for (const ws of workspaceIds) {
-    const prevRow = prev.overrides[ws] ?? {}
-    const nextRow = next.overrides[ws] ?? {}
+    const prevRow = ownValue(prev.overrides, ws) ?? {}
+    const nextRow = ownValue(next.overrides, ws) ?? {}
     const names = new Set([...Object.keys(prevRow), ...Object.keys(nextRow)])
     for (const name of names) {
       // Own-property semantics (F1): `in` would read Object.prototype
@@ -378,7 +351,7 @@ export function toggleOp(
  * RemoteError carries `code` plus the `isDSHRemoteError` marker, and the
  * host's own conflict error carries `code: 'SETTINGS_CONFLICT'` — never by
  * message text. Check the typed surface first; the message scan is only a
- * backstop for non-platform errors (FE-2).
+ * backstop for non-platform errors.
  */
 export function classifySaveError(error: unknown): 'conflict' | 'save-failed' {
   if (error !== null && typeof error === 'object') {
@@ -434,7 +407,7 @@ export function failureKey(failure: SaveFailure): SettingsKey {
 }
 
 /** Interpolation params for the failed-outcome message, when it has any. */
-export function failureParams(failure: SaveFailure): Record<string, string> | undefined {
+function failureParams(failure: SaveFailure): Record<string, string> | undefined {
   if (failure.reason === 'secret-write-failed') return { refs: (failure.refs ?? []).join(', ') }
   if (failure.reason === 'transport') return { fields: (failure.fields ?? []).join(', ') }
   return undefined
@@ -455,27 +428,20 @@ export function failureText(t: TextSeat, failure: SaveFailure): string {
   return `${base} ${t('error.conflictKeptRefs', { refs: kept.join(', ') })}`
 }
 
-export interface SecretWrite {
+interface SecretWrite {
   ref: string
   value: string
 }
 
 /**
- * Structural fold of the 0.2.2-generation Typert Remote result union (business failures
+ * Typert Remote result union (business failures
  * ride the `{ok:false}` branch instead of throwing).
  */
 export type RemoteResultLike<T> =
   | { ok: true; value: T }
   | { ok: false; error: { code?: string; message?: string } }
 
-/**
- * Structural subset of the settings form the controller needs. 0.1.7 binds a
- * `ConfigForm<T>` (`ctx.configForms.get('mcp-scope')`); its `mutate` resolves
- * `true` for Host acceptance and `false` for a refusal or skipped write
- * instead of resolving void, which is why the port accepts any settlement —
- * the landed-document comparison in {@link McpScopeController} stays the
- * single source of truth for "did the write land".
- */
+/** Always verify a mutation against the form's landed document. */
 export interface ConfigFormPort {
   getSnapshot(): {
     status: 'loading' | 'ready' | 'unavailable'
@@ -494,7 +460,7 @@ export interface ControllerOptions {
 }
 
 /** A guarded write exceeded its budget; the underlying operation may still land. */
-export class WriteTimeoutError extends Error {
+class WriteTimeoutError extends Error {
   readonly code = 'settings/write-timeout'
   constructor(label: string) {
     super('settings write did not settle: ' + label)
@@ -502,7 +468,7 @@ export class WriteTimeoutError extends Error {
   }
 }
 
-/** Structural subset of the 0.2.2-generation `remote.credentials` namespace. */
+/** Methods used from `remote.credentials`. */
 export interface CredentialsGateway {
   describe(refs: readonly string[]): Promise<Readonly<Record<string, CredentialInfo>>>
   set(ref: string, value: string): Promise<void>
@@ -623,7 +589,7 @@ export class McpScopeController {
   private readonly listeners = new Set<() => void>()
   private disposed = false
   private unsubscribeScope: (() => void) | undefined
-  /** Bumped at every describe start; stale runs must not publish (FE-6). */
+  /** Bumped at every describe start; stale runs must not publish. */
   private credentialsGeneration = 0
   /**
    * Serializes every mutation across section mounts. The section also has a
@@ -663,7 +629,6 @@ export class McpScopeController {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.guardTimers.delete(timer)
-        void work.catch(() => undefined)
         reject(new WriteTimeoutError(label))
       }, budgetMs)
       this.guardTimers.add(timer)
@@ -684,15 +649,13 @@ export class McpScopeController {
 
   /**
    * A credential set that times out may still land after the save was aborted.
-   * The document mutation is never attempted in that branch, so the literal has
-   * no reference: clean it up best-effort when the late set settles. If the set
-   * never settles there is nothing to clean (the value never lands).
+   * Only a ref confirmed unset before the write gets a cleanup generation.
    */
-  private async guardCredentialSet(work: Promise<void>, ref: string, generation: number): Promise<void> {
+  private async guardCredentialSet(work: Promise<void>, ref: string, generation?: number): Promise<void> {
     try {
       await this.guard(work, 'set')
     } catch (error) {
-      if (error instanceof WriteTimeoutError) {
+      if (error instanceof WriteTimeoutError && generation !== undefined) {
         void work.then(
           () => this.cleanupLateSecret(ref, generation),
           () => undefined,
@@ -793,7 +756,7 @@ export class McpScopeController {
   /**
    * Re-describe every ref the current document names.
    *
-   * FE-6: out-of-order-publish guard. Overlapping runs (a doc change or a
+   * Overlapping runs (a doc change or a
    * reference event while a describe is in flight) may settle out of order;
    * a run may publish only while it is still the newest run AND the doc's
    * ref set is still exactly the set it described. Stale results are
@@ -821,9 +784,9 @@ export class McpScopeController {
         return // the document moved on while the describe was in flight
       }
       // Publish only what we asked for; unknown keys are dropped.
-      const credentials: Record<string, CredentialInfo> = {}
+      const credentials: Record<string, CredentialInfo> = Object.create(null)
       for (const ref of refs) {
-        const view = views[ref]
+        const view = ownValue(views, ref)
         if (view) credentials[ref] = view
       }
       this.snapshot = { ...this.snapshot, credentials, credentialsAt: this.snapshot.credentialsAt + 1 }
@@ -848,7 +811,9 @@ export class McpScopeController {
   private async importServersNow(input: ImportServersInput): Promise<ImportSaveOutcome> {
     const base = this.snapshot
     if (base.status === 'loading') return { ok: false, reason: 'invalid' }
-    if (base.status === 'unavailable') return { ok: false, reason: 'save-failed' }
+    // The form may have become read-only during the confirmation scan or
+    // while this import waited for an earlier settings write.
+    if (this.disposed || !base.writable || base.status === 'unavailable') return { ok: false, reason: 'save-failed' }
     if (input === null || typeof input !== 'object' || Array.isArray(input)) {
       return { ok: false, reason: 'invalid' }
     }
@@ -1178,21 +1143,6 @@ export class McpScopeController {
   }
 
   /**
-   * Tri-state credential knowledge from the snapshot's badge map:
-   * `configured` (a stored value exists), `unset` (describe proved none), or
-   * `unknown` (describe failed / has not run). Unknown is NOT "unset": a save
-   * failure must never delete a value it could not see.
-   */
-  private credentialStateOf(
-    views: Readonly<Record<string, CredentialInfo>>,
-    ref: string,
-  ): 'configured' | 'unset' | 'unknown' {
-    const view = views[ref]
-    if (view === undefined) return 'unknown'
-    return view.configured === true ? 'configured' : 'unset'
-  }
-
-  /**
    * Shared pipeline: (1) doc pre-validation, (2) sequential credential writes
    * for dirty secrets — any failure aborts BEFORE the document write with
    * auto-cleanup of the values this attempt newly stored, (3) one
@@ -1200,7 +1150,7 @@ export class McpScopeController {
    * verified by re-read. When the document write is refused or conflicts,
    * the credentials this attempt stored that were CONFIRMED UNSET before are
    * auto-unset: a cancelled/failed add must never leave an untraceable
-   * literal behind (FE-1 / UX-02). Refs with a stored value OR an unknown
+   * literal behind. Refs with a stored value OR an unknown
    * badge state are never unset — the old value cannot be restored, and a
    * failed describe must not be read as "there was nothing there".
    */
@@ -1215,33 +1165,28 @@ export class McpScopeController {
     for (const secret of dirty) {
       if (!CREDENTIAL_REF_PATTERN.test(secret.ref)) return { ok: false, reason: 'invalid' }
     }
-    // Fresh describe for exactly the dirty refs: the bound snapshot may predate
-    // a credential the user just typed, and "unknown" must never be mistaken
-    // for "unset" in the failure cleanup below. A describe failure leaves the
-    // refs unknown (protected).
-    let credentialViews: Readonly<Record<string, CredentialInfo>> = base.credentials
-    const dirtyRefs = [...new Set(dirty.map((secret) => secret.ref))]
+    // A stale badge cannot authorize cleanup. Only a fresh, explicit
+    // configured:false allows us to remove a value after a failed save.
+    const dirtyRefs = [...new Set(dirty.map(secret => secret.ref))]
+    const protectedRefs = new Set(dirtyRefs)
     if (dirtyRefs.length > 0) {
       try {
         const fresh = await this.guard(this.credentials.describe(dirtyRefs), 'describe')
-        credentialViews = { ...base.credentials, ...fresh }
+        for (const ref of dirtyRefs) {
+          if (ownValue(fresh, ref)?.configured === false) protectedRefs.delete(ref)
+        }
       } catch {
-        /* degraded: every dirty ref stays unknown/protected */
+        // Unknown refs remain protected.
       }
     }
-    // Refs that are NOT confirmed unset are protected from failure cleanup.
-    const protectedRefs = new Set(
-      dirty
-        .filter((secret) => this.credentialStateOf(credentialViews, secret.ref) !== 'unset')
-        .map((secret) => secret.ref),
-    )
     const failedRefs: string[] = []
     const newlyStored: string[] = []
     for (const secret of dirty) {
       const generation = (this.secretGeneration.get(secret.ref) ?? 0) + 1
       this.secretGeneration.set(secret.ref, generation)
       try {
-        await this.guardCredentialSet(this.credentials.set(secret.ref, secret.value), secret.ref, generation)
+        const cleanupGeneration = protectedRefs.has(secret.ref) ? undefined : generation
+        await this.guardCredentialSet(this.credentials.set(secret.ref, secret.value), secret.ref, cleanupGeneration)
         newlyStored.push(secret.ref)
       } catch {
         failedRefs.push(secret.ref)
@@ -1260,19 +1205,14 @@ export class McpScopeController {
         // An uncertain timeout never proved the mutation was refused: the doc
         // may land later, so the newly stored secrets must NOT be deleted.
         if (written.uncertain === true) {
-          return dirty.length > 0
-            ? { ...written, keptSecretRefs: dirty.map((secret) => secret.ref) }
-            : written
+          return dirtyRefs.length > 0 ? { ...written, keptSecretRefs: dirtyRefs } : written
         }
         // Doc write refused/conflicted: undo the secrets this attempt wrote
         // (new refs only), then report. Refs that already held a value keep
         // the newly typed literal — the old value cannot be restored — and
         // that fact is surfaced for honest copy.
         await this.cleanupNewlyStored(newlyStored, protectedRefs)
-        const kept = dirty
-          .filter((secret) => this.credentialStateOf(credentialViews, secret.ref) !== 'unset')
-          .map((secret) => secret.ref)
-        return kept.length > 0 ? { ...written, keptSecretRefs: kept } : written
+        return protectedRefs.size > 0 ? { ...written, keptSecretRefs: [...protectedRefs] } : written
       }
     }
     if (plan.unsetRefs.length > 0) {
@@ -1313,13 +1253,13 @@ export class McpScopeController {
   /**
    * One atomic, revision-fenced scope mutation with LANDED verification.
    *
-   * A settled mutation alone cannot report success: 0.1.7's `ConfigForm`
+   * A settled mutation alone cannot report success: the `ConfigForm`
    * resolves `false` for a refusal (reloading Host state internally), and
    * earlier generations resolved void even when the Host refused (a silent
    * mirror reload). After the mutation settles we re-read the scope snapshot
    * and compare the doc against the intended one (both normalized); anything
    * but an exact match means the write did not land and must surface as a
-   * conflict — never as ok (FE-1). The catch branch covers local/transport
+   * conflict — never as ok. The catch branch covers local/transport
    * faults only.
    */
   private async applyOps(

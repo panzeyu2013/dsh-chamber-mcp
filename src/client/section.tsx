@@ -12,7 +12,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
-import { isEnabled, isServerDisabled } from '../shared/model.js'
+import { isEnabled, isServerDisabled, ownValue } from '../shared/model.js'
 import {
   failureText,
   type McpScopeFace,
@@ -61,10 +61,10 @@ import {
 } from './workspaces.js'
 import type { ImportResultView, ImportSaveOutcome } from '../shared/wire.js'
 import {
-  defaultImportPicks,
-  importItemsOf,
-  importServerInputsOf,
-  isImportable,
+  importPreview,
+  isStdioImport,
+  pickedImportItems,
+  recheckImports,
   saveFailureKey,
   scanErrorKey,
   toggleImportPick,
@@ -215,7 +215,7 @@ const scopeKey = (workspaceId: string, serverName: string): string =>
  * while the host answers, a backed-off 30 s frame after a failed pass. During
  * a transition the polling plan uses a short frame instead (see pollingPlan).
  */
-export function pollDelayOf(snapshot: RuntimeSnapshot): number {
+function pollDelayOf(snapshot: RuntimeSnapshot): number {
   return snapshot.phase === 'error' || snapshot.phase === 'unavailable' ? 30_000 : 10_000
 }
 
@@ -252,7 +252,7 @@ export function pollingPlan(
  * null when the browser refused (the caller then renders the copyable URL
  * fallback, which is the normal path, not an edge case).
  */
-export function openAuthorizationPopup(): Window | null {
+function openAuthorizationPopup(): Window | null {
   if (typeof window === 'undefined') return null
   try {
     const popup = window.open('', '_blank')
@@ -298,6 +298,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   const [editorAutoImport, setEditorAutoImport] = useState(false)
   const [importState, setImportState] = useState<ImportDialogState>({ phase: 'closed' })
   const importScanSeq = useRef(0)
+  const keepEditorDraft = useRef(false)
   /** Popup-blocked fallback URL per server (the attempt itself is host-owned). */
   const [authorizationFallback, setAuthorizationFallback] = useState<Readonly<Record<string, string>>>({})
   /** A mutating retry awaiting its second confirmation (unknown outcome). */
@@ -447,7 +448,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     if (session === undefined || session.action !== 'sign-out') return
     if (session.state !== 'settled' && session.state !== 'reconciled') return
     setAuthorizationFallback((prev) => {
-      if (prev[view.name] === undefined) return prev
+      if (!Object.hasOwn(prev, view.name)) return prev
       const next = { ...prev }
       delete next[view.name]
       return next
@@ -536,12 +537,20 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     setFailure({ message: failureText(t, outcome), ...(retry !== undefined ? { retry } : {}) })
   }
 
+  async function runSave(write: () => Promise<SaveOutcome>): Promise<SaveOutcome> {
+    try {
+      return await queue.run(write)
+    } catch {
+      return { ok: false, reason: 'save-failed' }
+    }
+  }
+
   function allowValue(serverName: string): boolean {
-    return pendingAllow[serverName]?.value ?? !isServerDisabled(doc, serverName)
+    return ownValue(pendingAllow, serverName)?.value ?? !isServerDisabled(doc, serverName)
   }
 
   function allowPending(serverName: string): boolean {
-    return pendingAllow[serverName] !== undefined
+    return Object.hasOwn(pendingAllow, serverName)
   }
 
   function scopeValue(workspaceId: string, serverName: string): boolean {
@@ -554,7 +563,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
 
   function markAllowSettled(serverName: string, token: number): void {
     setPendingAllow((prev) => {
-      const entry = prev[serverName]
+      const entry = ownValue(prev, serverName)
       if (entry === undefined || entry.token !== token) return prev
       return { ...prev, [serverName]: { ...entry, settled: true } }
     })
@@ -562,7 +571,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
 
   function dropAllow(serverName: string, token: number): void {
     setPendingAllow((prev) => {
-      const entry = prev[serverName]
+      const entry = ownValue(prev, serverName)
       if (entry === undefined || entry.token !== token) return prev
       const next = { ...prev }
       delete next[serverName]
@@ -606,15 +615,10 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       [serverName]: { value: enabled, settled: false, token },
     }))
     setFailure(null)
-    let outcome: SaveOutcome
-    try {
-      outcome = await queue.run(() => props.setServerEnabled(serverName, enabled))
-    } catch {
-      outcome = { ok: false, reason: 'save-failed' }
-    }
+    const outcome = await runSave(() => props.setServerEnabled(serverName, enabled))
     if (!alive.current) return
-    const currentAllow = pendingAllowRef.current[serverName]
-    if (outcome.ok && currentAllow !== undefined && currentAllow.token !== token) return
+    const current = ownValue(pendingAllowRef.current, serverName)
+    if (current !== undefined && current.token !== token) return
     if (outcome.ok) {
       markAllowSettled(serverName, token)
       showToast(
@@ -625,8 +629,6 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       )
       return
     }
-    const current = pendingAllowRef.current[serverName]
-    if (current !== undefined && current.token !== token) return
     dropAllow(serverName, token)
     reportFailure(outcome, () => void handleSetEnabled(serverName, enabled, undoable))
   }
@@ -646,15 +648,10 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       [key]: { value: next, settled: false, token, workspaceId, serverName },
     }))
     setFailure(null)
-    let outcome: SaveOutcome
-    try {
-      outcome = await queue.run(() => props.toggleWorkspace(workspaceId, serverName, next))
-    } catch {
-      outcome = { ok: false, reason: 'save-failed' }
-    }
+    const outcome = await runSave(() => props.toggleWorkspace(workspaceId, serverName, next))
     if (!alive.current) return
-    const currentScope = pendingScopeRef.current[key]
-    if (outcome.ok && currentScope !== undefined && currentScope.token !== token) return
+    const current = pendingScopeRef.current[key]
+    if (current !== undefined && current.token !== token) return
     const workspaceTitle =
       workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.title ?? workspaceId
     if (outcome.ok) {
@@ -671,53 +668,35 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       )
       return
     }
-    const current = pendingScopeRef.current[key]
-    if (current !== undefined && current.token !== token) return
     dropScope([key], token)
     reportFailure(outcome, () => void handleToggleScope(workspaceId, serverName, next, undoable, message))
   }
 
-  /**
-   * Show `target` on every row of one batch, run ONE revision-fenced write, and
-   * settle the optimistic entries by token. A failure drops only the entries
-   * this batch still owns — {@link dropScope} is token-filtered — and reports
-   * once, so a row the user has touched since keeps its newer value instead of
-   * being silently pinned to a write that never landed.
-   */
+  /** A bulk change sets one value. Undo stages each row's pre-batch value. */
+  function stageScopeBatch(targets: readonly BulkTarget[], value?: boolean) {
+    const token = ++tokenRef.current
+    const entries = targets.map(row => [
+      scopeKey(row.workspaceId, row.serverName),
+      { ...row, value: value ?? row.value, settled: false, token },
+    ] as const)
+    setPendingScope(prev => ({ ...prev, ...Object.fromEntries(entries) }))
+    setFailure(null)
+    return { token, keys: entries.map(([key]) => key) }
+  }
+
   async function runScopeBulk(
     targets: readonly BulkTarget[],
     target: boolean,
     message: string,
     write: () => Promise<SaveOutcome>,
-    undoable: boolean,
   ): Promise<void> {
     if (!writable || targets.length === 0) return
-    const token = ++tokenRef.current
-    const keys = targets.map((entry) => scopeKey(entry.workspaceId, entry.serverName))
-    setPendingScope((prev) => {
-      const next = { ...prev }
-      for (const entry of targets) {
-        next[scopeKey(entry.workspaceId, entry.serverName)] = {
-          value: target,
-          settled: false,
-          token,
-          workspaceId: entry.workspaceId,
-          serverName: entry.serverName,
-        }
-      }
-      return next
-    })
-    setFailure(null)
-    let outcome: SaveOutcome
-    try {
-      outcome = await queue.run(write)
-    } catch {
-      outcome = { ok: false, reason: 'save-failed' }
-    }
+    const { token, keys } = stageScopeBatch(targets, target)
+    const outcome = await runSave(write)
     if (!alive.current) return
     if (outcome.ok) {
       markScopeSettled(keys, token)
-      showToast(message, undoable ? () => void restoreBulk(targets) : undefined)
+      showToast(message, () => void restoreBulk(targets))
       return
     }
     // Report only while this batch still owns a row. When every row has been
@@ -727,7 +706,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     const owned = keys.some((key) => pendingScopeRef.current[key]?.token === token)
     dropScope(keys, token)
     if (!owned) return
-    reportFailure(outcome, () => void runScopeBulk(targets, target, message, write, undoable))
+    reportFailure(outcome, () => void runScopeBulk(targets, target, message, write))
   }
 
   /**
@@ -752,36 +731,12 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       showToast(t('toast.undoNothing'))
       return
     }
-    const token = ++tokenRef.current
-    const keys = targets.map((entry) => scopeKey(entry.workspaceId, entry.serverName))
-    setPendingScope((prev) => {
-      const next = { ...prev }
-      for (const entry of targets) {
-        next[scopeKey(entry.workspaceId, entry.serverName)] = {
-          value: entry.value,
-          settled: false,
-          token,
-          workspaceId: entry.workspaceId,
-          serverName: entry.serverName,
-        }
-      }
-      return next
-    })
-    setFailure(null)
-    let outcome: SaveOutcome
-    try {
-      outcome = await queue.run(() =>
-        props.restoreScopeValues(
-          targets.map((entry) => ({
-            workspaceId: entry.workspaceId,
-            serverName: entry.serverName,
-            enabled: entry.value,
-          })),
-        ),
-      )
-    } catch {
-      outcome = { ok: false, reason: 'save-failed' }
-    }
+    const { token, keys } = stageScopeBatch(targets)
+    const outcome = await runSave(() =>
+      props.restoreScopeValues(
+        targets.map(({ workspaceId, serverName, value }) => ({ workspaceId, serverName, enabled: value })),
+      ),
+    )
     if (!alive.current) return
     if (outcome.ok) {
       markScopeSettled(keys, token)
@@ -796,7 +751,6 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     serverName: string,
     enabled: boolean,
     workspaceIdsToWrite: readonly string[],
-    undoable = true,
   ): Promise<void> {
     const targetIds =
       workspaceStatus === 'ready'
@@ -814,7 +768,6 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       enabled,
       t('toast.scopeBulk', { server: serverName, count: targets.length }),
       () => props.toggleWorkspaces(serverName, enabled, targetIds),
-      undoable,
     )
   }
 
@@ -822,7 +775,6 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     workspaceId: string,
     enabled: boolean,
     serverNames: readonly string[],
-    undoable = true,
   ): Promise<void> {
     const targetNames = serverNames.filter((serverName) =>
       doc.servers.some((server) => server.serverName === serverName),
@@ -839,7 +791,6 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       enabled,
       t('toast.workspaceBulk', { count: targets.length, workspace: workspaceTitle }),
       () => props.toggleWorkspaceServers(workspaceId, targetNames, enabled),
-      undoable,
     )
   }
 
@@ -884,65 +835,39 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   }
 
   /** Run one scan (open / rescan / retry); only the latest sequence publishes. */
-  function requestImportScan(): Promise<ScanResult> {
+  async function requestImportScan(): Promise<ScanResult> {
     try {
-      return Promise.resolve(props.scanServerImports())
+      return await props.scanServerImports()
     } catch {
-      return Promise.resolve({ ok: false, code: 'internal' })
+      return { ok: false, code: 'internal' }
     }
   }
 
-  function beginImportScan(failedStale = false, stalePreview = false): void {
-    const scan = ++importScanSeq.current
-    setImportState({ phase: 'scanning' })
-    void requestImportScan()
-      .then((result) => {
-        if (!alive.current || scan !== importScanSeq.current) return
-        if (!result.ok) {
-          setImportState({
-            phase: 'failed',
-            messageKey: scanErrorKey(result.code),
-            ...(failedStale || stalePreview ? { stale: true } : {}),
-          })
-          return
-        }
-        const value = result.value
-        setImportState({
-          phase: 'preview',
-          scan,
-          sources: value.sources,
-          workspaceIds: value.workspaceIds,
-          picks: defaultImportPicks(value.sources),
-          stale: stalePreview,
-          risk: { phase: 'idle' },
-          importing: false,
-        })
-      })
-      .catch(() => {
-        if (!alive.current || scan !== importScanSeq.current) return
-        setImportState({
-          phase: 'failed',
-          messageKey: 'importScan.error.internal',
-          ...(failedStale || stalePreview ? { stale: true } : {}),
-        })
-      })
+  function isCurrentScan(scan: number): boolean {
+    return alive.current && scan === importScanSeq.current
   }
 
-  function openImportScan(): void {
+  async function beginImportScan(stale = false): Promise<void> {
+    const scan = ++importScanSeq.current
+    setImportState({ phase: 'scanning' })
+    const result = await requestImportScan()
+    if (!isCurrentScan(scan)) return
+    setImportState(result.ok
+      ? importPreview(scan, result.value, stale)
+      : { phase: 'failed', messageKey: scanErrorKey(result.code), stale })
+  }
+
+  function openImportScan(hasDraft = false): void {
     if (!writable) return
+    keepEditorDraft.current = hasDraft
     setFailure(null)
     setAutoTestName(null)
-    beginImportScan()
+    void beginImportScan()
   }
 
   function rescanImportDialog(): void {
     if (importState.phase === 'preview' && importState.importing) return
-    beginImportScan()
-  }
-
-  function retryImportScan(): void {
-    const stale = importState.phase === 'failed' && importState.stale === true
-    beginImportScan(stale, stale)
+    void beginImportScan(importState.phase === 'failed' && importState.stale)
   }
 
   function closeImportDialog(): void {
@@ -952,12 +877,14 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   }
 
   function doneImportDialog(): void {
-    importScanSeq.current += 1
-    setImportState({ phase: 'closed' })
+    closeImportDialog()
+    void props.refreshRuntime({ silent: false }).catch(() => {})
+    // A batch import is independent of a partially filled Add form. Keep it
+    // mounted, including any write-only fields that cannot survive navigation.
+    if (view.kind === 'editor' && keepEditorDraft.current) return
     setServerQuery('')
     setServerFilter('all')
     setView({ kind: 'servers' })
-    void props.refreshRuntime({ silent: false }).catch(() => {})
     window.setTimeout(() => {
       if (!alive.current) return
       const target =
@@ -1001,144 +928,60 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     )
   }
 
-  function confirmImport(): void {
+  async function confirmImport(): Promise<void> {
     const current = importState
-    if (current.phase !== 'preview' || current.importing) return
-    if (current.risk.phase === 'confirming' && !current.risk.acknowledged) return
+    if (!writable || current.phase !== 'preview' || current.importing) return
+    const picked = pickedImportItems(current.sources, current.picks)
+    if (picked.length === 0) return
+    if (picked.some(isStdioImport) && (current.risk.phase !== 'confirming' || !current.risk.acknowledged)) return
+
     const scan = ++importScanSeq.current
-    setImportState({ ...current, importing: true, risk: { phase: 'idle' }, failureKey: undefined })
-    void requestImportScan()
-      .then(async (result) => {
-        if (!alive.current || scan !== importScanSeq.current) return
-        if (!result.ok) {
-          setImportState((prev) =>
-            prev.phase === 'preview'
-              ? { ...prev, importing: false, risk: { phase: 'idle' }, failureKey: scanErrorKey(result.code) }
-              : prev,
-          )
-          return
-        }
-        const fresh = result.value
-        const freshItems = importItemsOf(fresh.sources)
-        const freshById = new Map(freshItems.map((item) => [item.id, item]))
-        const picked = importItemsOf(current.sources).filter((item) => current.picks.has(item.id))
-        const originalNameCounts = new Map<string, number>()
-        for (const item of importItemsOf(current.sources)) {
-          originalNameCounts.set(item.name, (originalNameCounts.get(item.name) ?? 0) + 1)
-        }
-        const freshNameCounts = new Map<string, number>()
-        for (const item of freshItems) {
-          freshNameCounts.set(item.name, (freshNameCounts.get(item.name) ?? 0) + 1)
-        }
-        const freshSkipped: ImportResultView[] = []
-        const validPicks = new Set<string>()
-        for (const item of picked) {
-          const freshItem = freshById.get(item.id)
-          if (freshItem === undefined) {
-            freshSkipped.push({ id: item.id, name: item.name, status: 'skipped', code: 'gone' })
-            continue
-          }
-          if ((freshNameCounts.get(item.name) ?? 0) > (originalNameCounts.get(item.name) ?? 0)) {
-            freshSkipped.push({ id: item.id, name: item.name, status: 'skipped', code: 'name-taken' })
-            continue
-          }
-          if (freshItem.digest !== item.digest || !isImportable(freshItem)) {
-            const code =
-              freshItem.blocked === undefined
-                ? 'changed'
-                : freshItem.blocked.kind === 'name-taken'
-                  ? 'name-taken'
-                  : 'blocked'
-            freshSkipped.push({ id: item.id, name: item.name, status: 'skipped', code })
-            continue
-          }
-          validPicks.add(item.id)
-        }
-        if (validPicks.size === 0) {
-          setImportState({
-            phase: 'preview',
-            scan,
-            sources: fresh.sources,
-            workspaceIds: fresh.workspaceIds,
-            picks: defaultImportPicks(fresh.sources),
-            stale: true,
-            risk: { phase: 'idle' },
-            importing: false,
-          })
-          return
-        }
-        const inputs = importServerInputsOf(fresh.sources, validPicks)
-        let outcome: ImportSaveOutcome
-        try {
-          outcome = await queue.run(() =>
-            props.importServers({ servers: inputs, workspaceIds: fresh.workspaceIds }),
-          )
-        } catch {
-          outcome = { ok: false, reason: 'save-failed' }
-        }
-        if (!alive.current || scan !== importScanSeq.current) return
-        if (!outcome.ok) {
-          setImportState((prev) =>
-            prev.phase === 'preview'
-              ? {
-                  ...prev,
-                  importing: false,
-                  risk: { phase: 'idle' },
-                  failureKey: saveFailureKey(outcome.reason, outcome.uncertain),
-                }
-              : prev,
-          )
-          return
-        }
-        const byId = new Map(outcome.results.map((row) => [row.id, row]))
-        const skippedById = new Map(freshSkipped.map((row) => [row.id, row]))
-        const merged: ImportResultView[] = []
-        for (const item of picked) {
-          const skipped = skippedById.get(item.id)
-          if (skipped !== undefined) {
-            merged.push(skipped)
-            continue
-          }
-          const row = byId.get(item.id)
-          merged.push(row ?? { id: item.id, name: item.name, status: 'skipped', code: 'invalid' })
-        }
-        if (merged.every((row) => row.status === 'skipped')) {
-          beginImportScan(false, true)
-          return
-        }
-        setImportState({
-          phase: 'done',
-          sources: fresh.sources,
-          results: merged,
-          enabledWorkspaces: outcome.enabledWorkspaces,
-        })
-      })
-      .catch(() => {
-        if (!alive.current || scan !== importScanSeq.current) return
-        setImportState((prev) =>
-          prev.phase === 'preview'
-            ? {
-                ...prev,
-                importing: false,
-                risk: { phase: 'idle' },
-                failureKey: 'importScan.error.internal',
-              }
-            : prev,
-        )
-      })
+    const preview = { ...current, risk: { phase: 'idle' } as const, failureKey: undefined }
+    setImportState({ ...preview, importing: true })
+    const result = await requestImportScan()
+    if (!isCurrentScan(scan)) return
+    if (!result.ok) {
+      setImportState({ ...preview, failureKey: scanErrorKey(result.code) })
+      return
+    }
+
+    const fresh = result.value
+    const { servers, skipped } = recheckImports(current.sources, picked, fresh.sources)
+    if (servers.length === 0) {
+      setImportState(importPreview(scan, fresh, true))
+      return
+    }
+
+    let outcome: ImportSaveOutcome
+    try {
+      outcome = await queue.run(() => props.importServers({ servers, workspaceIds: fresh.workspaceIds }))
+    } catch {
+      outcome = { ok: false, reason: 'save-failed' }
+    }
+    if (!isCurrentScan(scan)) return
+    if (!outcome.ok) {
+      setImportState({ ...preview, failureKey: saveFailureKey(outcome.reason, outcome.uncertain) })
+      return
+    }
+
+    // Merge the two sets of skips in the original preview order.
+    const byId = new Map([...outcome.results, ...skipped].map(row => [row.id, row]))
+    const results = picked.map<ImportResultView>(({ id, name }) =>
+      byId.get(id) ?? { id, name, status: 'skipped', code: 'invalid' })
+    if (results.every(row => row.status === 'skipped')) {
+      void beginImportScan(true)
+      return
+    }
+    setImportState({ phase: 'done', results, enabledWorkspaces: outcome.enabledWorkspaces })
   }
 
   async function saveEditor(input: ServerSaveInput): Promise<SaveOutcome> {
     if (view.kind !== 'editor') return { ok: false, reason: 'invalid' }
-    try {
-      return await queue.run(() =>
-        view.mode === 'edit' && view.name !== undefined
-          ? props.replaceServer(view.name, { ...input, enabled: undefined })
-          : props.addServer(input),
-      )
-    } catch {
-      return { ok: false, reason: 'save-failed' }
-    }
+    return runSave(() =>
+      view.mode === 'edit' && view.name !== undefined
+        ? props.replaceServer(view.name, { ...input, enabled: undefined })
+        : props.addServer(input),
+    )
   }
 
   function handleSaved(name: string, kind: 'added' | 'updated'): void {
@@ -1346,12 +1189,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   async function performRemove(serverName: string, id?: number): Promise<void> {
     const stale = (): boolean => id !== undefined && activeConfirmId.current !== id
     if (!stale()) setConfirmPending(true)
-    let outcome: SaveOutcome
-    try {
-      outcome = await queue.run(() => props.removeServer(serverName))
-    } catch {
-      outcome = { ok: false, reason: 'save-failed' }
-    }
+    const outcome = await runSave(() => props.removeServer(serverName))
     if (!alive.current) return
     if (stale()) {
       // The dialog was dismissed or replaced while this write was in flight.
@@ -1555,6 +1393,22 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
     />
   )
 
+  const importDialog = importState.phase !== 'closed' && (
+    <ImportDialog
+      t={t}
+      state={importState}
+      writable={writable}
+      onClose={closeImportDialog}
+      onScanAgain={rescanImportDialog}
+      onTogglePick={toggleImportPickInDialog}
+      onEnterRisk={enterImportRisk}
+      onRiskCancel={cancelImportRisk}
+      onRiskAck={acknowledgeImportRisk}
+      onConfirmImport={confirmImport}
+      onDone={doneImportDialog}
+    />
+  )
+
   if (view.kind === 'editor') {
     return (
       <div className={styles.section} data-dsh-chamber-mcp-section>
@@ -1571,11 +1425,13 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
           writable={writable}
           credentials={credentials}
           autoImport={editorAutoImport}
+          onImportScan={openImportScan}
           onSave={saveEditor}
           onCancel={() => go(view.returnTo)}
           onSaved={handleSaved}
         />
         {confirmDialog}
+        {importDialog}
       </div>
     )
   }
@@ -1591,7 +1447,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
             <button
               type="button"
               className={cx(styles.button, styles.buttonOutline)}
-              onClick={openImportScan}
+              onClick={() => openImportScan()}
             >
               {t('importScan.action')}
             </button>
@@ -1718,7 +1574,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
           onOpen={(name) => go({ kind: 'server', name })}
           onAdd={() => openAdd(false)}
           onImport={() => openAdd(true)}
-          onImportScan={openImportScan}
+          onImportScan={() => openImportScan()}
           writable={writable}
         />
       )}
@@ -1768,7 +1624,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
             onAuthorize={() => beginAuthorization(server.serverName)}
             onCancelAuthorization={(attemptId) => cancelAuthorization(server.serverName, attemptId)}
             onSignOut={() => signOutServer(server.serverName)}
-            authorizationFallback={authorizationFallback[server.serverName]}
+            authorizationFallback={ownValue(authorizationFallback, server.serverName)}
             onRefresh={() =>
               planAction({
                 server: server.serverName,
@@ -1830,22 +1686,7 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       })()}
       </div>
       {confirmDialog}
-      {importState.phase !== 'closed' && (
-        <ImportDialog
-          t={t}
-          state={importState}
-          writable={writable}
-          onClose={closeImportDialog}
-          onScanAgain={rescanImportDialog}
-          onRetryScan={retryImportScan}
-          onTogglePick={toggleImportPickInDialog}
-          onEnterRisk={enterImportRisk}
-          onRiskCancel={cancelImportRisk}
-          onRiskAck={acknowledgeImportRisk}
-          onConfirmImport={confirmImport}
-          onDone={doneImportDialog}
-        />
-      )}
+      {importDialog}
       <ConfirmDialog
         open={uncertainRetry !== null}
         title={t('action.retryUnknownTitle')}

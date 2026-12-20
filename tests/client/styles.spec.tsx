@@ -257,7 +257,7 @@ describe('mcp-scope stylesheet', () => {
     // and no rule outside the interactive set paints it
     const accentRules = rules(css)
       .filter((rule) => /--dsw-alias-(?:state-business-primary|button-info-(?:fill|hover))/.test(rule.body))
-      .map((rule) => rule.selector)
+      .flatMap(rule => rule.selector.split(/,\s*/))
       .sort()
     expect(accentRules).toEqual(
       [
@@ -494,6 +494,7 @@ describe('components consume the style seat', () => {
         backLabel="All servers"
         writable
         credentials={{}}
+        onImportScan={() => {}}
         onSave={async () => ({ ok: true })}
         onCancel={() => {}}
         onSaved={() => {}}
@@ -570,7 +571,6 @@ describe('components consume the style seat', () => {
       writable: true,
       onClose: () => {},
       onScanAgain: () => {},
-      onRetryScan: () => {},
       onTogglePick: () => {},
       onEnterRisk: () => {},
       onRiskCancel: () => {},
@@ -629,7 +629,6 @@ describe('components consume the style seat', () => {
     }
     const done: ImportDialogState = {
       phase: 'done',
-      sources: base.sources,
       results: [
         { id: 'imp_' + 'a'.repeat(32), name: 'server-a', status: 'imported' },
         { id: 'imp_' + 'b'.repeat(32), name: 'server-b', status: 'skipped', code: 'changed' },

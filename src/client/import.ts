@@ -37,7 +37,8 @@
  * @module
  */
 
-import { readClaudeProjects, readCodex } from './import-sources.js'
+import { readClaudeProjects, readCodex, readJsonConfig } from './import-sources.js'
+import { hasImportForbiddenText, validateImportDefinition, validateImportProject } from '../shared/import-rules.js'
 import {
   CREDENTIAL_TOKEN_SOURCE,
   TEMPLATE_OCCURRENCE_SOURCE,
@@ -1102,6 +1103,25 @@ export interface ImportCandidate {
 export type ImportCandidatesOutcome =
   | { ok: true; candidates: ImportCandidate[]; skipped?: number }
   | { ok: false; reason: 'empty' | 'invalid' | 'unsupported' }
+
+/** Parse a complete user-selected file locally. Never salvage fragments of a
+ * broken file or copy unrelated settings into the paste box. */
+export function parseMcpConfigFile(text: string): ImportCandidatesOutcome {
+  const source = normalizeInput(text).trim()
+  try {
+    const parsed = readCodex(source) ?? readJsonConfig(JSON.parse(stripTrailingCommas(stripJsonComments(source))))
+    if (!parsed.ok) return parsed
+    const candidates = parsed.candidates.filter(({ name, project, server }) =>
+      name !== undefined && !hasImportForbiddenText(name)
+      && (project === undefined || validateImportProject(project) === undefined)
+      && validateImportDefinition(server).ok,
+    )
+    if (candidates.length === 0) return { ok: false, reason: 'unsupported' }
+    return { ok: true, candidates, skipped: (parsed.skipped ?? 0) + parsed.candidates.length - candidates.length }
+  } catch {
+    return { ok: false, reason: 'invalid' }
+  }
+}
 
 /**
  * Winning entry group of one pasted snippet: the first JSON candidate that

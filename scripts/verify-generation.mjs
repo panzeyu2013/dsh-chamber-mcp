@@ -20,11 +20,6 @@
 // --legacy-peer-deps): the closure is complete, so the framework types are
 // exercised too. On the declared line the dev pin and the peer range name the
 // same generation, so no --pin is needed.
-//
-//   node scripts/verify-generation.mjs 0.2.1-rc.5 \
-//     --pin @deepseek-ai/cordis@4.0.5 \
-//     --pin @deepseek-ai/cordis-plugin-loader@1.0.6 \
-//     --pin @deepseek-ai/schemastery@~3.18.5
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'

@@ -14,7 +14,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
-import { credentialRefsIn, type McpScopeDoc, type ServerDef } from '../../shared/model.js'
+import { credentialRefsIn, ownValue, type McpScopeDoc, type ServerDef } from '../../shared/model.js'
 import type {
   RuntimeServerView,
   RuntimeActionSessionView,
@@ -113,15 +113,6 @@ function credentialRowsOf(server: ServerDef): CredentialRow[] {
     }
   }
   return rows
-}
-
-function badgeState(
-  credentials: Readonly<Record<string, CredentialInfo>>,
-  ref: string,
-): 'configured' | 'unset' | 'unknown' {
-  const view = credentials[ref]
-  if (view === undefined) return 'unknown'
-  return view.configured === true ? 'configured' : 'unset'
 }
 
 /**
@@ -1117,8 +1108,8 @@ export function ServerDetail(props: ServerDetailProps): ReactNode {
           <SectionBlock title={t('server.credentialsTitle')} hint={t('server.credentialsHint')}>
             <ul className={styles.credentialList}>
               {credentialRows.map((row) => {
-                const state = badgeState(credentials, row.ref)
-                const view = credentials[row.ref]
+                const view = ownValue(credentials, row.ref)
+                const state = view?.configured === undefined ? 'unknown' : view.configured ? 'configured' : 'unset'
                 const shared = serversUsingRef(doc, row.ref).filter((name) => name !== server.serverName)
                 const clearable = props.writable && state === 'configured' && view?.writable !== false
                 return (

@@ -180,7 +180,6 @@ describe('locales: en/zh parity', () => {
       'importScan.error.saveFailed',
       'importScan.error.transport',
       'importScan.error.uncertain',
-      'importScan.error.unknown',
       'importScan.skip.gone',
       'importScan.skip.changed',
       'importScan.skip.blocked',

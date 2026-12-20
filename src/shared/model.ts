@@ -233,6 +233,11 @@ export function canonicalDoc(raw: unknown): McpScopeDoc {
   return { servers, overrides, disabled: pruneDisabled(raw.disabled as DisabledServers | undefined) }
 }
 
+/** Look up a user-chosen name without treating inherited properties as entries. */
+export function ownValue<T>(table: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+  return table != null && Object.hasOwn(table, key) ? table[key] : undefined
+}
+
 /**
  * Default-OFF evaluation: only an explicit per-workspace record enables a
  * server, so a new server, a new workspace and a fresh session all start with no
@@ -242,8 +247,7 @@ export function canonicalDoc(raw: unknown): McpScopeDoc {
  * "enabled" record (pre-release F1).
  */
 export function isEnabled(overrides: WorkspaceOverrides, workspaceId: string, serverName: string): boolean {
-  if (!Object.hasOwn(overrides, workspaceId)) return false
-  const row = overrides[workspaceId]
+  const row = ownValue(overrides, workspaceId)
   return row !== null && typeof row === 'object' && Object.hasOwn(row, serverName)
 }
 
@@ -254,8 +258,7 @@ export function isEnabled(overrides: WorkspaceOverrides, workspaceId: string, se
  * function's own-property rule so prototype-member names keep working.
  */
 export function isServerDisabled(doc: McpScopeDoc, serverName: string): boolean {
-  const disabled = doc.disabled
-  return disabled !== undefined && Object.hasOwn(disabled, serverName) && disabled[serverName] === true
+  return ownValue(doc.disabled, serverName) === true
 }
 
 /**

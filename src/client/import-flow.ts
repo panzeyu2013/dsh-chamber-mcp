@@ -13,6 +13,7 @@ import type {
   ImportDefinitionView,
   ImportItemView,
   ImportResultView,
+  ImportScanView,
   ImportServerInput,
   ImportSkipCode,
   ImportSourceKind,
@@ -21,7 +22,7 @@ import type {
 import type { SettingsKey } from './locales.js'
 
 /** Risk confirmation sub-state of the preview step. */
-export type ImportRiskState =
+type ImportRiskState =
   | { phase: 'idle' }
   | { phase: 'confirming'; acknowledged: boolean }
 
@@ -29,7 +30,7 @@ export type ImportRiskState =
 export type ImportDialogState =
   | { phase: 'closed' }
   | { phase: 'scanning' }
-  | { phase: 'failed'; messageKey: SettingsKey; stale?: boolean }
+  | { phase: 'failed'; messageKey: SettingsKey; stale: boolean }
   | {
       phase: 'preview'
       scan: number
@@ -43,12 +44,25 @@ export type ImportDialogState =
     }
   | {
       phase: 'done'
-      sources: readonly ImportSourceView[]
       results: readonly ImportResultView[]
       enabledWorkspaces: number
     }
 
-export interface ImportProjectGroup {
+/** A new scan resets the selection and any previous command acknowledgement. */
+export function importPreview(scan: number, view: ImportScanView, stale: boolean): ImportDialogState {
+  return {
+    phase: 'preview',
+    scan,
+    sources: view.sources,
+    workspaceIds: view.workspaceIds,
+    picks: defaultImportPicks(view.sources),
+    stale,
+    risk: { phase: 'idle' },
+    importing: false,
+  }
+}
+
+interface ImportProjectGroup {
   /** Full project path; absent for user-scope entries. */
   project?: string
   /** Folder label shown to the user; empty for user-scope entries. */
@@ -154,57 +168,40 @@ export function importGroupsOf(source: ImportSourceView): readonly ImportProject
   return groups
 }
 
-/** Complete stdio commands selected for import (never truncated). */
-export interface ImportRiskCommand {
-  id: string
-  name: string
-  command: string
-  args: readonly string[]
-  cwd?: string
+/** The risk dialog and the final submit guard must agree on local commands. */
+export function isStdioImport(
+  item: ImportItemView,
+): item is ImportItemView & { definition: Extract<ImportDefinitionView, { transport: 'stdio' }> } {
+  return item.definition?.transport === 'stdio'
 }
 
-function commandOf(item: ImportItemView): ImportRiskCommand | undefined {
-  const definition = item.definition
-  if (definition === undefined || definition.transport !== 'stdio') return undefined
-  return {
-    id: item.id,
-    name: item.name,
-    command: definition.command,
-    args: definition.args === undefined ? [] : [...definition.args],
-    ...(definition.cwd === undefined ? {} : { cwd: definition.cwd }),
+/** Only write definitions that still match the preview on the second scan. */
+export function recheckImports(
+  preview: readonly ImportSourceView[],
+  picked: readonly ImportItemView[],
+  fresh: readonly ImportSourceView[],
+): { servers: ImportServerInput[]; skipped: ImportResultView[] } {
+  const items = importItemsOf(fresh)
+  const byId = new Map(items.map(item => [item.id, item]))
+  // A same-name entry may have moved between projects without changing the count.
+  const known = new Set(importItemsOf(preview).map(item => item.id))
+  const newNames = new Set(items.filter(item => !known.has(item.id)).map(item => item.name))
+  const servers: ImportServerInput[] = []
+  const skipped: ImportResultView[] = []
+  for (const { id, name, digest } of picked) {
+    const item = byId.get(id)
+    let code: ImportSkipCode
+    if (!item) code = 'gone'
+    else if (newNames.has(name) || item.blocked?.kind === 'name-taken') code = 'name-taken'
+    else if (item.blocked) code = 'blocked'
+    else if (item.digest !== digest || item.name !== name || !item.definition) code = 'changed'
+    else {
+      servers.push({ id, name, definition: item.definition })
+      continue
+    }
+    skipped.push({ id, name, status: 'skipped', code })
   }
-}
-
-/** Selected stdio commands requiring a local-command acknowledgement. */
-export function riskCommandsOf(
-  sources: readonly ImportSourceView[],
-  picks: ReadonlySet<string>,
-): ImportRiskCommand[] {
-  const commands: ImportRiskCommand[] = []
-  for (const item of pickedImportItems(sources, picks)) {
-    const command = commandOf(item)
-    if (command !== undefined) commands.push(command)
-  }
-  return commands
-}
-
-/** Definition for one picked item, or undefined when malformed/blocked. */
-export function definitionOf(item: ImportItemView): ImportDefinitionView | undefined {
-  return isImportable(item) ? item.definition : undefined
-}
-
-/** Build the controller request for fresh picked items. */
-export function importServerInputsOf(
-  sources: readonly ImportSourceView[],
-  picks: ReadonlySet<string>,
-): ImportServerInput[] {
-  const inputs: ImportServerInput[] = []
-  for (const item of pickedImportItems(sources, picks)) {
-    const definition = definitionOf(item)
-    if (definition === undefined) continue
-    inputs.push({ id: item.id, name: item.name, definition })
-  }
-  return inputs
+  return { servers, skipped }
 }
 
 /** Count imported/skipped results for the result summary. */

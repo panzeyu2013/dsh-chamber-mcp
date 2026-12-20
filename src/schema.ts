@@ -1,14 +1,10 @@
 /**
  * The mcp-scope plugin Config — the settings document itself (host half).
  *
- * On dsh 0.1.7 each Loader entry's own exported Config IS its settings form:
- * there is no central namespace document anymore. This schema is therefore both
- * the document shape and the plugin's composition config, and every top-level
- * field carries .volatile(): SettingsForms projects volatile fields into the
- * editable form, and a form write commits the new values into the RUNNING
- * fiber's references in place (the loader emits loader/volatile-update on the
- * owning fiber) instead of restarting the plugin. The host half reads those
- * references per operation (readDocument).
+ * The Loader entry's Config is also its settings form. All top-level fields
+ * are volatile so a write updates the running fiber's references in place.
+ * The loader emits `loader/volatile-update` and readDocument reads the latest
+ * values on each operation.
  *
  * Schemastery mirrors the upstream dsh-mcp-client Config vocabulary: serverName
  * contract [A-Za-z0-9_-]{1,32}, credential-ref contract [A-Za-z_][A-Za-z0-9_]*,
@@ -118,10 +114,7 @@ const ServerSchema: z<ServerDef> = z.union([
   }),
 ]) as unknown as z<ServerDef>
 
-/**
- * One resolved Config field: a live Volatile reference on 0.1.7+, or the
- * plain value when a construction hands one in.
- */
+/** A live volatile reference or a plain value. */
 export type ConfigField<T> = T | { readonly get: () => T }
 
 /** The resolved plugin Config handed to apply: all three document fields live. */

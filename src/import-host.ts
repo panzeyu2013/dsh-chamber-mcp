@@ -14,8 +14,7 @@ import { readFile as fsReadFile, stat as fsStat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
-import type { HostLogger } from './log.js'
-import { sanitizeLogText } from './log.js'
+import { sanitizeLogText, type HostLogger } from './log.js'
 import type { McpScopeDoc } from './shared/model.js'
 import {
   IMPORT_LIMITS,
@@ -63,7 +62,7 @@ export interface HostImportPorts extends HostImportIo {
 }
 
 /** Fixed failure codes the scan can return (mapped by the route). */
-export type HostImportFailureCode = 'unavailable' | 'too-many' | 'internal'
+type HostImportFailureCode = 'unavailable' | 'too-many' | 'internal'
 
 /** Scan outcome: a frozen ImportScanView or a fixed failure code (never throws). */
 export type HostImportOutcome =
@@ -95,9 +94,9 @@ export function createHostEnvironmentReader(
     }
     if (environment === undefined || environment === null) return fallbackEnv(name)
     if (typeof environment !== 'object') return undefined
-    const getFrom = (environment as { getFrom?: unknown }).getFrom
-    if (typeof getFrom !== 'function') return undefined
     try {
+      const getFrom = (environment as { getFrom?: unknown }).getFrom
+      if (typeof getFrom !== 'function') return undefined
       const entry: unknown = getFrom.call(environment, name, ['process'])
       if (entry === null || typeof entry !== 'object') return undefined
       const value = (entry as { value?: unknown }).value
@@ -127,20 +126,10 @@ interface RawEntry {
   readonly entry: unknown
 }
 
+type UnreadableSource = Extract<ImportSourceView, { state: 'unreadable' }>
 type SourceRead =
-  | { readonly kind: ImportSourceKind; readonly path: string; readonly state: 'missing' }
-  | {
-      readonly kind: ImportSourceKind
-      readonly path: string
-      readonly state: 'unreadable'
-      readonly reason: 'access' | 'syntax' | 'limit'
-    }
-  | {
-      readonly kind: ImportSourceKind
-      readonly path: string
-      readonly state: 'read'
-      readonly entries: readonly RawEntry[]
-    }
+  | Exclude<ImportSourceView, { state: 'read' }>
+  | { kind: ImportSourceKind; path: string; state: 'read'; entries: readonly RawEntry[] }
 
 interface ScanContext {
   readonly key: Buffer
@@ -193,7 +182,7 @@ function safeEnvironmentDetail(value: string): string | undefined {
 
 function itemId(kind: ImportSourceKind, name: string, project: string | undefined): string {
   const hash = createHash('sha256')
-    .update(JSON.stringify([kind, project === undefined ? null : project, name]), 'utf8')
+    .update(JSON.stringify([kind, project ?? null, name]), 'utf8')
     .digest('hex')
   return 'imp_' + hash.slice(0, 32)
 }
@@ -205,7 +194,7 @@ function itemDigest(
   disabled: boolean,
   blocked: ImportBlockView | undefined,
 ): string {
-  const payload = [id, definition === undefined ? null : definition, disabled, blocked === undefined ? null : blocked]
+  const payload = [id, definition ?? null, disabled, blocked ?? null]
   return createHmac('sha256', key).update(JSON.stringify(payload), 'utf8').digest('hex')
 }
 
@@ -225,8 +214,7 @@ function tableAt(owner: Record<string, unknown>, key: string): Record<string, un
 function parseCodex(text: string): RawEntry[] {
   const document: unknown = parseToml(text)
   if (!isTable(document)) throw new TypeError('document is not a table')
-  const serversValue = document['mcp_servers'] ?? {}
-  if (!isTable(serversValue)) throw new TypeError('mcp_servers is not a table')
+  const serversValue = tableAt(document, 'mcp_servers')
   const entries: RawEntry[] = []
   for (const [name, entry] of Object.entries(serversValue)) {
     entries.push({
@@ -264,79 +252,34 @@ function parseClaude(text: string): RawEntry[] {
   return entries
 }
 
-function firstBadField(kind: ImportSourceKind, record: Record<string, unknown>): string | undefined {
-  if (kind === 'codex') {
-    const order: readonly (readonly [string, (value: unknown) => boolean])[] = [
-      ['command', isString],
-      ['url', isString],
-      ['args', isStringArray],
-      ['cwd', isString],
-      ['environment_id', isString],
-      ['enabled', isBoolean],
-      ['type', isString],
-    ]
-    for (const [key, check] of order) {
-      const value = record[key]
-      if (value !== undefined && !check(value)) return key
-    }
-    return undefined
-  }
-  const order: readonly (readonly [string, (value: unknown) => boolean])[] = [
-    ['type', isString],
-    ['command', isString],
-    ['url', isString],
-    ['args', isStringArray],
-  ]
-  for (const [key, check] of order) {
-    const value = record[key]
-    if (value !== undefined && !check(value)) return key
-  }
-  return undefined
-}
-
-function argsContentBlock(args: readonly string[] | undefined): ImportBlockView | undefined {
-  if (args === undefined) return undefined
-  if (args.some((arg) => arg === '' || arg !== arg.trim())) return block('entry', 'args')
-  return undefined
-}
+// Field order determines which error is shown for a malformed entry.
+const COMMAND_FIELDS = [['command', isString], ['url', isString], ['args', isStringArray]] as const
+const SOURCE_FIELDS = {
+  codex: [...COMMAND_FIELDS, ['cwd', isString], ['environment_id', isString], ['enabled', isBoolean], ['type', isString]],
+  'claude-code': [['type', isString], ...COMMAND_FIELDS],
+} as const
 
 async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanContext): Promise<ImportItemView> {
   const id = itemId(kind, entry.name, entry.project)
-  const displayName = boundImportDisplayName(entry.name)
-  const displayProject = entry.project === undefined ? undefined : boundImportDisplayProject(entry.project)
-
-  const finishBlocked = (verdict: ImportBlockView): ImportItemView => {
-    const digest = itemDigest(ctx.key, id, undefined, entry.disabled, verdict)
-    return {
-      id,
-      digest,
-      name: displayName,
-      ...(displayProject === undefined ? {} : { project: displayProject }),
-      disabled: entry.disabled,
-      blocked: verdict,
-    }
+  const base = {
+    id,
+    name: boundImportDisplayName(entry.name),
+    ...(entry.project === undefined ? {} : { project: boundImportDisplayProject(entry.project) }),
+    disabled: entry.disabled,
   }
-
-  const finishImported = (definition: ImportDefinitionView): ImportItemView => {
-    const digest = itemDigest(ctx.key, id, definition, entry.disabled, undefined)
-    const item: ImportItemView = {
-      id,
-      digest,
-      name: displayName,
-      ...(displayProject === undefined ? {} : { project: displayProject }),
-      disabled: entry.disabled,
-      definition,
-    }
-    return importUtf8Bytes(JSON.stringify(item)) > IMPORT_LIMITS.itemBytes
-      ? finishBlocked(block('limit', 'item'))
-      : item
-  }
+  const finishBlocked = (blocked: ImportBlockView): ImportItemView => ({
+    ...base,
+    digest: itemDigest(ctx.key, id, undefined, entry.disabled, blocked),
+    blocked,
+  })
 
   const record = entry.entry
   if (!isTable(record)) return finishBlocked(block('entry'))
 
-  const badField = firstBadField(kind, record)
-  if (badField !== undefined) return finishBlocked(block('entry', badField))
+  for (const [key, check] of SOURCE_FIELDS[kind]) {
+    const value = record[key]
+    if (value !== undefined && !check(value)) return finishBlocked(block('entry', key))
+  }
 
   const rawCommand = typeof record['command'] === 'string' ? record['command'] : undefined
   const rawUrl = typeof record['url'] === 'string' ? record['url'] : undefined
@@ -345,52 +288,35 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
   const rawEnvironmentId =
     kind === 'codex' && typeof record['environment_id'] === 'string' ? record['environment_id'] : undefined
   const rawType = typeof record['type'] === 'string' ? record['type'] : undefined
-  const hasCommand = rawCommand !== undefined
-  const hasUrl = rawUrl !== undefined
+  if (rawCommand !== undefined && rawUrl !== undefined) return finishBlocked(block('entry', 'url'))
 
-  if (hasCommand && hasUrl) return finishBlocked(block('entry', 'url'))
-
-  if (kind === 'codex') {
-    if (hasCommand) {
-      if (rawType !== undefined && rawType !== 'stdio') return finishBlocked(block('transport', 'type'))
-    } else if (hasUrl) {
-      if (rawType !== undefined && rawType !== 'http' && rawType !== 'streamable-http') {
-        return finishBlocked(block('transport', 'type'))
-      }
-    }
-  } else {
-    const type = rawType ?? 'stdio'
-    if (type !== 'stdio' && type !== 'http' && type !== 'streamable-http') {
-      return finishBlocked(block('transport', 'type'))
-    }
+  // Codex infers the transport from the field. Claude defaults to stdio.
+  if (kind === 'codex' && rawCommand === undefined && rawUrl === undefined) {
+    return finishBlocked(block('entry', 'command'))
+  }
+  const isStdio = kind === 'codex' ? rawCommand !== undefined : (rawType ?? 'stdio') === 'stdio'
+  if (rawType !== undefined && (isStdio ? rawType !== 'stdio' : rawType !== 'http' && rawType !== 'streamable-http')) {
+    return finishBlocked(block('transport', 'type'))
   }
 
-  const isStdio = kind === 'codex' ? hasCommand : (rawType ?? 'stdio') === 'stdio'
-
-  if (kind === 'codex') {
-    if (!hasCommand && !hasUrl) return finishBlocked(block('entry', 'command'))
-    if (hasCommand) {
-      if (rawCommand.trim() === '') return finishBlocked(block('entry', 'command'))
-      const argsBlock = argsContentBlock(rawArgs)
-      if (argsBlock !== undefined) return finishBlocked(argsBlock)
-    } else if (hasUrl) {
-      const argsBlock = argsContentBlock(rawArgs)
-      if (argsBlock !== undefined) return finishBlocked(argsBlock)
-      const shape = importUrlShapeBlock(rawUrl)
-      if (shape !== undefined) return finishBlocked(shape)
+  let definition: ImportDefinitionView
+  if (isStdio) {
+    if (rawUrl !== undefined) return finishBlocked(block('entry', 'type'))
+    const command = rawCommand?.trim()
+    if (!command) return finishBlocked(block('entry', 'command'))
+    const cwd = kind === 'codex' ? rawCwd?.trim() : entry.project
+    definition = {
+      transport: 'stdio',
+      command,
+      ...(rawArgs?.length ? { args: rawArgs } : {}),
+      ...(cwd ? { cwd } : {}),
     }
-  } else if (isStdio) {
-    if (rawCommand === undefined) {
-      if (rawUrl !== undefined) return finishBlocked(block('entry', 'type'))
-      return finishBlocked(block('entry', 'command'))
-    }
-    if (rawCommand.trim() === '') return finishBlocked(block('entry', 'command'))
-    const argsBlock = argsContentBlock(rawArgs)
-    if (argsBlock !== undefined) return finishBlocked(argsBlock)
   } else {
     if (rawUrl === undefined) return finishBlocked(block('entry', 'url'))
-    const argsBlock = argsContentBlock(rawArgs)
-    if (argsBlock !== undefined) return finishBlocked(argsBlock)
+    definition = { transport: 'streamable-http', url: rawUrl.trim() }
+  }
+  if (rawArgs?.some(arg => arg === '' || arg !== arg.trim())) return finishBlocked(block('entry', 'args'))
+  if (rawUrl !== undefined) {
     const shape = importUrlShapeBlock(rawUrl)
     if (shape !== undefined) return finishBlocked(shape)
   }
@@ -400,7 +326,7 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
     if (projectBlock !== undefined) return finishBlocked(projectBlock)
   }
 
-  if (kind === 'codex' && hasCommand && rawCommand !== undefined && APP_ENTRY_NAMES.has(entry.name) && isAppCommand(rawCommand)) {
+  if (kind === 'codex' && rawCommand !== undefined && APP_ENTRY_NAMES.has(entry.name) && isAppCommand(rawCommand)) {
     return finishBlocked(block('app-entry'))
   }
 
@@ -408,18 +334,9 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
     return finishBlocked(block('environment', safeEnvironmentDetail(rawEnvironmentId)))
   }
 
-  const checkValues: string[] = []
-  if (kind === 'codex') {
-    if (rawCommand !== undefined) checkValues.push(rawCommand)
-    if (rawArgs !== undefined) checkValues.push(...rawArgs)
-    if (rawCwd !== undefined) checkValues.push(rawCwd)
-    if (rawUrl !== undefined) checkValues.push(rawUrl)
-  } else {
-    if (rawCommand !== undefined) checkValues.push(rawCommand)
-    if (rawArgs !== undefined) checkValues.push(...rawArgs)
-    if (isStdio && entry.project !== undefined) checkValues.push(entry.project)
-    if (rawUrl !== undefined) checkValues.push(rawUrl)
-  }
+  // Never spread an unbounded array into a call. Even a sub-4 MiB file can
+  // exceed the engine's argument limit and otherwise abort both source scans.
+  const checkValues = [rawCommand, rawUrl, rawCwd, isStdio ? entry.project : undefined].concat(rawArgs ?? [])
   const template = importTemplateBlock(checkValues)
   if (template !== undefined) return finishBlocked(template)
   const credential = importCredentialBlock(checkValues, isStdio ? undefined : rawUrl)
@@ -441,31 +358,6 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
   if (kind === 'claude-code' && typeof entry.project === 'string') {
     const projectLimit = validateImportProjectLimit(entry.project)
     if (projectLimit !== undefined) return finishBlocked(projectLimit)
-  }
-
-  let definition: ImportDefinitionView
-  if (isStdio) {
-    if (rawCommand === undefined) return finishBlocked(block('entry', 'command'))
-    const command = rawCommand.trim()
-    const args = rawArgs !== undefined && rawArgs.length > 0 ? rawArgs : undefined
-    let cwd: string | undefined
-    if (kind === 'codex') {
-      if (rawCwd !== undefined) {
-        const trimmed = rawCwd.trim()
-        if (trimmed !== '') cwd = trimmed
-      }
-    } else if (entry.project !== undefined) {
-      cwd = entry.project
-    }
-    definition = {
-      transport: 'stdio',
-      command,
-      ...(args === undefined ? {} : { args }),
-      ...(cwd === undefined ? {} : { cwd }),
-    }
-  } else {
-    if (rawUrl === undefined) return finishBlocked(block('entry', 'url'))
-    definition = { transport: 'streamable-http', url: rawUrl.trim() }
   }
 
   // Remote entries carry fields the shared definition DTO omits (Codex cwd and
@@ -491,7 +383,14 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
   // project-local cwd is kept raw by the shared validator too.
   const checked = validateImportDefinition(definition)
   if (!checked.ok) return finishBlocked(checked.blocked)
-  return finishImported(checked.definition)
+  const item = {
+    ...base,
+    digest: itemDigest(ctx.key, id, checked.definition, entry.disabled, undefined),
+    definition: checked.definition,
+  }
+  return importUtf8Bytes(JSON.stringify(item)) > IMPORT_LIMITS.itemBytes
+    ? finishBlocked(block('limit', 'item'))
+    : item
 }
 
 async function readSource(
@@ -501,46 +400,28 @@ async function readSource(
   ports: HostImportPorts,
 ): Promise<SourceRead> {
   const path = sanitizeImportDisplay(rawPath, IMPORT_LIMITS.pathBytes)
-  if (ports.fileSize !== undefined) {
-    try {
-      const size = await ports.fileSize(rawPath)
-      if (size > IMPORT_LIMITS.fileBytes) {
-        logSource(ports, kind, path, 'limit')
-        return { kind, path, state: 'unreadable', reason: 'limit' }
-      }
-    } catch (error) {
-      if (isNotFound(error)) return { kind, path, state: 'missing' }
-      logSource(ports, kind, path, 'access')
-      return { kind, path, state: 'unreadable', reason: 'access' }
-    }
+  const unreadable = (reason: UnreadableSource['reason']): UnreadableSource => {
+    logSource(ports, kind, path, reason)
+    return { kind, path, state: 'unreadable', reason }
   }
   let text: string
   try {
+    if (ports.fileSize && await ports.fileSize(rawPath) > IMPORT_LIMITS.fileBytes) return unreadable('limit')
     text = await ports.readFile(rawPath)
   } catch (error) {
-    if (isNotFound(error)) return { kind, path, state: 'missing' }
-    logSource(ports, kind, path, 'access')
-    return { kind, path, state: 'unreadable', reason: 'access' }
+    return isNotFound(error) ? { kind, path, state: 'missing' } : unreadable('access')
   }
-  if (importUtf8Bytes(text) > IMPORT_LIMITS.fileBytes) {
-    logSource(ports, kind, path, 'limit')
-    return { kind, path, state: 'unreadable', reason: 'limit' }
-  }
-  let entries: RawEntry[]
+  // The file can grow between stat and read.
+  if (importUtf8Bytes(text) > IMPORT_LIMITS.fileBytes) return unreadable('limit')
   try {
-    entries = parse(stripBom(text))
+    return { kind, path, state: 'read', entries: parse(stripBom(text)) }
   } catch {
-    logSource(ports, kind, path, 'syntax')
-    return { kind, path, state: 'unreadable', reason: 'syntax' }
+    return unreadable('syntax')
   }
-  return { kind, path, state: 'read', entries }
 }
 
 async function toSourceView(read: SourceRead, ctx: ScanContext): Promise<ImportSourceView> {
-  if (read.state === 'missing') return { kind: read.kind, path: read.path, state: 'missing' }
-  if (read.state === 'unreadable') {
-    return { kind: read.kind, path: read.path, state: 'unreadable', reason: read.reason }
-  }
+  if (read.state !== 'read') return read
   const servers: ImportItemView[] = []
   for (const entry of read.entries) servers.push(await buildItem(read.kind, entry, ctx))
   return { kind: read.kind, path: read.path, state: 'read', servers }

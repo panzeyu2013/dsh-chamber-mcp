@@ -13,6 +13,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
+### Added
+
+- Start a Codex / Claude Code batch import from Add server. Review the
+  command, arguments and working directory or HTTP endpoint before selecting
+  servers. An unfinished form stays open after the batch import.
+- Choose a local Codex TOML or JSON/JSONC configuration in the browser.
+  Claude Code, Cursor, VS Code and OpenCode entries can prefill one server
+  without uploading the file or enabling workspaces.
+
+### Fixed
+
+- Stop observing background sessions after the main view closes. Previously
+  discovered MCP tools keep their transcript cards.
+- Keep server switches usable when the name matches an inherited property
+  such as `toString`.
+- Protect existing and unconfirmed credentials from cleanup after a failed
+  or timed-out save. Only an explicit, fresh unset status allows removal.
+- Recheck same-name conflicts when a project entry moves between scans.
+  Reject repeated selection IDs and additional inline credential patterns.
+- Keep scanning other servers when one entry has more arguments than a
+  JavaScript call can accept.
+
 ## [0.3.1] - 2026-12-15
 
 **Codex / Claude Code scan import, plus a BREAKING package rename.** This release adds a

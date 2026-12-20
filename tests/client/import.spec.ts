@@ -10,6 +10,7 @@ import {
   normalizeRef,
   parseHeaderLines,
   parseKeyValueLines,
+  parseMcpConfigFile,
   parseMcpSnippet,
   parseMcpSnippetCandidates,
   refFromHeaderName,
@@ -22,10 +23,11 @@ import {
   defaultImportPicks,
   importGroupsOf,
   importItemsOf,
-  importServerInputsOf,
+  isStdioImport,
+  pickedImportItems,
   isImportable,
   projectFolderOf,
-  riskCommandsOf,
+  recheckImports,
   sameNameItemIds,
   saveFailureKey,
   scanErrorKey,
@@ -810,6 +812,47 @@ describe('cross-transport stray fields', () => {
 })
 
 describe('client configuration imports', () => {
+  it('reads explicit MCP maps from browser-selected files and omits secret-bearing fields', () => {
+    const files = [
+      '\uFEFF[mcp_servers.demo]\ncommand = "/a b/node"\nenabled = false\nenv = { KEY = "CANARY" }',
+      '{"mcpServers":{"demo":{"command":"/a b/node","env":{"KEY":"CANARY"},"disabled":true}}}',
+      '{// VS Code\n"servers":{"demo":{"type":"stdio","command":"/a b/node","enabled":false,},},}',
+      '{"mcp":{"demo":{"type":"local","command":["/a b/node","srv"],"environment":{"KEY":"CANARY"},"enabled":false}}}',
+      '{"projects":{"/work":{"mcpServers":{"demo":{"command":"/a b/node"}},"disabledMcpServers":["demo"]}}}',
+    ]
+    for (const file of files) {
+      const result = parseMcpConfigFile(file)
+      expect(result).toMatchObject({ ok: true, candidates: [
+        { name: 'demo', server: { command: '/a b/node', enabled: false, env: [], headers: [] } },
+      ] })
+      expect(JSON.stringify(result)).not.toContain('CANARY')
+    }
+    expect(parseMcpConfigFile(files[3]!)).toMatchObject({ candidates: [
+      { server: { args: ['srv'], warnings: [{ code: 'dropped-field', field: 'environment' }] } },
+    ] })
+    const remote = parseMcpConfigFile(JSON.stringify({
+      mcp: {
+        demo: { type: 'remote', url: 'https://host/mcp', headers: { Authorization: 'CANARY' } },
+        secret: { type: 'local', command: ['example', '--service-token', 'CANARY'] },
+        bad: { type: 'sse', url: 'https://host/sse' },
+      },
+    }))
+    expect(remote).toMatchObject({ ok: true, skipped: 2, candidates: [
+      { name: 'demo', server: { transport: 'streamable-http', url: 'https://host/mcp', headers: [] } },
+    ] })
+    expect(JSON.stringify(remote)).not.toContain('CANARY')
+  })
+
+  it('does not salvage unrelated objects or broken config fragments from selected files', () => {
+    for (const text of ['{"profiles":{"unrelated":{"command":"other"}}}', '[]',
+      '{"mcpServers":{"demo":{"command":"node","args":["--service-token","secret"]}}}']) {
+      expect(parseMcpConfigFile(text)).toEqual({ ok: false, reason: 'unsupported' })
+    }
+    for (const text of ['[mcp_servers.bad]\nargs = [', 'prefix {"command":"bad"}']) {
+      expect(parseMcpConfigFile(text)).toEqual({ ok: false, reason: 'invalid' })
+    }
+  })
+
   it('limits Codex TOML to mcp_servers, retains literal paths and omits authentication and tool policies', () => {
     const snippet = `
       [model_providers.ignore]
@@ -995,15 +1038,31 @@ describe('import flow model', () => {
 
   it('collects complete stdio risk commands and HTTP inputs', () => {
     const picks = new Set([ID(1), ID(4), ID(5)])
-    expect(riskCommandsOf(sources, picks)).toEqual([
-      { id: ID(1), name: 'alpha', command: 'node', args: ['a.js'], cwd: '/work' },
-      { id: ID(4), name: 'project', command: 'python', args: ['-m', 'srv'] },
-    ])
-    expect(importServerInputsOf(sources, picks)).toEqual([
+    const picked = pickedImportItems(sources, picks)
+    expect(picked.filter(isStdioImport)).toEqual([items[0], items[3]])
+    expect(recheckImports(sources, picked, sources).servers).toEqual([
       { id: ID(1), name: 'alpha', definition: stdio('node', ['a.js'], '/work') },
       { id: ID(4), name: 'project', definition: stdio('python', ['-m', 'srv']) },
       { id: ID(5), name: 'gamma', definition: http() },
     ])
+  })
+
+  it('rejects disappeared, renamed, newly blocked and newly claimed entries on rescan', () => {
+    const picked = pickedImportItems(sources, new Set([ID(1), ID(2), ID(4), ID(5)]))
+    const fresh = [readSource('codex', [
+      item({ id: ID(2), name: 'renamed' }),
+      item({ id: ID(4), name: 'project', definition: undefined, blocked: { kind: 'directory' } }),
+      item({ id: ID(5), name: 'gamma', definition: undefined, blocked: { kind: 'name-taken' } }),
+    ])]
+    expect(recheckImports(sources, picked, fresh)).toEqual({
+      servers: [],
+      skipped: [
+        { id: ID(1), name: 'alpha', status: 'skipped', code: 'gone' },
+        { id: ID(2), name: 'beta', status: 'skipped', code: 'changed' },
+        { id: ID(4), name: 'project', status: 'skipped', code: 'blocked' },
+        { id: ID(5), name: 'gamma', status: 'skipped', code: 'name-taken' },
+      ],
+    })
   })
 
   it('summarizes result counts', () => {

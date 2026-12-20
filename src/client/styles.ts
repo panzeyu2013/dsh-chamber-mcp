@@ -1,78 +1,7 @@
 /**
- * Style seat of the mcp-scope settings surface.
- *
- * The browser half bundles to one CJS file whose runtime requires are limited
- * to `react` / `react/jsx-runtime` (the purity invariant: every `@deepseek-ai/*`
- * import is type-only), so this plugin cannot import the official CSS-module
- * bundles. What it CAN do — and what the official client plugins do — is ship
- * its own stylesheet as a string and append it to `document.head` once, under
- * the same `style[data-plugin][data-plugin-css]` tag convention the official
- * bundles use (see any upstream `lib/client.js`: the css text, a tag-id guard,
- * then a class-name map). `styles` below plays the role of that class-name map.
- *
- * Every rule mirrors the dsh design system this section is mounted into
- * (pinned generation: `packages/client/ui-theme`, `ui-primitives`,
- * `ui-settings-models`, `ui-settings-plugins`), so the page reads as part of
- * the settings panel rather than as a bolted-on page:
- *
- *   - section column: flex column / gap 12px / max-width 720px / label-primary
- *     (`ui-settings-models/ModelsSection.module.css` `.section`);
- *   - section title: 16px / line-height 24px / weight 500 (`ModelsSection`
- *     `.title`, the settings shell's `.navTitle`);
- *   - buttons: the `ui-primitives` Button capsule at `size="sm"` — 28px high,
- *     radius 14px, 12px/18px text, 0 10px padding — with the `outline`
- *     (0.5px border-l3 + transparent fill) and `primary`
- *     (button-info-fill / label-primary-foreground, the brand-blue control
- *     fill) palettes. The section
- *     header action is literally the official `settings.action` seat's
- *     `<Button variant="outline" size="sm">`;
- *   - server rows: radius 12px + `elevation-stroke` + bg-layer-3, 10px/12px
- *     inset — the settings panel's row recipe, where the hairline is drawn by
- *     the elevation stroke instead of a `border`, so the row never doubles an
- *     outline;
- *   - the detail sections and the add/edit editor: hairline separators for the
- *     former, the official editing-surface fill (bg-module-platform + radius
- *     12px + 14px/16px padding) for the latter (`ModelsSection` `.editor`);
- *   - fields: label 13px/20px weight 500, input 34px high / radius 8px /
- *     0.5px border-l4 / bg-layer-1 / 13px text, focus border brand-primary,
- *     placeholder label-dimmed, disabled dimmed (`ui-settings-plugins`
- *     fields.module.css, `ModelsSection` `.input`);
- *   - credential tags and the transport choice: the `ui-primitives` Tag
- *     (999px pill, 11px/17px, `corner-shape: round`) and Pill
- *     (24px, radius 12px, ghost-active fill + inset ring when selected)
- *     geometries;
- *   - the per-workspace switch: the `ui-primitives` Switch geometry verbatim
- *     (36x20 track, radius 10px, 16px thumb, the accent when on) driven by
- *     the native checkbox's `:checked`, since this plugin owns a controlled
- *     input rather than the primitive;
- *   - notices: 12px/18px inline strips (info/success/warn/error) with a mark,
- *     a persistent body and an action slot; success also rides a transient
- *     toast. Failures never auto-retire.
- *
- * Colour, border, surface and type values resolve through `--dsw-alias-*` /
- * `--ds-*` tokens only — no literals anywhere, so light and dark both come
- * from the theme (the rule the chamber gates with S1–S7, see
- * `dsh-chamber/scripts/dev/verify-style-tokens.mjs`). This sheet declares no
- * custom properties of its own, so it cannot collide with a future token.
- *
- * Accent discipline: the deepseek blue is spent ONLY on interactive/selected
- * states — the switch-on track, focus rings, and the primary control fill —
- * through `--dsw-alias-state-business-primary` (deepseek-500 in light,
- * deepseek-400 in dark) and the control fill pair
- * `--dsw-alias-button-info-fill`/`-hover`. Normal state text, borders and
- * surfaces stay monochrome (`label-*`, `border-l*`). The alias was verified by
- * grepping the chamber's vendored theme
- * (`@deepseek-ai/dsh-client-ui-theme/lib/client.js`, which declares both
- * aliases over the `--dsw-static-deepseek-500/-450/-400/-600` primitives) and
- * the pinned `ui-primitives` sheets, which already read
- * `state-business-primary` for focus outlines; the concatenated alias the
- * vendored sheet also carries is deliberately not used.
- */
-
-/**
- * Style-tag identity. The tag is keyed the way the official bundles key
- * theirs, so a second copy of this plugin (or an HMR re-apply) finds the
- * existing tag instead of stacking another stylesheet.
+ * Ship one stylesheet with the browser bundle. The loader allows only React
+ * runtime imports, so the components use a local class map and dsh theme tokens.
+ * A stable tag ID prevents duplicate sheets on a plugin reload.
  */
 export const STYLE_PLUGIN = '@dsh-chamber/mcp'
 export const STYLE_TAG_ID = `${STYLE_PLUGIN}/client.styles.css`
@@ -1495,11 +1424,11 @@ export const css = `
   min-width: 0;
 }
 
-.mcpScope_detailBack {
+.mcpScope_detailBack,
+.mcpScope_editorAdvanced,
+.mcpScope_toolDisclosure {
   align-self: flex-start;
-  display: inline-flex;
   align-items: center;
-  gap: 4px;
   height: 28px;
   padding: 0 8px;
   border: none;
@@ -1512,12 +1441,27 @@ export const css = `
   cursor: pointer;
 }
 
-.mcpScope_detailBack:hover {
+.mcpScope_detailBack,
+.mcpScope_editorAdvanced {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.mcpScope_toolDisclosure {
+  display: flex;
+  gap: 6px;
+}
+
+.mcpScope_detailBack:hover,
+.mcpScope_editorAdvanced:hover,
+.mcpScope_toolDisclosure:hover {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
 }
 
-.mcpScope_detailBack:focus-visible {
+.mcpScope_detailBack:focus-visible,
+.mcpScope_editorAdvanced:focus-visible,
+.mcpScope_toolDisclosure:focus-visible {
   outline: 2px solid var(--dsw-alias-state-business-primary);
   outline-offset: 1px;
 }
@@ -1683,33 +1627,6 @@ export const css = `
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.mcpScope_toolDisclosure {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  align-self: flex-start;
-  height: 28px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 18px;
-  cursor: pointer;
-}
-
-.mcpScope_toolDisclosure:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
-}
-
-.mcpScope_toolDisclosure:focus-visible {
-  outline: 2px solid var(--dsw-alias-state-business-primary);
-  outline-offset: 1px;
 }
 
 .mcpScope_toolBody2 {
@@ -1964,33 +1881,6 @@ export const css = `
   color: var(--dsw-alias-label-primary);
 }
 
-.mcpScope_editorAdvanced {
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 18px;
-  cursor: pointer;
-}
-
-.mcpScope_editorAdvanced:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
-}
-
-.mcpScope_editorAdvanced:focus-visible {
-  outline: 2px solid var(--dsw-alias-state-business-primary);
-  outline-offset: 1px;
-}
-
 .mcpScope_editorAdvancedBody {
   display: flex;
   flex-direction: column;
@@ -2137,6 +2027,19 @@ export const css = `
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
+}
+
+.mcpScope_candidateList li,
+.mcpScope_candidateList .mcpScope_button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.mcpScope_candidateList .mcpScope_button {
+  height: auto;
+  min-height: 28px;
+  text-align: left;
+  white-space: normal;
 }
 
 .mcpScope_checkboxRow {

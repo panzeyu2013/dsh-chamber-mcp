@@ -11,7 +11,9 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import { deriveCredentialKeyFromName, mintCredentialKey } from '../credential-key.js'
+import { ownValue } from '../../shared/model.js'
 import { PLUGIN_CREDENTIAL_KEY_PATTERN } from '../../shared/defaults.js'
+import { IMPORT_LIMITS } from '../../shared/import-rules.js'
 import {
   EMPTY_DRAFT,
   draftFromImport,
@@ -24,6 +26,7 @@ import {
 import {
   parseHeaderLines,
   parseKeyValueLines,
+  parseMcpConfigFile,
   parseMcpSnippetCandidates,
   refFromHeaderName,
   splitCommandLine,
@@ -34,6 +37,7 @@ import {
 
 import { failureText, type SaveFailure, type SaveOutcome, type ServerSaveInput } from '../controller.js'
 import type { SectionT } from '../section.js'
+import type { SettingsKey } from '../locales.js'
 import { ConfirmDialog, InlineNotice, Modal } from '../components/ui.js'
 import { cx, styles } from '../styles.js'
 
@@ -50,6 +54,7 @@ export interface ServerEditorProps {
   credentials: Readonly<Record<string, CredentialInfo>>
   /** Open the import modal immediately (empty-state "import" path). */
   autoImport?: boolean
+  onImportScan(hasDraft: boolean): void
   onSave(input: ServerSaveInput): Promise<SaveOutcome>
   onCancel(): void
   onSaved(name: string, kind: 'added' | 'updated'): void
@@ -264,9 +269,14 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
   const [importText, setImportText] = useState('')
   const [parsedImport, setParsedImport] = useState<ImportCandidatesOutcome>()
   const importError = parsedImport?.ok === false ? parsedImport.reason : null
+  // File content never populates the text area. A successful paste always
+  // has non-empty text, so only file matches use the dedicated choice step.
+  const fileChoices = parsedImport?.ok && importText === ''
   const [importWarnings, setImportWarnings] = useState<readonly ImportWarning[]>([])
   const [imported, setImported] = useState(false)
-  const clipboardRead = useRef(0)
+  const importRead = useRef(0)
+  const fileInput = useRef<HTMLInputElement>(null)
+  const [fileStatus, setFileStatus] = useState<SettingsKey>()
   // The advanced disclosure opens when the draft carries anything it owns: a
   // custom cwd, one of the three budgets, on-demand loading or OAuth. OAuth is
   // the one group inside it that is itself collapsed-but-enabled when set.
@@ -611,8 +621,9 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
   }
 
   function changeImportText(text: string): void {
-    // An older clipboard read must never overwrite typing or reopen a cancelled paste.
-    clipboardRead.current++
+    // Neither a file nor a clipboard read may overwrite later input or reopen a closed dialog.
+    importRead.current++
+    setFileStatus(undefined)
     setImportText(text)
     setParsedImport(undefined)
   }
@@ -639,6 +650,7 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
   }
 
   function parseImport(): void {
+    importRead.current++
     const outcome = parseMcpSnippetCandidates(importText)
     if (outcome.ok && outcome.candidates.length === 1 && !outcome.skipped && !outcome.candidates[0]!.project) {
       applyImport(outcome.candidates[0]!)
@@ -648,9 +660,34 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
   }
 
   async function importFromClipboard(): Promise<void> {
-    const id = ++clipboardRead.current
+    setFileStatus(undefined)
+    const id = ++importRead.current
     const text = await readClipboard()
-    if (text !== null && mounted.current && id === clipboardRead.current) changeImportText(text)
+    if (text !== null && mounted.current && id === importRead.current) changeImportText(text)
+  }
+
+  async function importFromFile(file: File): Promise<void> {
+    changeImportText('')
+    const id = importRead.current
+    if (file.size > IMPORT_LIMITS.fileBytes) {
+      setFileStatus('import.fileLimit')
+      return
+    }
+    setFileStatus('import.reading')
+    try {
+      const text = await file.text()
+      if (!mounted.current || id !== importRead.current) return
+      setFileStatus(undefined)
+      // Even a single match requires an explicit choice before replacing a draft.
+      const outcome = parseMcpConfigFile(text)
+      if (outcome.ok && outcome.candidates.length > IMPORT_LIMITS.totalItems) {
+        setFileStatus('importScan.error.tooMany')
+      } else {
+        setParsedImport(outcome)
+      }
+    } catch {
+      if (mounted.current && id === importRead.current) setFileStatus('import.readFailed')
+    }
   }
 
   useEffect(() => {
@@ -716,7 +753,7 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
           <span aria-hidden="true">←</span> {props.backLabel}
         </button>
         <h2 className={styles.editorTitle}>{t(props.mode === 'add' ? 'add.title' : 'edit.title')}</h2>
-        <p className={styles.editorSub}>{t('editor.subtitle')}</p>
+        <p className={styles.editorSub}>{t(props.mode === 'add' ? 'editor.addSubtitle' : 'editor.subtitle')}</p>
       </div>
 
       {!writable && <InlineNotice tone="warn">{t('state.readonly')}</InlineNotice>}
@@ -779,8 +816,17 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
         </div>
       )}
 
-      <div className={styles.editorSource}>
-        <span className={styles.fieldLabel}>{t('editor.startFrom')}</span>
+      <div className={styles.editorSource} role="group" aria-label={t('editor.startFrom')}>
+        {props.mode === 'add' && (
+          <button
+            type="button"
+            className={cx(styles.button, styles.buttonOutline)}
+            disabled={disabled}
+            onClick={() => props.onImportScan(dirty)}
+          >
+            {t('importScan.action')}
+          </button>
+        )}
         <button
           type="button"
           className={cx(styles.button, styles.buttonOutline)}
@@ -923,7 +969,7 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
               const keyInvalid = problem !== undefined
               const revealKey = envRevealKey(row, index)
               const ref = row.ref.trim() !== '' ? row.ref.trim() : row.key.trim()
-              const configured = ref !== '' && credentials[ref]?.configured === true
+              const configured = ref !== '' && ownValue(credentials, ref)?.configured === true
               return (
                 <div key={index} className={styles.keyValueRow}>
                   <input
@@ -1031,7 +1077,7 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
               const revealKey = headerRevealKey(row, index)
               const refProblem = problem === 'validation.refPattern' || problem === 'validation.refDuplicate'
               const nameProblemRow = problem !== undefined && !refProblem
-              const configured = row.ref.trim() !== '' && credentials[row.ref.trim()]?.configured === true
+              const configured = row.ref.trim() !== '' && ownValue(credentials, row.ref.trim())?.configured === true
               return (
                 <div key={index} className={styles.keyValueRow}>
                   <input
@@ -1264,7 +1310,15 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
         onClose={closeImport}
         closeLabel={t('action.cancel')}
         wide
-        actions={
+        actions={fileChoices ? (
+          <button
+            type="button"
+            className={cx(styles.button, styles.buttonOutline)}
+            onClick={() => changeImportText('')}
+          >
+            {t('import.backToPaste')}
+          </button>
+        ) : (
           <>
             <button
               type="button"
@@ -1283,11 +1337,39 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
               {t('import.parse')}
             </button>
           </>
-        }
+        )}
       >
         <div className={styles.field}>
-          <p className={styles.fieldHint}>{t('import.hint')}</p>
+          <p className={styles.fieldHint}>{t(fileChoices ? 'import.fileHint' : 'import.hint')}</p>
+          <div className={styles.editorSource}>
+            <input
+              ref={fileInput}
+              type="file"
+              hidden
+              accept=".json,.jsonc,.toml"
+              disabled={disabled}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0]
+                event.currentTarget.value = ''
+                if (file) void importFromFile(file)
+              }}
+            />
+            <button
+              type="button"
+              className={cx(styles.button, styles.buttonOutline)}
+              disabled={disabled}
+              onClick={() => fileInput.current?.click()}
+            >
+              {t('import.chooseFile')}
+            </button>
+            {fileStatus && (
+              <span role="status" className={fileStatus === 'import.reading' ? styles.fieldHint : styles.fieldProblem}>
+                {t(fileStatus)}
+              </span>
+            )}
+          </div>
           <textarea
+            hidden={fileChoices}
             aria-label={t('editor.importTextarea')}
             data-autofocus
             className={cx(styles.textarea, importError !== null && styles.inputInvalid)}
@@ -1313,6 +1395,7 @@ export function ServerEditor(props: ServerEditorProps): ReactNode {
                     <button
                       type="button"
                       className={cx(styles.button, styles.buttonOutline)}
+                      disabled={disabled}
                       onClick={() => applyImport(candidate)}
                     >
                       {t('editor.importUse', { name: candidate.name ?? t('add.ellipsis') })}

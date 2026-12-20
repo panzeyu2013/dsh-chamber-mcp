@@ -10,6 +10,7 @@ import {
   labelCheckbox,
   mountSection,
   openImport,
+  setValue,
   t,
   WS,
 } from '../support/section-kit.ts'
@@ -84,6 +85,53 @@ afterEach(() => {
 })
 
 describe('host-file import dialog and write flow', () => {
+  it('keeps an unfinished Add form intact across cancellation and a separate batch import', async () => {
+    const value = scan(read('codex', [item(ID(1), 'alpha', httpDef())]), emptyClaude())
+    const mounted = mountSection({ servers: [], overrides: {} }, {
+      scanServerImports: async () => ({ ok: true, value }),
+    })
+    await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    const field = mounted.host.querySelector<HTMLInputElement>('#mcp-scope-editor-name')!
+    setValue(field, 'unsaved')
+    await flush()
+    const trigger = buttonByText(mounted.host, t('importScan.action'))!
+    trigger.focus()
+    const first = await openImport(mounted, { settleMs: 5 })
+    buttonByText(first, t('action.cancel'))!.click()
+    await flush()
+    expect(document.activeElement).toBe(trigger)
+    expect(mounted.calls.writes).toEqual([])
+    const panel = await openImport(mounted, { settleMs: 5 })
+    buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
+    await flush(10)
+    buttonByText(panel, t('importScan.result.done'))!.click()
+    await flush()
+    expect(mounted.calls.writes).toEqual(['importServers'])
+    expect(mounted.host.contains(field)).toBe(true)
+    expect(field.value).toBe('unsaved')
+    expect(document.activeElement).toBe(trigger)
+  })
+
+  it('requires a fresh review when a different same-name project appears at the same count', async () => {
+    const view = (n: number) => scan(
+      read('codex', [item(ID(1), 'alpha', httpDef())]),
+      read('claude-code', [item(ID(n), 'alpha', httpDef(), { project: '/repo/' + n })]),
+    )
+    let n = 1
+    const mounted = mountSection({ servers: [], overrides: {} }, {
+      scanServerImports: async () => ({ ok: true, value: view(++n) }),
+    })
+    await flush()
+    const panel = await openImport(mounted, { settleMs: 5 })
+    buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
+    await flush(10)
+    expect(mounted.calls.writes).toEqual([])
+    expect(panel.textContent).toContain(t('importScan.stale'))
+    expect(panel.textContent).toContain(t('importScan.project', { project: '3' }))
+  })
+
   it('scans, previews sources/project groups/tags/blocked reasons, keeps risk inline, writes atomically and shows results', async () => {
     let scanCall = 0
     const first = previewScan()

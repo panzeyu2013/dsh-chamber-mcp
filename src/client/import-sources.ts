@@ -1,8 +1,9 @@
-/** Local clipboard adapters. Never walk unrelated tables in a full client config. */
+/** Browser-local adapters. Never walk unrelated tables in a full client config. */
 import { parse as parseToml } from 'smol-toml'
 import type { ImportCandidate, ImportCandidatesOutcome, ImportWarning } from './import.js'
 
 type Table = Record<string, unknown>
+type Source = 'codex' | 'claude' | 'json' | 'opencode'
 
 function table(value: unknown): value is Table {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -40,18 +41,32 @@ function remoteUrl(value: unknown): value is string {
 
 function candidateOf(
   name: string,
-  row: unknown,
-  source: 'codex' | 'claude',
+  raw: unknown,
+  source: Source,
   project?: string,
   disabled = false,
 ): ImportCandidate | undefined {
-  if (!table(row) || !literal(name)) return
+  if (!table(raw) || !literal(name)) return
+  let row = raw
   if (row.enabled !== undefined && typeof row.enabled !== 'boolean') return
   if (row.disabled !== undefined && typeof row.disabled !== 'boolean') return
   if (source === 'codex' && row.environment_id !== undefined && row.environment_id !== 'local') return
   const warnings: ImportWarning[] = OMITTED.filter((field) => Object.hasOwn(row, field))
     .map((field) => ({ code: 'dropped-field', field }))
+  if (source === 'opencode' && Object.hasOwn(row, 'environment')) {
+    warnings.push({ code: 'dropped-field', field: 'environment' })
+  }
   const base = { name, enabled: !disabled && row.enabled !== false && row.disabled !== true, env: [], headers: [], warnings }
+  if (source === 'opencode') {
+    // OpenCode already separates the executable and arguments. Preserve paths
+    // with spaces and reject ambiguous commands with a second argument list.
+    if (row.type === 'local' && Array.isArray(row.command) && row.args === undefined) {
+      const [command, ...args] = row.command
+      row = { ...row, type: 'stdio', command, args }
+    } else if (row.type === 'remote') {
+      row = { ...row, type: 'http' }
+    } else return
+  }
   if (row.command !== undefined) {
     if (row.type !== undefined && row.type !== 'stdio') return
     if (!commandPart(row.command) || row.url !== undefined) return
@@ -71,7 +86,7 @@ function candidateOf(
   return { name, project, server: { ...base, transport: 'streamable-http', url: row.url } }
 }
 
-function readTables(source: 'codex' | 'claude', servers: unknown, projects?: Table): ImportCandidatesOutcome {
+function readTables(source: Source, servers: unknown, projects?: Table): ImportCandidatesOutcome {
   const candidates: ImportCandidate[] = []
   let skipped = 0
   function add(entries: unknown, project?: string, disabled?: unknown): void {
@@ -108,4 +123,14 @@ export function readClaudeProjects(value: unknown): ImportCandidatesOutcome | un
   if (!table(value) || !table(value.projects)) return
   if (!Object.hasOwn(value, 'mcpServers') && (Object.hasOwn(value, 'servers') || Object.hasOwn(value, 'mcp'))) return
   return readTables('claude', value.mcpServers, value.projects)
+}
+
+/** Files use explicit MCP maps only. */
+export function readJsonConfig(value: unknown): ImportCandidatesOutcome {
+  const claude = readClaudeProjects(value)
+  if (claude) return claude
+  if (!table(value)) return { ok: false, reason: 'unsupported' }
+  if (value.mcpServers !== undefined) return readTables('json', value.mcpServers)
+  if (value.servers !== undefined) return readTables('json', value.servers)
+  return readTables('opencode', value.mcp)
 }

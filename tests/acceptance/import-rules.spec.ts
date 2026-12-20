@@ -3,6 +3,7 @@ import {
   IMPORT_LIMITS,
   boundImportDisplayName,
   boundImportDisplayProject,
+  containsImportTemplate,
   hasImportForbiddenText,
   importUtf8Bytes,
   isExactImportDefinition,
@@ -54,6 +55,27 @@ function validScan(): ImportScanView {
 }
 
 describe('shared import rules', () => {
+  it('distinguishes incomplete expressions from complete templates', () => {
+    expect(containsImportTemplate('}${')).toBe(false)
+    expect(containsImportTemplate('${'.repeat(10_000))).toBe(false)
+    expect(containsImportTemplate('${}')).toBe(true)
+  })
+
+  it('rejects repeated item IDs even when they arrive in different source panels', () => {
+    const view = validScan()
+    const source = view.sources[0]!
+    expect(isImportScanView({ ...view, sources: [source, { ...source, kind: 'claude-code' }] })).toBe(false)
+  })
+
+  it('blocks authentication in bridge arguments while allowing scoped public paths', () => {
+    const check = (arg: string) => validateImportDefinition({ transport: 'stdio', command: 'npx', args: [arg] })
+    for (const arg of ['--service-api-key', '--github-token', 'Authorization:Basic x', 'X-Api-Key:x',
+      '--url=https://me:pass@host/mcp', 'https://host/mcp?key=x', 'https://host/mcp#token']) {
+      expect(blocked(check(arg))).toEqual({ kind: 'credential' })
+    }
+    expect(check('https://host/@scope/mcp').ok).toBe(true)
+  })
+
   it('normalizes definition fields and optional cwd/args', () => {
     expect(validateImportDefinition({
       transport: 'stdio', command: '  node  ', args: ['a.js'], cwd: '   ',

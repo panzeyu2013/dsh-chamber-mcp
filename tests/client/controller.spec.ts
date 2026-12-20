@@ -759,15 +759,15 @@ describe('McpScopeController save pipeline (FE-4)', () => {
   })
 
 
-  it('never unsets a credential whose state is unknown after a refused document write', async () => {
+  it.each(['TOKEN', 'toString'])('protects an unknown credential %s after a refused write', async (ref) => {
     const { scope, creds, controller, stop } = makePipeline(doc([]))
     try {
       const gate = deferred<Record<string, CredentialInfo>>()
       creds.describeDeferred.push(gate)
       scope.refuseNext = true
       const pending = controller.addServer({
-        server: stdioServer('git', ['TOKEN']),
-        secrets: [{ ref: 'TOKEN', value: 'new-secret' }],
+        server: stdioServer('git', [ref]),
+        secrets: [{ ref, value: 'new-secret' }],
       })
       await flush()
       gate.resolve({}) // describe answered but has no view: unknown, not unset
@@ -778,8 +778,8 @@ describe('McpScopeController save pipeline (FE-4)', () => {
       // The freshly typed literal remains (the old value cannot be restored),
       // so cleanup must not delete it, and the UI must be told it stayed.
       expect(creds.unsetCalls).toEqual([])
-      expect(creds.values.get('TOKEN')).toBe('new-secret')
-      expect(outcome.keptSecretRefs).toEqual(['TOKEN'])
+      expect(creds.values.get(ref)).toBe('new-secret')
+      expect(outcome.keptSecretRefs).toEqual([ref])
     } finally {
       stop()
     }
@@ -1469,6 +1469,26 @@ describe('McpScopeController credential refresh (FE-6)', () => {
 })
 
 describe('late credential cleanup safety', () => {
+  it('keeps an existing credential when an unreferenced write lands after timeout', async () => {
+    const { creds, controller, stop } = makePipeline(doc([]), undefined, 'ready', { writeBudgetMs: 25 })
+    try {
+      const gate = deferred<void>()
+      creds.values.set('SHARED', 'old')
+      creds.setGates.set('SHARED', gate)
+      const outcome = await controller.addServer({
+        server: stdioServer('late', ['SHARED']),
+        secrets: [{ ref: 'SHARED', value: 'new' }],
+      })
+      expect(outcome).toEqual({ ok: false, reason: 'secret-write-failed', refs: ['SHARED'] })
+      gate.resolve(undefined)
+      await flush()
+      expect(creds.unsetCalls).toEqual([])
+      expect(creds.values.get('SHARED')).toBe('new')
+    } finally {
+      stop()
+    }
+  })
+
   it('keeps a late credential set that the current document still references', async () => {
     const initial = doc([stdioServer('keep', ['TOKEN'])])
     const { creds, controller, stop } = makePipeline(initial, undefined, 'ready', { writeBudgetMs: 25 })
@@ -1556,6 +1576,23 @@ function importSetup(initial: McpScopeDoc) {
   return { scope, controller }
 }
 describe('controller importServers', () => {
+  it.each(['readonly', 'disposed'])('skips a queued mutation when the form becomes %s', async (state) => {
+    const { scope, controller } = importSetup(baseDoc())
+    const stop = controller.start()
+    const result = controller.importServers({
+      servers: [{ id: hexId('a'), name: 'alpha', definition: { transport: 'stdio', command: 'node' } }],
+      workspaceIds: ['ws1'],
+    })
+    if (state === 'disposed') stop()
+    else {
+      scope.writable = false
+      scope.applyExternal(baseDoc())
+    }
+    expect(await result).toEqual({ ok: false, reason: 'save-failed' })
+    expect(scope.mutateCalls).toEqual([])
+    stop()
+  })
+
   it('writes new rows, enables all fresh workspaces, clears imported disabled keys, and maps per-item results', async () => {
     const { scope, controller } = importSetup(baseDoc())
     const input = [

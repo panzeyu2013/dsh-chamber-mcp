@@ -33,6 +33,7 @@ import type {
   McpOAuthConfig,
   StreamableHttpConfig,
 } from '@deepseek-ai/dsh-mcp-client'
+import { BUDGET_EXPIRED, withBudget } from './budget.js'
 import { deriveCredentialKey } from './host-config.js'
 import { PLUGIN_CREDENTIAL_KEY_PATTERN } from './shared/defaults.js'
 import { lastDefinitionOf } from './status.js'
@@ -129,31 +130,6 @@ export function effectiveCredentialKey(def: OAuthServerDefinition): CredentialKe
 
 /** Cap of an attempt id on the wire (upstream ids are opaque UUIDs). */
 const ATTEMPT_ID_MAX = 64
-
-/** Sentinel of {@link withOAuthBudget} when a seam misses its budget. */
-const BUDGET_EXPIRED = Symbol('mcp-scope.oauth-budget-expired')
-
-/**
- * Await one seam or its budget, whichever settles first (timer unref'd). The
- * loser keeps running: callers must fold an expired seam into a fixed failure
- * and never write a late result into a record.
- */
-function withOAuthBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | typeof BUDGET_EXPIRED> {
-  if (!Number.isFinite(budgetMs) || budgetMs <= 0) return work
-  return new Promise<T | typeof BUDGET_EXPIRED>((resolve, reject) => {
-    const timer = setTimeout(() => resolve(BUDGET_EXPIRED), budgetMs)
-    timer.unref?.()
-    work.then(
-      (value) => { clearTimeout(timer); resolve(value) },
-      (error: unknown) => { clearTimeout(timer); reject(error) },
-    )
-  })
-}
-
-/** Attach a no-op handler to an abandoned seam promise. */
-function containSeam(work: Promise<unknown>): void {
-  void work.then(() => undefined, () => undefined)
-}
 
 /** Longest authorization URL published on the wire (a sanity bound, not a policy). */
 const AUTHORIZATION_URL_MAX = 4096
@@ -516,39 +492,21 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
     const budget = deps.budget?.(serverName, 'ownerDispose')
     const disposal = (async (): Promise<OAuthOwnerDisposal> => {
       let outcome: OAuthOwnerDisposal
-      if (budget === undefined) {
-        try {
-          const result = await pending
-          outcome = { result, quiescence: Promise.resolve(closeConfirmed(result)) }
-        } catch (error) {
-          outcome = {
-            result: { closeConfirmed: false, cleanupError: sanitizeLogText(error) },
-            quiescence: Promise.resolve(false),
-          }
-        }
-      } else {
-        let settled: McpCloseResult | typeof BUDGET_EXPIRED
-        try {
-          settled = await withOAuthBudget(pending, budget)
-        } catch (error) {
-          outcome = {
-            result: { closeConfirmed: false, cleanupError: sanitizeLogText(error) },
-            quiescence: Promise.resolve(false),
-          }
-          warnUnconfirmed(serverName, outcome.result)
-          rememberUnconfirmed(serverName, outcome.quiescence)
-          return outcome
-        }
-        if (settled === BUDGET_EXPIRED) {
-          containSeam(pending)
+      try {
+        const result = await withBudget(pending, budget)
+        if (result === BUDGET_EXPIRED) {
+          // Only the original disposal can confirm that this owner is gone.
           outcome = {
             result: { closeConfirmed: false },
-            // The REAL quiescence of the abandoned seam: resolves true only when
-            // the still-running dispose finally confirms (never a synthetic false).
             quiescence: pending.then(closeConfirmed, (): boolean => false),
           }
         } else {
-          outcome = { result: settled, quiescence: Promise.resolve(closeConfirmed(settled)) }
+          outcome = { result, quiescence: Promise.resolve(closeConfirmed(result)) }
+        }
+      } catch (error) {
+        outcome = {
+          result: { closeConfirmed: false, cleanupError: sanitizeLogText(error) },
+          quiescence: Promise.resolve(false),
         }
       }
       warnUnconfirmed(serverName, outcome.result)
@@ -558,14 +516,10 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
       return outcome
     })()
     disposals.set(serverName, disposal)
-    void disposal.then(
-      () => {
-        if (disposals.get(serverName) === disposal) disposals.delete(serverName)
-      },
-      () => {
-        if (disposals.get(serverName) === disposal) disposals.delete(serverName)
-      },
-    )
+    const forget = () => {
+      if (disposals.get(serverName) === disposal) disposals.delete(serverName)
+    }
+    void disposal.then(forget, forget)
     return disposal
   }
 
@@ -710,15 +664,9 @@ export function createOAuthRegistry(deps: OAuthRegistryDeps): OAuthRegistry {
         try {
           const recordPending = deps.credentials.deleteRecord(key)
           const budget = deps.budget?.(serverName, 'deleteRecord')
-          if (budget === undefined) {
-            await recordPending
-          } else {
-            const outcome = await withOAuthBudget(recordPending, budget)
-            if (outcome === BUDGET_EXPIRED) {
-              containSeam(recordPending)
-              logger.error('mcp-scope(' + serverName + '): the OAuth grant deletion exceeded its budget during sign-out')
-              throw new OAuthActionError('oauth-failed')
-            }
+          if (await withBudget(recordPending, budget) === BUDGET_EXPIRED) {
+            logger.error('mcp-scope(' + serverName + '): the OAuth grant deletion exceeded its budget during sign-out')
+            throw new OAuthActionError('oauth-failed')
           }
         } catch (error) {
           logger.error('mcp-scope(' + serverName + '): the OAuth grant could not be deleted during sign-out')

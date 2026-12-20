@@ -44,11 +44,11 @@ export const IMPORT_LIMITS = Object.freeze({
 })
 
 /** Fixed id shape minted by the host importer. */
-export const IMPORT_ID_PATTERN = /^imp_[0-9a-f]{32}$/
+const IMPORT_ID_PATTERN = /^imp_[0-9a-f]{32}$/
 /** Fixed digest shape (HMAC-SHA256 hex). */
-export const IMPORT_DIGEST_PATTERN = /^[0-9a-f]{64}$/
+const IMPORT_DIGEST_PATTERN = /^[0-9a-f]{64}$/
 /** Shared safe-character predicate for the bounded environment-id detail. */
-export const IMPORT_ENVIRONMENT_DETAIL_PATTERN = /^[A-Za-z0-9._:@-]{1,64}$/
+const IMPORT_ENVIRONMENT_DETAIL_PATTERN = /^[A-Za-z0-9._:@-]{1,64}$/
 
 export function isSafeImportEnvironmentDetail(value: string): boolean {
   return IMPORT_ENVIRONMENT_DETAIL_PATTERN.test(value)
@@ -84,16 +84,25 @@ export function hasImportForbiddenText(value: string): boolean {
 
 /** True when the string contains any `${...}` template expression. */
 export function containsImportTemplate(value: string): boolean {
-  return /\$\{[^}]*\}/.test(value)
+  const start = value.indexOf('${')
+  return start >= 0 && value.indexOf('}', start + 2) >= 0
 }
 
-const INLINE_FLAG = /(?:^|\s)--?(?:api[-_]?key|(?:(?:access|auth)[-_]?)?token|password|(?:client[-_]?)?secret)(?:[=\s]|$)/i
-const INLINE_AUTH = /(?:^|\s)(?:authorization:|bearer)\s/i
+const INLINE_FLAG = /(?:^|\s)--?(?:[\w-]+[-_])?(?:api[-_]?key|(?:(?:access|auth)[-_]?)?token|password|(?:client[-_]?)?secret)(?:[=\s]|$)/i
+const INLINE_AUTH = /(?:^|[\s=])(?:(?:proxy-)?authorization:|x-api-key:|bearer\s)/i
 const INLINE_KEY_VALUE = /(?:^|\s)[\w-]*(?:token|password|secret|api[-_]?key)=/i
+// Stdio bridges can also take an endpoint as an argument or --url=... value.
+const INLINE_URL = /(?:^|[\s=])https?:\/\/(\S+)/gi
 
 /** True when text looks like an inline credential flag/header/value pair. */
-export function hasImportInlineCredential(value: string): boolean {
-  return INLINE_FLAG.test(value) || INLINE_AUTH.test(value) || INLINE_KEY_VALUE.test(value)
+function hasImportInlineCredential(value: string): boolean {
+  if (INLINE_FLAG.test(value) || INLINE_AUTH.test(value) || INLINE_KEY_VALUE.test(value)) return true
+  if (value.includes('://')) {
+    for (const match of value.matchAll(INLINE_URL)) {
+      if (/^[^/]*@|[?#]/.test(match[1]!)) return true
+    }
+  }
+  return false
 }
 
 /**
@@ -450,31 +459,27 @@ function isImportItemView(raw: unknown): raw is ImportItemView {
   return importUtf8Bytes(JSON.stringify(raw)) <= IMPORT_LIMITS.itemBytes
 }
 
-function validImportSource(raw: unknown, expectedKind: ImportSourceKind): { ok: true; items: number } | { ok: false } {
-  if (!isRecord(raw)) return { ok: false }
-  if (raw.kind !== expectedKind) return { ok: false }
-  if (!isBoundedDisplay(raw.path, IMPORT_LIMITS.pathBytes)) return { ok: false }
+function validImportSource(raw: unknown, expectedKind: ImportSourceKind, ids: Set<string>): boolean {
+  if (!isRecord(raw) || raw.kind !== expectedKind || !isBoundedDisplay(raw.path, IMPORT_LIMITS.pathBytes)) return false
   if (raw.state === 'missing') {
     return Object.keys(raw).every(key => key === 'kind' || key === 'path' || key === 'state')
-      ? { ok: true, items: 0 }
-      : { ok: false }
   }
   if (raw.state === 'unreadable') {
     return Object.keys(raw).every(key => key === 'kind' || key === 'path' || key === 'state' || key === 'reason')
       && (raw.reason === 'access' || raw.reason === 'syntax' || raw.reason === 'limit')
-      ? { ok: true, items: 0 }
-      : { ok: false }
   }
   if (raw.state !== 'read' || !Array.isArray(raw.servers) || raw.servers.length > IMPORT_LIMITS.itemsPerSource) {
-    return { ok: false }
+    return false
   }
   if (!Object.keys(raw).every(key => key === 'kind' || key === 'path' || key === 'state' || key === 'servers')) {
-    return { ok: false }
+    return false
   }
   for (const item of raw.servers) {
-    if (!isImportItemView(item)) return { ok: false }
+    // A pick identifies exactly one definition across BOTH sources.
+    if (!isImportItemView(item) || ids.has(item.id)) return false
+    ids.add(item.id)
   }
-  return { ok: true, items: raw.servers.length }
+  return true
 }
 
 /** Strict runtime DTO validation for a scan response. */
@@ -483,11 +488,9 @@ export function isImportScanView(raw: unknown): raw is ImportScanView {
   if (Object.keys(raw).some(key => key !== 'v' && key !== 'workspaceIds' && key !== 'sources')) return false
   if (!validateWorkspaceIds(raw.workspaceIds).ok) return false
   if (!Array.isArray(raw.sources) || raw.sources.length !== 2) return false
-  const first = validImportSource(raw.sources[0], 'codex')
-  if (!first.ok) return false
-  const second = validImportSource(raw.sources[1], 'claude-code')
-  if (!second.ok) return false
-  if (first.items + second.items > IMPORT_LIMITS.totalItems) return false
+  const ids = new Set<string>()
+  if (!validImportSource(raw.sources[0], 'codex', ids) || !validImportSource(raw.sources[1], 'claude-code', ids)) return false
+  if (ids.size > IMPORT_LIMITS.totalItems) return false
   return importUtf8Bytes(JSON.stringify(raw)) <= IMPORT_LIMITS.responseBytes
 }
 

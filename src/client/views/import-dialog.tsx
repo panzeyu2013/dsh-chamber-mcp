@@ -7,7 +7,8 @@ import {
   importGroupsOf,
   importItemsOf,
   isImportable,
-  riskCommandsOf,
+  isStdioImport,
+  pickedImportItems,
   sameNameItemIds,
   skipKey,
   sourceLabelKey,
@@ -16,7 +17,7 @@ import {
   workspaceCountOf,
 } from '../import-flow.js'
 import type { ImportDialogState } from '../import-flow.js'
-import type { ImportSourceView } from '../../shared/wire.js'
+import type { ImportDefinitionView, ImportSourceView } from '../../shared/wire.js'
 
 export interface ImportDialogProps {
   t: SectionT
@@ -24,13 +25,36 @@ export interface ImportDialogProps {
   writable: boolean
   onClose(): void
   onScanAgain(): void
-  onRetryScan(): void
   onTogglePick(id: string): void
   onEnterRisk(): void
   onRiskCancel(): void
   onRiskAck(next: boolean): void
   onConfirmImport(): void
   onDone(): void
+}
+
+type Command = Extract<ImportDefinitionView, { transport: 'stdio' }>
+
+function commandDetails(t: SectionT, command: Command): ReactNode {
+  return (
+    <>
+      <div>
+        <code className={styles.configValue}>{command.command}</code>
+        {command.args?.map((arg, index) => (
+          <span key={index}>
+            {' '}
+            <code className={styles.configValue}>{arg}</code>
+          </span>
+        ))}
+      </div>
+      {command.cwd !== undefined && (
+        <div>
+          <span className={styles.hint}>{t('importScan.riskCwdLabel')}: </span>
+          <code className={styles.configValue}>{command.cwd}</code>
+        </div>
+      )}
+    </>
+  )
 }
 
 function sourceView(
@@ -87,12 +111,15 @@ function sourceView(
                   const itemId = idPrefix + '-item-' + source.kind + '-' + groupIndex + '-' + index
                   const blocked = item.blocked
                   const importable = isImportable(item)
+                  const definition = importable ? item.definition : undefined
                   const checked = state.picks.has(item.id)
                   const tags: ReactNode[] = []
                   const described: string[] = []
                   const reasonId = itemId + '-reason'
                   const disabledId = itemId + '-disabled'
                   const sameId = itemId + '-same'
+                  const targetId = itemId + '-target'
+                  if (definition !== undefined) described.push(targetId)
                   const duplicateName = blocked === undefined && sameName.has(item.id)
                   if (blocked !== undefined) {
                     tags.push(<span key="blocked" className={styles.tag}>{t('importScan.tag.blocked')}</span>)
@@ -131,8 +158,20 @@ function sourceView(
                           <label htmlFor={itemId} className={styles.importRowName}>
                             {item.name}
                           </label>
+                          {definition && (
+                            <span className={styles.tag}>
+                              {t(definition.transport === 'stdio' ? 'transport.stdio' : 'transport.http')}
+                            </span>
+                          )}
                           {tags.length > 0 && <span className={styles.importTags}>{tags}</span>}
                         </div>
+                        {definition && (
+                          <div id={targetId} className={styles.importCommand}>
+                            {definition.transport === 'stdio'
+                              ? commandDetails(t, definition)
+                              : <code className={styles.configValue}>{definition.url}</code>}
+                          </div>
+                        )}
                         {blocked !== undefined && (
                           <div id={reasonId} className={styles.fieldProblem} tabIndex={0}>
                             {(() => {
@@ -251,7 +290,8 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
     body = (
       <div className={styles.importBody}>
         <InlineNotice tone="error">{t(state.messageKey)}</InlineNotice>
-        {state.stale === true && <InlineNotice tone="warn">{t('importScan.stale')}</InlineNotice>}
+        <p className={styles.hint}>{t('importScan.localHint')}</p>
+        {state.stale && <InlineNotice tone="warn">{t('importScan.stale')}</InlineNotice>}
       </div>
     )
     actions = (
@@ -264,7 +304,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
           type="button"
           className={cx(styles.button, styles.buttonPrimary)}
           disabled={!props.writable}
-          onClick={props.onRetryScan}
+          onClick={props.onScanAgain}
         >
           {t('action.retry')}
         </button>
@@ -336,7 +376,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
       </>
     )
   } else {
-    const commands = riskCommandsOf(state.sources, state.picks)
+    const commands = pickedImportItems(state.sources, state.picks).filter(isStdioImport)
     if (state.risk.phase === 'confirming') {
       const riskTitleId = idPrefix + '-risk-title'
       const riskBodyId = idPrefix + '-risk-body'
@@ -350,21 +390,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
             {commands.map((command) => (
               <li key={command.id} className={styles.importCommand}>
                 <span className={styles.hint}>{command.name}</span>
-                <div>
-                  <code className={styles.configValue}>{command.command}</code>
-                  {command.args.map((arg, index) => (
-                    <span key={index}>
-                      {' '}
-                      <code className={styles.configValue}>{arg}</code>
-                    </span>
-                  ))}
-                </div>
-                {command.cwd !== undefined && (
-                  <div>
-                    <span className={styles.hint}>{t('importScan.riskCwdLabel')}: </span>
-                    <code className={styles.configValue}>{command.cwd}</code>
-                  </div>
-                )}
+                {commandDetails(t, command.definition)}
               </li>
             ))}
           </ul>
@@ -399,6 +425,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
         </>
       )
     } else {
+      const workspaceCount = workspaceCountOf(state.workspaceIds)
       const sameName = sameNameItemIds(state.sources)
       const items = importItemsOf(state.sources)
       const noneImportable = items.every((item) => !isImportable(item))
@@ -406,8 +433,8 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
         <div className={styles.importBody}>
           <p className={styles.hint}>{t('importScan.intro')}</p>
           <p className={styles.hint}>
-            {workspaceCountOf(state.workspaceIds) > 0
-              ? t('importScan.enableAllHint', { count: workspaceCountOf(state.workspaceIds) })
+            {workspaceCount > 0
+              ? t('importScan.enableAllHint', { count: workspaceCount })
               : t('importScan.enableNoneHint')}
           </p>
           {state.stale && <InlineNotice tone="warn">{t('importScan.stale')}</InlineNotice>}
@@ -418,7 +445,11 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
               {t('importScan.importing')}
             </p>
           )}
-          {noneImportable && <div className={styles.hint}>{t('importScan.noImportable')}</div>}
+          {noneImportable && (
+            <div className={styles.hint}>
+              {t('importScan.noImportable')} {t('importScan.localHint')}
+            </div>
+          )}
           {state.sources.map((source) =>
             sourceView(
               t,

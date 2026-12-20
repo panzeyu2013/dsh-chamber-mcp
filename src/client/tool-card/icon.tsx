@@ -107,7 +107,7 @@ export function McpChevronIcon({ size = 14 }: { size?: number }) {
  * exactly as the shipped tool rows do — it is a status mark, not text
  * furniture.
  */
-export function McpStateDot({ state }: { state: 'error' | 'warning' }) {
+function McpStateDot({ state }: { state: 'error' | 'warning' }) {
   return <span className={styles.toolDot} data-state={state} aria-hidden="true" />
 }
 

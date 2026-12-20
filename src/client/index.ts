@@ -1,20 +1,6 @@
 /**
- * Browser half of @dsh-chamber/mcp: registers the `mcp-scope` settings section
- * and its navigation icon (locale + section + `settings.section.icon`
- * registrations + controller wiring).
- *
- * Required cordis services (fiber inject): slots, locale, remote
- * (settings/credentials wire events + the credentials namespace), the
- * settings scope binder, and the workspaces list feed used by the section.
- *
- * FE-3 note on the inject list: rows are activation/prefetch edges for the
- * services this plugin actually CALLS. `ctx.remote.credentials.*` is called
- * (wrapped below), so `remote.credentials` is listed like official plugins
- * do. `connection` is NOT listed: grep of src/client shows no runtime access
- * to `ctx.connection` anywhere (only comments named it), and the
- * settings/credentials transport needs no handle from us — official
- * settings-general keeps `connection` because it consumes it, which we do
- * not.
+ * Browser entry for MCP settings, transcript tool cards and the derived
+ * registered-tools notice. Only type imports may reference dsh packages.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -57,23 +43,11 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   }
 }
 
-/**
- * 0.2.2-line Remote wire facts (measured on the rc.1 anchor, re-verified against
- * rc.3 by the live smoke and jsdom flows). The installed dev tree does not ship the generated
- * `dsh-api-gateway`/`dsh-api-settings-controller` type packages, so
- * `ctx.remote` collapses to `any` here; the shapes below come from the
- * anchor install's `dsh-api-settings-controller/lib/typert.remote-client.d.ts`
- * and `dsh-api-remotes/lib/types/remote-events.d.ts` (authoritative runtime).
- */
+/** The dev tree omits the generated gateway types. Model only the calls we use. */
 interface McpRemoteWire {
   $on(event: 'settings/document-updated', listener: (ns: string, revision: number) => void): () => void
   $on(event: 'credentials/reference-updated', listener: (ref: string) => void): () => void
-  /**
-   * Forwarded credentials event (alpha.2, mode emit): a stored credential
-   * RECORD changed. The OAuth grant commit lands here, which is what makes the
-   * authorization pill flip without a fast poll; the store filters the
-   * mcp-client/ namespace and refreshes silently.
-   */
+  /** OAuth grant changes trigger a silent refresh. */
   $on(event: 'credentials/record-updated', listener: (key: string) => void): () => void
   credentials: {
     describe(refs: string[]): Promise<RemoteResultLike<Record<string, CredentialInfoView>>>
@@ -82,11 +56,7 @@ interface McpRemoteWire {
   }
 }
 
-// Type-only re-exports: the entry is the one exported browser subpath
-// (`@dsh-chamber/mcp/client`), so only the types a typed consumer actually names
-// are re-exported. The consumer-types gate (scripts/verify-package.mjs) is
-// authoritative: it pins exactly the five types below, and every other
-// component/controller type the browser half defines is internal.
+// Public client types checked by the package consumer test.
 export type { McpScopeFace, McpStoreSnapshot, SaveOutcome } from './controller.js'
 export type { McpScopeSectionProps } from './section.js'
 export type { AddDraft } from './draft.js'
@@ -99,7 +69,7 @@ async function unwrap<T>(result: RemoteResultLike<T>): Promise<T> {
   throw error
 }
 
-/** Adapter from the 0.2.2-generation `remote.credentials` namespace to the gateway. */
+/** Adapter from `remote.credentials` to the gateway. */
 function remoteCredentials(wire: McpRemoteWire): CredentialsGateway {
   return {
     async describe(refs) {
@@ -114,33 +84,12 @@ function remoteCredentials(wire: McpRemoteWire): CredentialsGateway {
   }
 }
 
-/**
- * Required services (cordis fiber inject names). `remote.credentials` is the
- * dotted service this plugin actually calls; see the FE-3 note at the top.
- * `sessions` is the transcript lane's data source (the staged session's event
- * window), and `slots` carries the settings section, its nav icon and the
- * keyed tool rows.
- */
 export const inject = ['slots', 'locale', 'remote', 'remote.credentials', 'configForms', 'workspaces', 'sessions']
 
-/**
- * Apply the browser half. The context type is cordis `Context` — the client
- * context of the supported generation (the 0.1.2-era `dsh-client-runtime`
- * `ClientContext` is off the upstream release train). `effect` is declared on
- * cordis's own `Context`, and the cross-package augmentations this plugin
- * calls (`ctx.slots`/`ctx.locale`/`ctx.configForms`/`ctx.remote`/
- * `ctx.workspaces`) merge through this module's type-only imports, so no
- * local structural patch is needed.
- */
 export function apply(ctx: Context): void {
   const logger = (ctx as unknown as { logger?: LoggerLike }).logger
-  // (0) stylesheet: one <style data-plugin-css> tag appended to the document
-  // (the official bundles' own convention — the built client may require
-  // nothing but react, so the sheet ships as a string). Fiber-owned, so an
-  // unload removes the tag it created.
   ctx.effect(() => mountStyles(), 'mcp-scope: styles')
 
-  // (a) dictionaries — one registration, both built-in locales.
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'mcp-scope: dictionaries')
 
   const t = ctx.locale.bind(NS)
@@ -168,21 +117,11 @@ export function apply(ctx: Context): void {
     }
   }
 
-  // (b/c) controller over the entry's own Config form + the credentials wire.
-  // 0.1.7 derives settings forms from each Loader entry's Config, so the
-  // document is addressed by the profile entry id — `mcp-scope` in
-  // cordis.patch.yml, the same id the legacy `settings.yaml` section imports
-  // into. The credentials domain is reached through `ctx.remote.credentials`
-  // in this generation (there is no `connection.api`).
+  // The form uses the Loader entry ID shared by the patch and legacy settings import.
   const scope = ctx.configForms.get<McpScopeDoc>(MCP_SCOPE_NAMESPACE)
   const remote = ctx.remote as unknown as McpRemoteWire
   const controller = new McpScopeController(scope, remoteCredentials(remote))
-  // (a2) conversation-lane notice: "MCP tools registered" (optional seat — a
-  // deployment without the conversation service simply never renders it). The
-  // row is DERIVED from the session's own events — the request tool array and
-  // the rendered system prompt — so neither half writes a private session event
-  // (see `src/client/injection.ts`); the settings document supplies the server
-  // identity each public name belongs to.
+  // Derive the notice from the session's own events without writing new records.
   registerInjectionRow(ctx as unknown as InjectionRegistrationHost, {
     servers: () => controller.store.getSnapshot().doc.servers,
     onError: (error) => {
@@ -218,11 +157,7 @@ export function apply(ctx: Context): void {
   ctx.effect(
     () => {
       const disposers: (() => void)[] = [controller.start()]
-      // Forwarded-host-event freshness (0.1.7 allowlist): the settings client
-      // already reloads the SAME mirror our ConfigForm reads on
-      // `settings/document-updated`, and the controller subscribes to that
-      // form — so only the credential badges / runtime knowledge this plugin
-      // owns needs an extra pull here.
+      // ConfigForm already reloads its mirror. Refresh only our own runtime and credential views.
       disposers.push(
         remote.$on('settings/document-updated', (ns: string) => {
           if (ns !== MCP_SCOPE_NAMESPACE) return
@@ -254,7 +189,7 @@ export function apply(ctx: Context): void {
     'mcp-scope: controller wiring',
   )
 
-  // (b) settings.section registration through the declaration inject seam.
+  // Register the section when the renderer declares its slot.
   // The runtime store joins the same inject face: the section receives a
   // `useRuntime` hook seat plus the action callbacks.
   //
@@ -297,15 +232,7 @@ export function apply(ctx: Context): void {
     })
   })
 
-  // (b1) settings.section.icon: the official seat for a section's navigation
-  // mark. The shell renders every nav row through
-  // `renderSlot('settings.section.icon', { size, active }, { only: row.id,
-  // fallback: navIcon(row.id) })`, so a contribution whose id equals our
-  // section id is the supported way to own the mark. The retired DOM patch
-  // was a measured no-op on the real shell (its row is
-  // `button > span.navIcon > svg` + `span.navLabel`, while the patch required a
-  // first-child svg) — this seat is what actually paints the plug. The glyph
-  // inherits the row's currentColor, so `active` needs no handling.
+  // The shell resolves each sidebar icon by section ID.
   contain('the settings sidebar icon', () => {
     ctx.slots.inject('settings.section.icon', () => {
       let dispose: (() => void) | undefined
@@ -319,7 +246,7 @@ export function apply(ctx: Context): void {
     })
   })
 
-  // (d) transcript lane: one keyed tool view per MCP tool the model was
+  // Register one keyed tool view per MCP tool the model was
   // actually offered. The name set is discovered from the staged session's own
   // event window (`request/header` carries the model-facing tool array), so
   // this lane needs NO host API — and a composition without the sessions

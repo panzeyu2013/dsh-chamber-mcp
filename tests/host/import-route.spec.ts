@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
-import { Context } from '@deepseek-ai/cordis'
+import { fakeManager, mountRoutes, type RegisteredRoute } from '../support/route-kit.js'
 import type { ManagerHandle } from '../../src/manager.js'
 import {
   createHostEnvironmentReader,
@@ -9,70 +9,20 @@ import {
   type HostImportOutcome,
   type HostImporter,
 } from '../../src/import-host.js'
-import { registerMcpScopeRoutes, MCP_SCOPE_IMPORTS_PATH, type McpScopeRouteOptions } from '../../src/routes.js'
+import { MCP_SCOPE_IMPORTS_PATH, type McpScopeRouteOptions } from '../../src/routes.js'
 import { IMPORT_LIMITS, importUtf8Bytes, isImportScanView } from '../../src/shared/import-rules.js'
 import { MCP_SCOPE_STATUS_PATH, type ImportItemView, type ImportScanView } from '../../src/shared/wire.js'
-import { CLAUDE_PATH, CODEX_PATH, createImportWorld, type ImportWorldOptions } from './import-fixture.ts'
+import { CLAUDE_PATH, CODEX_PATH, createImportWorld, type ImportWorldOptions } from '../support/import-fixture.js'
 import { makeLogger, type CapturingLogger } from '../support/fixture-kit.ts'
 import { bootManager, waitFor } from '../support/manager-kit.ts'
 import { resetCleanupLatchesForTests, seedAbsentRowCleanupForTests } from '../../src/manager.js'
 
-interface RegisteredRoute {
-  path: string
-  methods: readonly string[]
-  requestBody: string
-  fetch: (request: Request) => Promise<Response>
+async function mount(routeOptions: McpScopeRouteOptions = {}, logger: CapturingLogger = makeLogger()) {
+  return (await mountRoutes(fakeManager(), { routeOptions, logger })).routes
 }
 
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20))
-
-function fakeManager(): ManagerHandle {
-  return {
-    reconcile: () => {},
-    dispose: async () => {},
-    runtimeStatus: () => ({ v: 1, at: 0, servers: [] }),
-    toolList: () => undefined,
-    connect: async () => ({ name: 'x', phase: 'stopped' }),
-    disconnect: async () => ({ name: 'x', phase: 'stopped' }),
-    restart: async () => ({ name: 'x', phase: 'stopped' }),
-    test: async () => ({ ok: true, toolCount: 0 }),
-    waitForChange: async () => {},
-    authorize: async () => ({ name: 'x', phase: 'stopped' }),
-    cancelAuthorization: async () => ({ name: 'x', phase: 'stopped' }),
-    signOut: async () => ({ name: 'x', phase: 'stopped' }),
-    runAction: async () => ({ name: 'x', phase: 'stopped' }),
-  } as unknown as ManagerHandle
-}
-
-async function mountWith(
-  manager: ManagerHandle,
-  options: McpScopeRouteOptions = {},
-  logger: CapturingLogger = makeLogger(),
-): Promise<Map<string, RegisteredRoute>> {
-  const routes = new Map<string, RegisteredRoute>()
-  const ctx = new Context()
-  ctx.provide('connection', {
-    fetch: {
-      register: (route: RegisteredRoute) => {
-        routes.set(route.path, route)
-        return async () => {
-          routes.delete(route.path)
-        }
-      },
-    },
-  } as never)
-  registerMcpScopeRoutes(ctx, manager, logger, options)
-  await flush()
-  return routes
-}
-
-const mount = (
-  options: McpScopeRouteOptions = {},
-  logger: CapturingLogger = makeLogger(),
-): Promise<Map<string, RegisteredRoute>> => mountWith(fakeManager(), options, logger)
-
-async function mountRoute(manager: ManagerHandle, options: McpScopeRouteOptions): Promise<RegisteredRoute> {
-  const routes = await mountWith(manager, options)
+async function mountRoute(manager: ManagerHandle, routeOptions: McpScopeRouteOptions): Promise<RegisteredRoute> {
+  const { routes } = await mountRoutes(manager, { routeOptions })
   const route = routes.get(MCP_SCOPE_IMPORTS_PATH)
   if (route === undefined) throw new Error('import route was not registered')
   return route
@@ -385,6 +335,7 @@ describe('host import apply/route precheck integration', () => {
     expect(createHostEnvironmentReader(() => ({ getFrom: () => undefined }), () => 'from-fallback')('CLAUDE_CONFIG_DIR')).toBeUndefined()
     // A malformed service without getFrom is not a fallback: no value is read.
     expect(createHostEnvironmentReader(() => ({}), () => 'from-fallback')('CODEX_HOME')).toBeUndefined()
+    expect(createHostEnvironmentReader(() => ({ get getFrom() { throw new Error('denied') } }), () => 'from-fallback')('CODEX_HOME')).toBe('from-fallback')
     expect(createHostEnvironmentReader(() => ({ getFrom: () => { throw new Error('denied') } }), () => 'from-fallback')('X')).toBe('from-fallback')
     expect(createHostEnvironmentReader(() => { throw new Error('absent') }, () => 'from-fallback')('X')).toBe('from-fallback')
     expect(createHostEnvironmentReader(() => undefined, () => 'from-fallback')('X')).toBe('from-fallback')
@@ -634,6 +585,22 @@ describe('host import scanner: Codex mapping and blocked table', () => {
 })
 
 describe('host import scanner: Claude mapping and blocked table', () => {
+  it('isolates very large argument lists and embedded secrets without losing other servers', async () => {
+    const { view } = await scanWorld({ files: {
+      [CODEX_PATH]: tomlEntry('ok', ['command = "node"']),
+      [CLAUDE_PATH]: JSON.stringify({ mcpServers: {
+        huge: { command: 'node', args: Array(200_000).fill('a') },
+        proxy: { command: 'mcp-remote', args: ['https://host/mcp?key=CANARY_PROXY'] },
+        token: { command: 'node', args: ['--github-token', 'CANARY_TOKEN'] },
+        clean: { command: 'node', args: ['serve.js'] },
+      } }),
+    } })
+    expect(itemNamed(view, 'huge').blocked).toEqual({ kind: 'limit', detail: 'args' })
+    for (const name of ['proxy', 'token']) expect(itemNamed(view, name).blocked).toEqual({ kind: 'credential' })
+    expect(JSON.stringify(view)).not.toContain('CANARY')
+    for (const name of ['ok', 'clean']) expect(itemNamed(view, name).definition).toMatchObject({ command: 'node' })
+  })
+
   const config = {
     mcpServers: {
       user: { type: 'stdio', command: 'node', args: ['a.js'], cwd: '/ignored', enabled: false, disabled: true },

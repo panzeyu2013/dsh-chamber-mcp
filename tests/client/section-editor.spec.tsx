@@ -10,6 +10,7 @@ import type { ServerSaveInput } from '../../src/client/controller.ts'
 import { deriveCredentialKeyFromName } from '../../src/client/credential-key.ts'
 import type { ServerDef } from '../../src/shared/model.ts'
 import { cleanupSections } from '../support/section-harness.tsx'
+import { deferred } from '../support/wait.ts'
 import {
   buttonByText,
   buttonsOf,
@@ -40,6 +41,79 @@ const oauthHttp = (serverName: string, credentialKey?: string): ServerDef => ({
 })
 
 describe('editor', () => {
+  async function openFilePicker() {
+    const mounted = mountSection({ servers: [], overrides: {} })
+    await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    buttonByText(mounted.host, t('add.importConfig'))!.click()
+    await flush()
+    const input = dialog().querySelector<HTMLInputElement>('input[type="file"]')!
+    const click = vi.spyOn(input, 'click')
+    buttonByText(dialog(), t('import.chooseFile'))!.click()
+    expect(click).toHaveBeenCalledOnce()
+    const choose = async (text: () => Promise<string>, size = 50) => {
+      Object.defineProperty(input, 'files', { configurable: true, value: [{ text, size }] })
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+      await flush()
+    }
+    return { mounted, choose }
+  }
+
+  it('keeps a local configuration out of the text box and only fills the chosen draft', async () => {
+    const { mounted, choose } = await openFilePicker()
+    await choose(async () => '{"servers":{"first":{"command":"node"}}}')
+    expect(dialog().querySelector('textarea')!.hidden).toBe(true)
+    expect(buttonByText(dialog(), t('import.parse'))).toBeUndefined()
+    buttonByText(dialog(), t('import.backToPaste'))!.click()
+    await flush()
+    expect(dialog().querySelector('textarea')!.hidden).toBe(false)
+    await choose(async () => '[mcp_servers.demo]\ncommand = "node"\nenabled = false\nenv = { KEY = "CANARY" }')
+    expect(dialog().querySelector('textarea')!.value).toBe('')
+    expect(dialog().textContent).not.toContain('CANARY')
+    buttonByText(dialog(), t('editor.importUse', { name: 'demo' }))!.click()
+    await flush()
+    expect(mounted.host.querySelector<HTMLInputElement>('#mcp-scope-editor-name')!.value).toBe('demo')
+    expect(mounted.host.querySelector<HTMLInputElement>('#mcp-scope-editor-command')!.value).toBe('node')
+    expect(mounted.text()).toContain(t('editor.importedDisabled'))
+    expect(mounted.host.innerHTML).not.toContain('CANARY')
+    expect(mounted.calls.writes).toEqual([])
+    expect(mounted.calls.scans).toBe(0)
+  })
+
+  it('bounds file reads, handles I/O errors, and ignores stale results after typing or closing', async () => {
+    const { mounted, choose } = await openFilePicker()
+    const text = vi.fn(async () => 'oversize')
+    await choose(text, 4 * 1024 * 1024 + 1)
+    expect(text).not.toHaveBeenCalled()
+    expect(dialog().textContent).toContain(t('import.fileLimit'))
+    await choose(async () => { throw new Error('CANARY') })
+    expect(dialog().textContent).toContain(t('import.readFailed'))
+    expect(dialog().textContent).not.toContain('CANARY')
+    await choose(async () => JSON.stringify({ servers: Object.fromEntries(
+      Array.from({ length: 257 }, (_, i) => ['s' + i, { command: 'node' }]),
+    ) }))
+    expect(dialog().textContent).toContain(t('importScan.error.tooMany'))
+    const pending = deferred<string>()
+    await choose(() => pending.promise)
+    expect(dialog().textContent).toContain(t('import.reading'))
+    setValue(dialog().querySelector('textarea')!, 'new input')
+    pending.resolve('{"servers":{"late":{"command":"node"}}}')
+    await flush()
+    expect(dialog().querySelector('textarea')!.value).toBe('new input')
+    expect(dialog().textContent).not.toContain('late')
+    const another = deferred()
+    await choose(async () => { await another.promise; throw new Error('CANARY') })
+    dialog().querySelector<HTMLButtonElement>('button[aria-label]')!.click()
+    await flush()
+    another.resolve()
+    await flush()
+    buttonByText(mounted.host, t('add.importConfig'))!.click()
+    await flush()
+    expect(dialog().textContent).not.toContain(t('import.readFailed'))
+    expect(mounted.calls.writes).toEqual([])
+  })
+
   it('keeps Save enabled and reveals the validation summary instead of failing silently', async () => {
     const calls: ServerSaveInput[] = []
     const mounted = mountSection(

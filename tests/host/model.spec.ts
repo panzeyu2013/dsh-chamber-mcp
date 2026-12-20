@@ -25,6 +25,7 @@ import {
   hasCredentialTemplate,
   isEnabled,
   isServerDisabled,
+  ownValue,
   pruneDisabled,
   pruneEmptyOverrideRows,
   removeServerDisabled,
@@ -80,6 +81,14 @@ describe('canonicalDoc', () => {
     const doc = canonicalDoc({ servers: [], overrides, disabled: JSON.parse('{"__proto__":true}') })
     expect(Object.hasOwn(doc.disabled ?? {}, '__proto__')).toBe(true)
     expect(isServerDisabled(doc, '__proto__')).toBe(true)
+  })
+})
+
+describe('ownValue', () => {
+  it('distinguishes inherited names, own values and missing maps', () => {
+    expect(ownValue({}, 'toString')).toBeUndefined()
+    expect(ownValue({ toString: false }, 'toString')).toBe(false)
+    expect(ownValue(undefined, 'toString')).toBeUndefined()
   })
 })
 

@@ -29,7 +29,7 @@ dsh 0.3.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager
 | --- | --- |
 | **设置界面原生管理** | *设置 → MCP 服务器* 里增删改查，不碰 `cordis.patch.yml`；UI 写入提交到**正在运行**的插件上，只重启受影响的服务器，不重启实例 |
 | **Codex / Claude Code 导入** | 宿主只读扫描 Codex 与 Claude Code 的两处用户级 MCP 配置；覆盖预览、多选、风险确认与过期重扫；导入写入自有文档并**为当前所有已注册 workspace（含 0-session）开启**，之后新建 workspace 仍默认关闭、无 workspace 会话仍不可见 |
-| **按工作区注入，默认全关** | 新服务器对**每个**工作区都是关的；新工作区、新会话不会凭空多出 MCP 工具。关掉某工作区 = 从该工作区会话的**工具表**里撤销 `mcp__<serverName>__*`——模型可见层面的变化，不只是执行时拦截 |
+| **按工作区注入，默认全关** | 单独添加的服务器默认不开启任何工作区。关闭某工作区的开关后，该工作区会话的工具表会移除对应的 `mcp__<serverName>__*` |
 | **凭据引用，不是密钥** | 设置文档里只有 `${credential:REF}` 模板字符串（连接时由挂载的官方实例解析，值从不回写）；值存在 dsh 凭据域、**只写不可读**，永远不出现在设置文档、API 响应或日志行里 |
 | **MCP 专用转录行** | 调用渲染为插件通过 keyed `tool.call.toolview` 槽注册的 MCP 行：插头标记、`server · tool` 标题、传输标签、运行/成功/失败/中断状态，可展开参数与结果——而不是官方通用卡片 |
 | **官方连接层** | 连接、`${credential:…}` 模板、500ms→30s 退避重连、`tools/list_changed` 世代切换、`instructions` 提示段与 `mcpResources` provider **全部由挂载的官方 `McpClientHost` 实例执行**；本插件只做只捕获 façade 与按 agent 回放，命名/结果/图像映射不再自己实现 |
@@ -55,11 +55,24 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 - 重启 dsh。若不改这一步，loader 会按 name mismatch 跳过整行（默认 `dsh web` 输出不会显示该诊断），原有的 `servers` / `overrides` 不会生效（设置页显示为空配置，数据仍留在文件里）。
 - 在修正该行之前不要通过设置页保存配置；此时设置页看到的是空文档，而旧配置仍在文件里，先修正 patch 行再启动/保存。
 
-1. 打开 *设置 → MCP 服务器* → **添加服务器**，填写 stdio 命令和参数或 Streamable HTTP 地址。也可以使用 **从 Codex / Claude Code 导入…** 扫描两处用户配置（多选、本地命令风险确认、成功写入后始终显示结果页），或点击 **导入 JSON 或 TOML…** 粘贴单台或多台服务器的配置，选一台核对后再保存。保存并测试会运行所选命令或连接远端。
-2. 列表行只显示**状态、范围与工具数**。点一行进入详情：**Workspaces** 区块逐个开关这台服务器的工作区（改动立即生效，可撤销），**Availability** 的 **允许运行** 才是全局开关（不允许 = 不启动、哪里都不注册工具，配置留在盘上）。新服务器默认**对每个工作区都是关的**。
+1. 打开 *设置 → MCP 服务器*。要批量迁移已有配置，点击 **从 Codex / Claude Code 导入…**。要单独添加一台，点击 **添加服务器**，可选择配置文件、粘贴配置或手动填写。保存并测试会运行所选命令或连接远端。
+2. 点击服务器查看状态、工具和启用范围。在 **Workspaces** 中逐个开关工作区，改动立即生效且可撤销。关闭 **Availability → 允许运行** 会保留配置、停止服务器并撤销所有工作区的工具。
 3. 页签 **Workspaces** 反过来回答"这个 workspace 能用哪些服务器"，支持跨服务器批量开启/关闭。详情还包含 **Tools**（搜索、复制）、**Configuration**（定义与凭据引用、复制 JSON）、实时状态 / 诊断、以及 **Danger zone** 的移除（会具体列出受影响的 workspace 和将被清理的凭据）。列表支持名称过滤和状态筛选。
 
-**从 Codex / Claude Code 导入（扫描）**。设置页头部的 **从 Codex / Claude Code 导入…** 由宿主只读扫描两处用户级文件：Codex 的 `${CODEX_HOME:-~/.codex}/config.toml`（空环境变量视为未设、相对路径按 Host cwd 解析）与 Claude Code 的 `${CLAUDE_CONFIG_DIR:-~}/.claude.json`（用户级条目 + 各 `projects.<dir>` 的本地 stdio 条目 + `disabledMcpServers`）；不读仓库 `.mcp.json`/`.codex/config.toml` 或其他来源。项目路径只作本地命令 cwd 与分组展示，不推断 workspace。预览列出所有条目（含 blocked 固定原因、来源停用标签、同名互斥），多选默认排除来源停用与项目条目；仅本地命令在写入前要求**风险确认**并展示完整命令/参数/cwd。确认时会强制重新扫描并匹配 id+digest，变化/失效/新 blocked/新同名条目跳过；写请求失败或全部 skipped 不写入并回到预览（stale 时重新扫描），成功结果页始终显示（含 `enabled in all N workspaces` 与 N=0 提示）。写入通过本插件自有 `mcp-scope` 设置文档一次性完成：新增行、为当前所有已注册 workspace（含 0-session）写 override、清除同名陈旧全局 disabled，并保留其他行/override/disabled；**之后新建 workspace 仍默认关闭，不属于任何 workspace 的 session 仍看不到工具**。扫描与导入只处理 name/type/environment_id/command/args/cwd/url 与来源停用标记（Codex `enabled`、Claude `disabledMcpServers`）及 Claude 项目范围标记（`projects.<dir>`），不读取或写入 env/headers/OAuth/令牌/工具策略，不写官方 mcpManager 配置或凭据；对 `${...}`、URL query/userinfo/hash、内联凭据/控制字符、args 空白等比上游更严。既有 **导入 JSON 或 TOML…** 粘贴入口保留原有宽松解析、warnings 与“来源停用→全局 disabled”的独立语义。
+### 从已有配置导入
+
+| 配置在哪里 | 入口 | 保存和启用范围 |
+| --- | --- | --- |
+| 运行 dsh 的宿主 | MCP 服务器页或添加服务器页 → **从 Codex / Claude Code 导入…** | 多选并确认后一次写入，**在当前所有已注册工作区启用**，包含还没有会话的工作区 |
+| 浏览器所在的设备 | 添加服务器 → **导入 JSON 或 TOML…** → **选择本地文件…** | 选一台填入表单，核对后保存。工作区默认全部关闭 |
+
+**宿主扫描**只读 Codex 的 `${CODEX_HOME:-~/.codex}/config.toml` 和 Claude Code 的 `${CLAUDE_CONFIG_DIR:-~}/.claude.json`。空环境变量视为未设置，相对路径按宿主工作目录解析。扫描不会读取仓库配置、启动服务器或写入设置。预览可核对命令、参数、工作目录或远端地址。Claude Code 的项目路径用于分组和本地命令的工作目录，不决定工作区范围。
+
+来源停用或项目级条目默认不选，主动勾选后会启用。同名条目只能选一个，已有服务器不会被覆盖。本地命令需额外确认执行风险。写入前会重新扫描，跳过已变化、消失、受阻或出现新同名条目的选择。结果页列出导入和跳过的条目。没有工作区时只保存定义，之后新建的工作区仍需手动开启。工作区外的会话看不到工具。
+
+**本地文件**仅在浏览器解析，支持 Codex TOML、Claude Code 项目配置、Cursor 的 `mcpServers`、VS Code 的 `servers` 和 OpenCode 的 `mcp`，JSON 可带注释。每个文件最多 4 MiB，可选条目最多 256 个。文件中的停用状态保留。原有粘贴入口仍可解析配置片段。
+
+宿主扫描和本地文件导入都不复制环境变量、请求头、OAuth 凭据或工具策略。请单独配置认证，并检查命令、参数和网址中是否含有密钥。
 
 ## 一次会话能拿到什么
 

@@ -129,7 +129,7 @@ const ctx = {
     },
     bind: () => t,
   },
-  // 0.1.7 seam: the entry's own Config form, addressed by profile entry id.
+  // The entry's Config form is addressed by profile entry ID.
   configForms: {
     get: (entryId) => ({
       getSnapshot: () => ({

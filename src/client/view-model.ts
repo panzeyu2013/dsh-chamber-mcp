@@ -18,6 +18,7 @@ import {
   credentialRefsOf,
   isEnabled,
   isServerDisabled,
+  ownValue,
   type McpScopeDoc,
   type ServerDef,
 } from '../shared/model.js'
@@ -46,8 +47,7 @@ export function runtimeOf(
   runtime: RuntimeSnapshot | undefined,
   serverName: string,
 ): RuntimeServerView | undefined {
-  if (runtime === undefined) return undefined
-  return Object.hasOwn(runtime.servers, serverName) ? runtime.servers[serverName] : undefined
+  return ownValue(runtime?.servers, serverName)
 }
 
 type StatusTone = 'ok' | 'warn' | 'error' | 'idle'
@@ -499,7 +499,7 @@ export function runtimeSnapshotsEqual(
   if (leftKeys.length !== rightKeys.length) return false
   for (const name of leftKeys) {
     const a = left.servers[name]
-    const b = right.servers[name]
+    const b = ownValue(right.servers, name)
     if (a === undefined || b === undefined) return false
     if (!serverViewEqual(a, b)) return false
   }
@@ -511,9 +511,7 @@ export function sessionsOf(
   snapshot: RuntimeSnapshot | undefined,
   serverName: string,
 ): ServerActionSessions | undefined {
-  const table = snapshot?.actions
-  if (table === undefined) return undefined
-  return Object.hasOwn(table, serverName) ? table[serverName] : undefined
+  return ownValue(snapshot?.actions, serverName)
 }
 
 /** One lane's session of one server (the views derive every pending flag here). */

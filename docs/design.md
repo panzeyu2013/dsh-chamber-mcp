@@ -381,7 +381,7 @@ breaking a child's creation.
 | `src/schema.ts` | the entry's `Config` (schemastery, every field `.volatile()`; upstream-named knobs, the OAuth block, legacy read-compat fields) + `readDocument` |
 | `src/routes.ts` | four runtime routes on the Connection carrier: `status` / `action` / `tools` / read-only import `imports` (fixed host codes only; §(d)) |
 | `src/shared/{model,defaults,wire,import-rules,oauth}.ts` | pure shared model: canonical document + `validateDoc`, the ONE defaults table / field vocabulary / normalizer, the frozen host↔browser wire contract (zero imports), the browser-safe import predicate/validation layer (zero Node/third-party runtime imports; host scan + controller + runtime consumers, paste excluded), and the browser-safe OAuth vocabulary |
-| `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture,runtime-fixtures,settings-scope,setup,wait}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.3.0 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture, shared client runtime fixtures, the in-memory settings-scope double (`FakeScope`), per-test setup and polling/wait helpers, and the section harnesses |
+| `tests/support/{mount-real,agent-kit,fake-seat,manager-kit,fixture-kit,http-fixture,import-fixture,route-kit,runtime-fixtures,settings-scope,setup,wait}.ts`, `tests/support/{section-harness.tsx,section-kit,section-fixtures}.ts` | shared test harnesses: the 0.3.0 real-service mount recipe, the real-agent applier kit, a deterministic fake seat for manager matrices, the manager kit, host fixtures, the in-process real Streamable HTTP fixture, shared client runtime fixtures, the in-memory settings-scope double (`FakeScope`), per-test setup and polling/wait helpers, and the section harnesses |
 | `tests/fixture/{mcp-fixture-server.mjs,oauth-auth-server.mjs}` | spawnable real MCP stdio fixture (add/greet/fail/image/crash/admin.reset/dyn_add/env_probe; instructions, one resource and one URI TEMPLATE; the unused oversized/no-resources experiment switches were removed) and the in-process fake OAuth authorization server |
 | `tests/tools.spec.ts`, `tests/host/*.spec.ts`, `tests/delegation.spec.ts` | host, capture, scope and delegation suites |
 
@@ -1531,22 +1531,12 @@ when it settles.
   model-facing array) **and** every `tool/call` (`data.name`), because the window
   is a bounded tail page while headers are emitted at loop boundaries rather
   than per turn, so the call events are what guarantee a rendered row is known.
-  The staged session itself is resolved through the session LIST across
-  generations: the 0.1.5/0.1.6 line published it as the list's `current` scalar,
-  while the 0.1.7 line dropped that field and leaves selection to the view
-  owners — the catalog row whose `retainedBy.mainView > 0`, exactly the
-  selector the shipped `UiSession` uses, with that session's `retainInfo`
-  subscription as the switch signal (the legacy scalar and a catalog id with a
-  live binding remain as fallbacks). A lane that reads only `current` discovers
-  NOTHING on the pinned generation and silently returns every MCP call to the
-  shipped generic row — v0.2.0 shipped exactly that way. Every seam of that
-  service is PROBED rather than called through (`list.getSnapshot`,
-  `list.subscribe`, `binding(id)`, `retainInfo`, `eventSource`): the lane's
-  subscriptions run inside framework publish paths, so an accessor a runtime
-  does not have would throw there instead of degrading, and a service shape the
-  lane cannot use reports once through the observer's `onUnsupported` hook
-  rather than rendering every MCP call as the generic row without a word.
-  Detail and evidence: §6.
+  The observer follows the catalog row with `retainedBy.mainView > 0` and
+  watches its `retainInfo` for changes. During a handover it keeps the current
+  session while the main view still retains it. When the view closes it
+  detaches from the event window, even if a background binding is still live.
+  A missing or unusable sessions service leaves the generic rows in place.
+  The observer reports unsupported service shapes through `onUnsupported`.
   The lane therefore needs
   **no host API and no new bundle dependency**; server identity comes from the
   settings document (longest configured `serverName` prefix), the view set is
@@ -1654,15 +1644,21 @@ when it settles.
   are persistent inline notices with Retry and a dismiss action; no failure
   auto-retires. The editor's submitted validation lists every problem and
   focuses the first invalid field instead of disabling Save silently.
-- **Two import entry points.** The editor's paste dialog (above) is unchanged
-  and parses pasted data in the browser: standalone JSON retains write-only
+- **Browser import and host scan.** The editor parses pasted data in the browser.
+  Standalone JSON retains write-only
   credential inputs; Codex TOML and Claude Code project pastes keep their
   narrower allowlist, warnings for omitted auth/env/tool-policy fields, path-
   distinguished duplicates, draft prefill and no workspace side effect.
-  The new Settings-header/empty-state **Import from Codex / Claude Code**
-  action opens a host scan dialog (§10): `GET /api/mcp-scope.imports` reads
-  only the two user-level files by default, previews both sources grouped by
-  project, allows multi-select with exact-name mutual exclusion, labels
+  The file chooser in the same dialog reads one user-selected file locally
+  (up to 4 MiB and 256 selectable entries). It accepts complete Codex TOML
+  or explicit JSON/JSONC server maps, omits authentication and checks definitions
+  with the shared predicates. Only the chosen entry populates the draft. Typing,
+  closing or starting another read invalidates a pending file or clipboard read.
+  **Import from Codex / Claude Code** in the header, empty state or Add editor
+  opens the same host scan dialog (§10). An unfinished Add draft remains mounted.
+  `GET /api/mcp-scope.imports` reads only the two user-level files. The dialog
+  previews commands or endpoints grouped by source and project, allows
+  multi-select with exact-name mutual exclusion, labels
   blocked/disabled/same-name items, and asks for an acknowledged confirmation
   before any local command is imported. Confirming forces a second scan
   (importing lock + fresh workspaceIds/definitions), matches the picked
@@ -1700,7 +1696,7 @@ when it settles.
 | `src/client/views/import-dialog.tsx` | host-scan import dialog: states closed / scanning / failed / preview{scan,sources,workspaceIds,picks,stale,risk,importing,failureKey} / done{sources,results,enabledWorkspaces}; two source panels, project groups, checkbox rows/tags/blocked reasons, full-command risk step with acknowledgement, forced-rescan importing lock, successful-write result page with N workspaces/N=0 copy, focus/ARIA |
 | `src/client/credential-key.ts` | stable OAuth record keys: mint a new key, derive the legacy key from the row's persisted server name (same `mcp-client/mcp-scope-*` namespace/grammar as the host; WebCrypto-unavailable degrades) |
 | `src/client/view-model.ts` | pure runtime-status, credential-sharing, scope and time helpers |
-| `src/client/import-sources.ts` | allowlisted Codex TOML and Claude Code project **paste** import; independent rules retained (not the host scan validator). The browser bundles `smol-toml`; paste never reads host files. |
+| `src/client/import-sources.ts` | Browser adapters for Codex TOML and Claude Code project configurations. Selected files also support Cursor, VS Code and OpenCode JSON maps. The browser bundles `smol-toml`. |
 | `src/client/import.ts` | tolerant JSON import with multi-server candidate selection and one shared scanner (`parseMcpSnippet` is the single-server derivation) (`mcpServers` / VS Code `servers` / opencode `mcp`, flat and array shapes → draft; tolerant of a brace-less or torn section (with or without the `mcp` wrapper, dangling separators/closers included), comments, trailing commas, fences and prose; candidates are tried until one resolves a server, so an example snippet above the real config cannot shadow it; discovery is iterative and bounded, so a deeply nested paste cannot throw; `env` takes a map or a `{name,value}` list; secrets land write-only) |
 | `src/client/runtime.ts` | wire-v1 runtime store over the four host routes: status/action/tool-list reads (`refresh`/`act`/`test`/`tools`), `scanImports(): Promise<ScanResult>` (full DTO validation with shared browser-safe predicates, 15 s budget, never throws raw host text; an envelope-less old-host 404 maps to fixed `unavailable` without marking the base dead or adding `routeMissing`), `authorize`/`cancelAuthorization`/`signOut`, the catalog marker and the silent `credentials/record-updated` refresh; a visible Retry/Refresh and a `tools` read re-arm the dead-base cache (`retryBases`), background polling does not; pending-action state lives in the detail view (§6) |
 | `src/client/styles.ts` | style seat: the plugin's stylesheet, its class-name map, and the `data-plugin-css` tag mount (§9) |
@@ -2297,7 +2293,7 @@ and draft-prefill behavior.
 ```
 ← 所有服务器
 添加 MCP 服务器
-[ 从 JSON 导入 ] [ 粘贴命令 ]       ← 快速开始
+[ 从 Codex / Claude Code 导入… ] [ 导入 JSON 或 TOML… ] [ 粘贴命令 ]
 名称 [github]          传输方式 [stdio] [HTTP]
 命令 / URL
 Workspaces 范围在这里不编辑：保存后进入详情开启。

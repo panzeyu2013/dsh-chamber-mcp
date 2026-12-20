@@ -10,7 +10,7 @@
  * harness seams).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
+import { mountRoutes, type RegisteredRoute } from '../support/route-kit.js'
 import {
   McpScopeController,
   type CredentialsGateway,
@@ -25,10 +25,7 @@ import type {
   ScanResult,
 } from '../../src/shared/wire.js'
 import { createHostImporter, type HostImportPorts } from '../../src/import-host.js'
-import {
-  MCP_SCOPE_IMPORTS_PATH,
-  registerMcpScopeRoutes,
-} from '../../src/routes.js'
+import { MCP_SCOPE_IMPORTS_PATH } from '../../src/routes.js'
 import type { ManagerHandle } from '../../src/manager.js'
 import { zh } from '../../src/client/locales.js'
 import { makeLogger } from '../support/fixture-kit.ts'
@@ -52,7 +49,7 @@ import {
   createImportWorld,
   type ImportWorld,
   type ImportWorldOptions,
-} from '../host/import-fixture.ts'
+} from '../support/import-fixture.js'
 import { mountAgentHarness, settle, toolDef } from '../support/agent-kit.ts'
 import { waitFor } from '../support/wait.ts'
 
@@ -109,13 +106,6 @@ const BASE_DOC = (): McpScopeDoc => ({
   disabled: { existing: true, stale: true, keep: true },
 })
 
-interface RegisteredRoute {
-  path: string
-  methods: readonly string[]
-  requestBody: string
-  fetch: (request: Request) => Promise<Response>
-}
-
 function createAcceptanceWorld(options: Partial<ImportWorldOptions> = {}): ImportWorld {
   return createImportWorld({
     files: { [CODEX_PATH]: CODEX_TOML, [CLAUDE_PATH]: CLAUDE_JSON },
@@ -132,16 +122,6 @@ async function mountImportRoute(
   world: ImportWorld,
   overrides: Partial<HostImportPorts> = {},
 ) {
-  const routes = new Map<string, RegisteredRoute>()
-  const ctx = new Context()
-  ctx.provide('connection', {
-    fetch: {
-      register: (route: RegisteredRoute) => {
-        routes.set(route.path, route)
-        return async () => {}
-      },
-    },
-  } as never)
   const writeSpies: Record<string, ReturnType<typeof vi.fn>> = {}
   for (const method of [
     'reconcile', 'dispose', 'toolList', 'connect', 'disconnect', 'restart', 'test',
@@ -158,8 +138,7 @@ async function mountImportRoute(
     logger,
     ...overrides,
   })
-  registerMcpScopeRoutes(ctx, manager, logger, { importHost })
-  await flush()
+  const { routes } = await mountRoutes(manager, { logger, routeOptions: { importHost } })
   const route = routes.get(MCP_SCOPE_IMPORTS_PATH)
   if (route === undefined) throw new Error('import route not registered')
   return { route, writeSpies, runtimeStatus, logger }
@@ -426,7 +405,7 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
     }
   })
 
-  it('drives the real dialog through preview, risk confirmation, forced rescan, atomic write and results', async () => {
+  it('imports from Add through preview, risk confirmation, forced rescan, atomic write and results', async () => {
     const world = createAcceptanceWorld()
     const { route } = await mountImportRoute(world)
     const scope = new FakeScope(BASE_DOC())
@@ -441,7 +420,15 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       { wsItems: WS },
     )
     await flush()
+    buttonByText(mounted.host, t('add.add'))!.click()
+    await flush()
+    expect(mounted.calls.scans).toBe(0)
     const panel = await openImport(mounted, { actionLabel: t('importScan.action'), settleMs: 10 })
+    expect(panel.textContent).toContain('https://remote.example/mcp')
+    expect(panel.textContent).toContain('https://claude.example/mcp')
+    expect(panel.textContent).toContain('srv.js')
+    expect(panel.textContent).toContain('/work/proj')
+    expect(panel.textContent).not.toContain('nope')
     expect(panel.textContent).toContain(t('importScan.source.codex'))
     expect(panel.textContent).toContain(t('importScan.source.claudeCode'))
     expect(panel.textContent).toContain(t('importScan.project', { project: 'proj' }))

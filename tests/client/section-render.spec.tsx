@@ -270,6 +270,23 @@ describe('server detail', () => {
     ])
   })
 
+  it('allows a server named toString to be toggled without an inherited pending state', async () => {
+    const setServerEnabled = vi.fn(async () => ({ ok: true as const }))
+    const mounted = mountSection(
+      { servers: [stdioServer('toString')], overrides: {} },
+      { setServerEnabled },
+      { wsItems: WS, runtime: runtimeWith('toString') },
+    )
+    await flush()
+    const detail = await openServer(mounted, 'toString')
+    const allow = detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.allowedLabel') + '"]')!
+    expect(allow.disabled).toBe(false)
+    expect(allow.hasAttribute('aria-busy')).toBe(false)
+    allow.click()
+    await flush()
+    expect(setServerEnabled).toHaveBeenCalledWith('toString', false)
+    expect(mounted.text()).toContain(t('toast.allowOff', { server: 'toString' }))
+  })
 
   it('renders the global kill switch consistently in list, detail and workspace views', async () => {
     const calls: unknown[][] = []

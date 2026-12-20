@@ -1,7 +1,7 @@
 /**
  * Browser-side runtime-status store of the mcp-scope settings section.
  *
- * Wire v2 (dsh 0.2.6 line): the store speaks the frozen contract declared in
+ * The store uses the frozen wire contract declared in
  * src/shared/wire.ts — the host publishes fixed phases, fixed failure codes and
  * token-free authorization attempt views; the browser never parses upstream
  * diagnostic text and never receives credential material.

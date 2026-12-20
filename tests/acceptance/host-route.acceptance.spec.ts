@@ -10,44 +10,11 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import type { Context } from '@deepseek-ai/cordis'
-import { registerMcpScopeRoutes, MCP_SCOPE_ACTION_PATH, MCP_SCOPE_STATUS_PATH, MCP_SCOPE_TOOLS_PATH } from '../../src/routes.js'
-import type { ManagerHandle } from '../../src/manager.js'
+import { mountRoutes, type RegisteredRoute } from '../support/route-kit.js'
+import { MCP_SCOPE_ACTION_PATH, MCP_SCOPE_STATUS_PATH, MCP_SCOPE_TOOLS_PATH } from '../../src/routes.js'
 import type { RuntimeStatusView } from '../../src/shared/wire.js'
 import { bootManager, stdioRow, waitFor } from '../support/manager-kit.js'
 import { captureOf, toolDef } from '../support/fixture-kit.js'
-
-interface RegisteredRoute {
-  path: string
-  methods: readonly string[]
-  requestBody: string
-  fetch: (request: Request) => Promise<Response>
-}
-
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20))
-
-/** Provide the Connection carrier, register the real routes and flush activation. */
-async function mountRoutes(managerCtx: Context, manager: ManagerHandle): Promise<Map<string, RegisteredRoute>> {
-  const routes = new Map<string, RegisteredRoute>()
-  managerCtx.provide('connection', {
-    fetch: {
-      register: (route: RegisteredRoute) => {
-        routes.set(route.path, route)
-        return async () => {
-          routes.delete(route.path)
-        }
-      },
-    },
-  } as never)
-  registerMcpScopeRoutes(managerCtx, manager)
-  await flush()
-  return routes
-}
-
-/** Wait for the routes to register (the inject child activates off-tick). */
-async function waitRoutes(routes: Map<string, RegisteredRoute>): Promise<void> {
-  await waitFor(() => routes.size === 4, 'the four runtime/import routes', 5_000)
-}
 
 const statusGet = (routes: Map<string, RegisteredRoute>, url: string): Promise<Response> => {
   const route = routes.get(MCP_SCOPE_STATUS_PATH)
@@ -68,8 +35,7 @@ describe('acceptance correctness: host status route with the real manager', () =
       alpha.instances[0]!.resolveReady({ state: 'connected', toolCount: 1, connectedAt: 5 })
       await waitFor(() => b.manager.runtimeStatus('alpha').servers[0]?.phase === 'connected', 'alpha connected')
 
-      const routes = await mountRoutes(b.ctx, b.manager)
-      await waitRoutes(routes)
+      const { routes } = await mountRoutes(b.manager, { ctx: b.ctx })
 
       const fullResponse = await statusGet(routes, 'http://local' + MCP_SCOPE_STATUS_PATH)
       expect(fullResponse.status).toBe(200)
@@ -140,8 +106,7 @@ describe('acceptance correctness: host status route with the real manager', () =
       seat.instances[0]!.resolveReady({ state: 'connected', toolCount: 0, connectedAt: 5 })
       await waitFor(() => b.manager.runtimeStatus('alpha').servers[0]?.phase === 'connected', 'connected')
 
-      const routes = await mountRoutes(b.ctx, b.manager)
-      await waitRoutes(routes)
+      const { routes } = await mountRoutes(b.manager, { ctx: b.ctx })
       const actionRoute = routes.get(MCP_SCOPE_ACTION_PATH)!
       const response = await actionRoute.fetch(
         new Request('http://local' + MCP_SCOPE_ACTION_PATH, {

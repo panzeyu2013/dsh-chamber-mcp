@@ -38,6 +38,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: merges `ctx.connection` (HostConnectionHandle) into this program.
 import type {} from '@deepseek-ai/dsh-client-connection'
+import { BUDGET_EXPIRED, withBudget } from './budget.js'
 import { RuntimeActionError, type ManagerHandle } from './manager.js'
 import { readHostFleet } from './fleet.js'
 import type { HostImporter } from './import-host.js'
@@ -135,21 +136,6 @@ const IMPORT_ERROR_MESSAGE: Readonly<Record<ImportErrorCode, string>> = {
   'too-many': 'import scan result exceeds limits',
   unavailable: 'import scan is unavailable',
   internal: 'import scan failed',
-}
-
-/** Sentinel returned when the reply deadline wins the race. */
-const REPLY_DEADLINE = Symbol('reply-deadline')
-
-/** Await `work` or the reply deadline, whichever settles first (timer unref'd). */
-function withReplyDeadline<T>(work: Promise<T>, budgetMs: number): Promise<T | typeof REPLY_DEADLINE> {
-  return new Promise<T | typeof REPLY_DEADLINE>((resolve, reject) => {
-    const timer = setTimeout(() => resolve(REPLY_DEADLINE), Math.max(1, budgetMs))
-    timer.unref?.()
-    work.then(
-      (value) => { clearTimeout(timer); resolve(value) },
-      (error: unknown) => { clearTimeout(timer); reject(error) },
-    )
-  })
 }
 
 /** The seven frozen action kinds accepted by the action route (wire table). */
@@ -384,12 +370,10 @@ export function registerMcpScopeRoutes(
               return actionFailure(error)
             }
             try {
-              const outcome = await withReplyDeadline(work, budgetMs)
+              // Replies always have a deadline, even for a nonpositive override.
+              const outcome = await withBudget(work, Math.max(1, budgetMs || 1))
               const totalMs = Math.max(0, now() - startedAt)
-              if (outcome === REPLY_DEADLINE) {
-                // The action may still run; the loser is contained and never
-                // cancels a teardown that cannot be cancelled safely.
-                void work.catch(() => {})
+              if (outcome === BUDGET_EXPIRED) {
                 logger?.warn(
                   'mcp-scope(action): event=abandoned' + target + idSuffix +
                   ' waitedMs=' + String(totalMs) + ' budgetMs=' + String(budgetMs),

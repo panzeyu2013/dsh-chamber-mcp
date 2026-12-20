@@ -34,7 +34,7 @@ import { loadUpstreamMcpClient } from './upstream.js'
 // The entry's Config export (also the settings form schema: every field is
 // volatile, so form writes commit in place and never restart the plugin).
 export { Config }
-// Public type surface for typed consumers (FE-10 host side).
+// Public types for consumers of the host entry.
 export type { ConfigField, McpScopeConfig } from './schema.js'
 export type {
   McpScopeDoc,
@@ -98,8 +98,6 @@ export function managedPlaneNames(ctx: Context): readonly string[] {
   }
 }
 
-
-
 /**
  * Host I/O ports of the import scanner: Node fs/home plus the process-layer
  * launch environment (missing service or access failure falls back to
@@ -120,7 +118,7 @@ function createHostImportIo(ctx: Context): HostImportIo {
  *
  * @param ctx - plugin context carrying credentials/tools/agents/workspaceRegistry.
  * @param config - resolved plugin Config: the document fields as live volatile
- *   references (0.1.7+) or plain values (tests).
+ *   references or plain values (tests).
  */
 export async function apply(ctx: Context, config: McpScopeConfig): Promise<void> {
   // Fail loud at load: duplicate plugin activation is a configuration error.
@@ -159,12 +157,13 @@ export async function apply(ctx: Context, config: McpScopeConfig): Promise<void>
   // per operation (never a startup snapshot). Its own effect owns the workspace
   // listener, the applier listeners and teardown; disposing it stops every
   // seat/instance and revokes live registrations.
+  const managedNames = () => managedPlaneNames(ctx)
   const manager: ManagerHandle = createManager({
     ctx,
     logger: ctx.logger,
     getDoc,
     upstream: loadUpstreamMcpClient,
-    managedNames: () => managedPlaneNames(ctx),
+    managedNames,
   })
 
   ctx.effect(() => {
@@ -200,15 +199,13 @@ export async function apply(ctx: Context, config: McpScopeConfig): Promise<void>
   // live document rows, official manager names, manager runtime status row names
   // (tracked/orphan) plus process-wide cleanupLatchNames(), the workspace
   // registry and host I/O.
-  const importIo = createHostImportIo(ctx)
-  const managedNames = (): readonly string[] => managedPlaneNames(ctx)
   const reservedRuntimeNames = (): readonly string[] => {
     const names = new Set<string>(manager.runtimeStatus().servers.map((server) => server.name))
     for (const name of manager.cleanupLatchNames?.() ?? []) names.add(name)
     return [...names]
   }
   const importHost = createHostImporter({
-    ...importIo,
+    ...createHostImportIo(ctx),
     workspaceRegistry: ctx.workspaceRegistry,
     getDoc,
     managedNames,

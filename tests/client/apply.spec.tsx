@@ -6,7 +6,7 @@
  * the transcript row in isolation; this file pins the composition: the inject
  * list, locale registration, the settings.section options/inject face, the
  * keyed tool-row registration at shadowing rank 1, the tool-view registry and
- * session-window observer lifecycle, and the typed observable source.
+ * session-window observer lifecycle.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -23,13 +23,16 @@ import {
   startToolCardObserver,
   type SessionListLike,
   type SessionsLike,
-  type SnapshotSource,
 } from '../../src/client/tool-card/register.ts'
 
 const noop = (): void => {}
 
 function source<T>(get: () => T) {
   return { getSnapshot: get, subscribe: () => noop }
+}
+
+function mainView(id: string): SessionListLike {
+  return { byId: { [id]: { retainedBy: { mainView: 1 } } } }
 }
 
 function sessionWithTools(names: string[]) {
@@ -534,18 +537,18 @@ describe('session window observer', () => {
     const first = observableSource({ entries: [headerEntry(['mcp__github__search'])] })
     const second = observableSource({ entries: [headerEntry(['mcp__fixture__greet'])] })
     const readFirst = vi.fn(first.getSnapshot)
-    const list = observableSource<SessionListLike>({ byId: { s1: { retainedBy: { mainView: 1 } } } })
+    const list = observableSource<SessionListLike>(mainView('s1'))
     const retain = observableSource({ retained: true })
     let eventSource = { ...first, getSnapshot: readFirst }
     const sessions: SessionsLike = { list, binding: () => ({ eventSource }), retainInfo: () => retain }
     const stop = startToolCardObserver({ sessions, registry })
-    list.publish({ byId: { s1: { retainedBy: { mainView: 1 } } } })
+    list.publish(mainView('s1'))
     retain.publish({ retained: true })
     expect(readFirst).toHaveBeenCalledTimes(1)
     expect(first.listenerCount()).toBe(1)
 
     eventSource = { ...second, getSnapshot: vi.fn(second.getSnapshot) }
-    list.publish({ byId: { s1: { retainedBy: { mainView: 1 } } } })
+    list.publish(mainView('s1'))
     expect(sink.order).toEqual(['+mcp__github__search', '+mcp__fixture__greet'])
     expect(first.listenerCount()).toBe(0)
     expect(second.listenerCount()).toBe(1)
@@ -560,7 +563,7 @@ describe('session window observer', () => {
     const registry = createToolCardRegistry({ host: sink.host, servers: () => SERVERS })
     const first = observableSource({ entries: [headerEntry(['mcp__github__search'])] })
     const second = observableSource({ entries: [headerEntry(['mcp__fixture__greet'])] })
-    const list = observableSource<{ current?: unknown }>({ current: 's1' })
+    const list = observableSource<SessionListLike>(mainView('s1'))
     const sessions: SessionsLike = {
       list,
       binding: (id) => (id === 's1' ? { eventSource: first } : id === 's2' ? { eventSource: second } : undefined),
@@ -570,7 +573,7 @@ describe('session window observer', () => {
 
     // Switching the stage keeps the earlier registrations (a revisited session
     // must not lose its rows) and adds the new session's tools.
-    list.publish({ current: 's2' })
+    list.publish(mainView('s2'))
     expect(sink.order).toEqual(['+mcp__github__search', '+mcp__fixture__greet'])
     expect(first.listenerCount()).toBe(0)
 
@@ -580,7 +583,7 @@ describe('session window observer', () => {
 
     // An unknown/absent stage keeps the registered set (rows in history stay
     // custom) and detaches the previous window.
-    list.publish({ current: 'missing' })
+    list.publish(mainView('missing'))
     expect(second.listenerCount()).toBe(0)
     expect(registry.size()).toBe(3)
 
@@ -588,17 +591,13 @@ describe('session window observer', () => {
     expect(list.listenerCount()).toBe(0)
   })
 
-  it('finds the staged session through the 0.1.7 catalog rows (no list.current)', () => {
+  it('stops reading background sessions when the main view releases its last session', () => {
     const sink = registrar()
     const registry = createToolCardRegistry({ host: sink.host, servers: () => SERVERS })
     const first = observableSource({ entries: [headerEntry(['mcp__github__search'])] })
     const second = observableSource({ entries: [headerEntry(['mcp__fixture__greet'])] })
     const firstRetain = observableSource<{ retainedBy: Record<string, number> }>({ retainedBy: { mainView: 1 } })
-    // The pinned generation's list snapshot: a catalog plus per-row retain
-    // counts and NO list-level `current`. Reading only `current` here discovers
-    // nothing, which is exactly how every MCP row silently fell back to the
-    // shipped generic row.
-    const list = observableSource<SessionListLike>({
+    const list = observableSource<SessionListLike & { ids: string[] }>({
       ids: ['s1', 's2'],
       byId: {
         s1: { retainedBy: { mainView: 1 } },
@@ -613,8 +612,12 @@ describe('session window observer', () => {
     const stop = startToolCardObserver({ sessions, registry })
     expect(sink.order).toEqual(['+mcp__github__search'])
 
-    // The main view moves to s2: the catalog rows name the new stage, and the
-    // stage switch detaches the old window.
+    // A handover can retain two rows. Keep the old window until it is released.
+    list.publish({
+      ids: ['s2', 's1'],
+      byId: { s2: { retainedBy: { mainView: 1 } }, s1: { retainedBy: { mainView: 1 } } },
+    })
+    expect(second.listenerCount()).toBe(0)
     list.publish({
       ids: ['s1', 's2'],
       byId: { s1: { retainedBy: {} }, s2: { retainedBy: { mainView: 1 } } },
@@ -627,6 +630,8 @@ describe('session window observer', () => {
     firstRetain.publish({ retainedBy: {} })
     list.publish({ ids: ['s1', 's2'], byId: { s1: { retainedBy: {} }, s2: { retainedBy: {} } } })
     expect(second.listenerCount()).toBe(0)
+    expect(first.listenerCount()).toBe(0)
+    first.publish({ entries: [headerEntry(['mcp__github__background'])] })
     expect(registry.size()).toBe(2)
 
     stop()
@@ -644,26 +649,22 @@ describe('session window observer', () => {
   it('tolerates a session whose binding or window is not there yet', () => {
     const sink = registrar()
     const registry = createToolCardRegistry({ host: sink.host, servers: () => SERVERS })
-    const list = observableSource<{ current?: unknown }>({ current: undefined })
+    const list = observableSource<SessionListLike>({ byId: {} })
     const sessions: SessionsLike = { list, binding: () => undefined }
     const stop = startToolCardObserver({ sessions, registry })
-    list.publish({ current: 's1' })
+    list.publish(mainView('s1'))
     expect(sink.order).toEqual([])
     stop()
   })
 
   it('degrades without throwing when the runtime has no binding accessor', () => {
-    // The 0.1.5 line's session service keeps a staged-id scalar but exposes no
-    // window accessor. Calling into it would throw inside the framework's list
-    // publish (this lane's subscriptions run there), so the lane must probe the
-    // seam, stay off, and say so once.
     const sink = registrar()
     const registry = createToolCardRegistry({ host: sink.host, servers: () => SERVERS })
-    const list = observableSource<{ current?: unknown }>({ current: 's1' })
+    const list = observableSource<SessionListLike>(mainView('s1'))
     const unsupported = vi.fn()
-    const sessions = { list } as unknown as SessionsLike
+    const sessions: SessionsLike = { list }
     const stop = startToolCardObserver({ sessions, registry, onUnsupported: unsupported })
-    expect(() => list.publish({ current: 's2' })).not.toThrow()
+    expect(() => list.publish(mainView('s2'))).not.toThrow()
     expect(unsupported).toHaveBeenCalledTimes(1)
     expect(String(unsupported.mock.calls[0]?.[0])).toContain('binding')
     expect(sink.order).toEqual([])
@@ -674,7 +675,7 @@ describe('session window observer', () => {
   it('tolerates a service that throws from binding or the window accessor', () => {
     const sink = registrar()
     const registry = createToolCardRegistry({ host: sink.host, servers: () => SERVERS })
-    const list = observableSource<{ current?: unknown }>({ current: 's1' })
+    const list = observableSource<SessionListLike>(mainView('s1'))
     const sessions: SessionsLike = {
       list,
       binding: () => {
@@ -682,7 +683,7 @@ describe('session window observer', () => {
       },
     }
     const stop = startToolCardObserver({ sessions, registry })
-    expect(() => list.publish({ current: 's1' })).not.toThrow()
+    expect(() => list.publish(mainView('s1'))).not.toThrow()
     expect(sink.order).toEqual([])
     stop()
     expect(list.listenerCount()).toBe(0)
@@ -692,18 +693,11 @@ describe('session window observer', () => {
     const sink = registrar()
     const registry = createToolCardRegistry({ host: sink.host, servers: () => SERVERS })
     const unsupported = vi.fn()
-    const sessions = { list: { getSnapshot: () => ({ current: 's1' }) } } as unknown as SessionsLike
+    const sessions = { list: { getSnapshot: () => (mainView('s1')) } } as unknown as SessionsLike
     const stop = startToolCardObserver({ sessions, registry, onUnsupported: unsupported })
     expect(unsupported).toHaveBeenCalledTimes(1)
     expect(String(unsupported.mock.calls[0]?.[0])).toContain('observable list')
     expect(sink.order).toEqual([])
     stop()
-  })
-})
-
-describe('observable source typing', () => {
-  it('exposes the snapshot/subscribe pair the observer consumes', () => {
-    const list: SnapshotSource<{ current?: unknown }> = observableSource({ current: 's1' })
-    expect(list.getSnapshot().current).toBe('s1')
   })
 })
