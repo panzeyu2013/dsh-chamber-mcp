@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
+## [0.3.2] - 2026-12-20
+
+**More import entry points, safer settings saves.** This release lets Codex /
+Claude Code batch import start from the Add server editor, adds browser-local
+config file selection for Codex TOML and JSON/JSONC server maps (Claude Code,
+Cursor, VS Code, OpenCode), and hardens settings saves and background-session
+observation.
+
 ### Added
 
 - Start a Codex / Claude Code batch import from Add server. Review the

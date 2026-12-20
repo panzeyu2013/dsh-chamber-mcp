@@ -1670,8 +1670,8 @@ when it settles.
   disabled entries are default-unpicked but import enabled when picked; future
   workspaces remain OFF and sessions outside every workspace stay invisible.
   After a successful write a result page is always shown (even when every pick
-  imported) with imported/skipped counts, fixed codes and `enabled in all N
-  workspaces`; all-skipped returns to the preview with a stale notice;
+  imported) with imported/skipped counts, fixed codes and `Enabled in all
+  current workspaces (N)`; all-skipped returns to the preview with a stale notice;
   top-level failure stays in the preview (no per-item failed state). The dialog never writes
   official settings/credentials and never enables a workspace from a project
   path.
@@ -2271,7 +2271,7 @@ Codex · /root/.codex/config.toml
 [取消]   [导入 N]
 
 结果页（成功写入后始终显示，即使全部 imported；全 skipped 回 preview+stale）：
-imported N / skipped M；逐项固定原因；enabled in all {N} workspaces
+imported N / skipped M；逐项固定原因；Enabled in all current workspaces ({N})
 N=0 提示；未来 workspace 仍 OFF、无 workspace 的 session 不可见
 ```
 

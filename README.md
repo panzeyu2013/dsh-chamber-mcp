@@ -39,18 +39,18 @@ dsh 0.3.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager
 
 ## 30 秒上手
 
-**v0.3.1 适配 dsh 0.3.0-alpha.1**，需要 Node.js `^24.22.3 || >=26.13.1`、pnpm 和 PATH 中的 `dsh`。如果仍在使用 dsh 0.2.3-alpha.4，请安装 [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9)。
+**v0.3.2 适配 dsh 0.3.0-alpha.1**，需要 Node.js `^24.22.3 || >=26.13.1`、pnpm 和 PATH 中的 `dsh`。如果仍在使用 dsh 0.2.3-alpha.4，请安装 [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9)。
 
-从 v0.3.1 起包名为 `@dsh-chamber/mcp`。GitHub Release 资产沿用 npm 对 scoped 包的扁平化文件名 `dsh-chamber-mcp-<version>.tgz`（v0.3.1 为 `dsh-chamber-mcp-0.3.1.tgz`）；v0.3.1 Release 发布后使用下列 URL 安装：
+从 v0.3.1 起包名为 `@dsh-chamber/mcp`。GitHub Release 资产沿用 npm 对 scoped 包的扁平化文件名 `dsh-chamber-mcp-<version>.tgz`（v0.3.2 为 `dsh-chamber-mcp-0.3.2.tgz`）；使用下列 URL 安装：
 
 ```sh
-dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.1/dsh-chamber-mcp-0.3.1.tgz
+dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.2/dsh-chamber-mcp-0.3.2.tgz
 # 安装后重启 dsh，再打开设置。
 ```
 
 **从旧版 `dsh-chamber-mcp` 迁移**（同一 profile 已安装旧包时）：
 
-- 先卸载旧包，再安装上面的 v0.3.1 资产：`dsh plugin --profile web remove dsh-chamber-mcp`。配置条目 id 仍是 `mcp-scope`。
+- 先卸载旧包，再安装上面的 v0.3.2 资产：`dsh plugin --profile web remove dsh-chamber-mcp`。配置条目 id 仍是 `mcp-scope`。
 - 编辑 `$DSH_HOME/profiles/<profile>/cordis.patch.yml` 中 `id: mcp-scope` 的那一行：把 `name: dsh-chamber-mcp` 改成带引号的 `name: '@dsh-chamber/mcp'`（YAML 中 `@` 开头的值必须加引号），或者删除这一行的 `name` 键、只保留 `id` 与 `config`。
 - 重启 dsh。若不改这一步，loader 会按 name mismatch 跳过整行（默认 `dsh web` 输出不会显示该诊断），原有的 `servers` / `overrides` 不会生效（设置页显示为空配置，数据仍留在文件里）。
 - 在修正该行之前不要通过设置页保存配置；此时设置页看到的是空文档，而旧配置仍在文件里，先修正 patch 行再启动/保存。
@@ -173,7 +173,7 @@ dsh plugin --profile web remove @dsh-chamber/mcp   # 之后重启实例
 | --- | --- |
 | [`docs/README.en.md`](docs/README.en.md) | 本 README 的英文版 |
 | [`docs/design.md`](docs/design.md) | 架构：宿主/浏览器两半、官方实例挂载 + 按工作区注入模型、设置文档、启动时序、OAuth O2、wire 词汇、行为变化账本、UI 布局参考 |
-| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E16 / C1–C6）、已知限制和 0.2.7–0.3.1 验证记录 |
+| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E16 / C1–C6）、已知限制和 0.2.7–0.3.2 验证记录 |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 发布与 CI 运行手册 |
 
 ## License

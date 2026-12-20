@@ -39,18 +39,18 @@ This plugin supplies that missing piece: a **per-workspace injection gate** on t
 
 ## Quick start
 
-**v0.3.1 targets dsh 0.3.0-alpha.1**. Use Node.js `^24.22.3 || >=26.13.1`, pnpm and `dsh` on your PATH. For dsh 0.2.3-alpha.4 use [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9).
+**v0.3.2 targets dsh 0.3.0-alpha.1**. Use Node.js `^24.22.3 || >=26.13.1`, pnpm and `dsh` on your PATH. For dsh 0.2.3-alpha.4 use [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9).
 
-Starting with v0.3.1 the package is `@dsh-chamber/mcp`. The GitHub Release asset keeps npm's flattened scoped-tarball filename pattern `dsh-chamber-mcp-<version>.tgz` (for v0.3.1: `dsh-chamber-mcp-0.3.1.tgz`); once the v0.3.1 Release is published, install it with the URL below:
+Starting with v0.3.1 the package is `@dsh-chamber/mcp`. The GitHub Release asset keeps npm's flattened scoped-tarball filename pattern `dsh-chamber-mcp-<version>.tgz` (for v0.3.2: `dsh-chamber-mcp-0.3.2.tgz`); install it with the URL below:
 
 ```sh
-dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.1/dsh-chamber-mcp-0.3.1.tgz
+dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/releases/download/v0.3.2/dsh-chamber-mcp-0.3.2.tgz
 # Restart dsh after installation, then open Settings.
 ```
 
 **Migrating from the old `dsh-chamber-mcp` package** (same profile already has it installed):
 
-- Remove the old package, then install the v0.3.1 asset above: `dsh plugin --profile web remove dsh-chamber-mcp`. The configuration entry id remains `mcp-scope`.
+- Remove the old package, then install the v0.3.2 asset above: `dsh plugin --profile web remove dsh-chamber-mcp`. The configuration entry id remains `mcp-scope`.
 - Edit the `id: mcp-scope` row in `$DSH_HOME/profiles/<profile>/cordis.patch.yml`: change `name: dsh-chamber-mcp` to the quoted `name: '@dsh-chamber/mcp'` (YAML requires quotes for a value starting with `@`), or delete the row's `name` key and keep only `id` and `config`.
 - Restart dsh. Without this edit the loader skips the whole row as a name mismatch (the default `dsh web` output does not surface that diagnostic), so the existing `servers` / `overrides` do not take effect (Settings shows an empty document while the data stays in the file). Do not save through Settings before fixing the row: the empty document would be written while the old configuration remains in the file.
 
@@ -172,7 +172,7 @@ Removing the package stops the servers and drops the settings section; the data 
 | --- | --- |
 | [`../README.md`](../README.md) | The Chinese README (primary) |
 | [`design.md`](design.md) | Architecture: host/browser halves, mounted-official-instance + per-workspace injection model, settings document, seat lifecycle, OAuth O2, wire vocabulary, behaviour-change ledger, UI layout reference |
-| [`acceptance.md`](acceptance.md) | Requirement/cut matrix (R1–R4 / E1–E16 / C1–C6), known limitations and verification for 0.2.7–0.3.1 |
+| [`acceptance.md`](acceptance.md) | Requirement/cut matrix (R1–R4 / E1–E16 / C1–C6), known limitations and verification for 0.2.7–0.3.2 |
 | [`RELEASE.md`](RELEASE.md) | Release & CI runbook |
 
 ## License
