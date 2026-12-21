@@ -25,6 +25,7 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { mountReal } from '../support/mount-real.ts'
+import { nextTask } from '../support/wait.js'
 import {
   CaptureStore,
   FALLBACK_SECTION_ORDER,
@@ -130,10 +131,6 @@ function snapshot(overrides: Partial<CaptureSnapshot> = {}): CaptureSnapshot {
   return { tools: new Map(), sections: [], resources: new Map(), truncated: false, version: 1, ...overrides }
 }
 
-/** Cordis activates injected child fibers off the current tick; let them land. */
-async function settle(): Promise<void> {
-  for (let i = 0; i < 10; i += 1) await Promise.resolve()
-}
 
 interface Built {
   readonly root: Context
@@ -602,7 +599,7 @@ describe('facade: replayCapturedContext', () => {
       sections: [{ name: 'mcp:srv', order: 3100, text: () => 'instructions' }],
       resources: new Map([['srv', provider]]),
     }))
-    await settle()
+    await nextTask()
     const section = composition.sections.get('mcp:srv')
     const text = section?.text
     expect(section?.order).toBe(3100)
@@ -624,7 +621,7 @@ describe('facade: replayCapturedContext', () => {
       sections: [{ name: 'mcp:srv', order: 3100, text: () => 'x' }],
       resources: new Map([['srv', resourceProvider()]]),
     }))
-    await settle()
+    await nextTask()
     await dispose()
     await agentScope.dispose()
   })
@@ -637,7 +634,7 @@ describe('facade: replayCapturedContext', () => {
       sections: [{ name: 'mcp:srv', order: 3100, text: () => 'x' }],
       resources: new Map([['srv', resourceProvider()]]),
     }), { warn })
-    await settle()
+    await nextTask()
     expect(composition.providers.size).toBe(1)
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('failed to load'))
     await dispose()

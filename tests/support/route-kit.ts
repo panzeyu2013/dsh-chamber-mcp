@@ -3,7 +3,7 @@ import type { HostLogger } from '../../src/log.js'
 import type { ManagerHandle } from '../../src/manager.js'
 import { registerMcpScopeRoutes, type McpScopeRouteOptions } from '../../src/routes.js'
 import type { RuntimeActionResult, RuntimeAuthorizeResult, RuntimePhase } from '../../src/shared/wire.js'
-import { waitFor } from './wait.js'
+import { nextTask, waitFor } from './wait.js'
 
 export interface RegisteredRoute {
   path: string
@@ -37,7 +37,7 @@ export async function mountRoutes(
     } as never)
   }
   registerMcpScopeRoutes(ctx, manager, options.logger, options.routeOptions)
-  if (options.connection === false) await new Promise<void>(resolve => setImmediate(resolve))
+  if (options.connection === false) await nextTask()
   else await waitFor(() => routes.size >= 4, 'the four MCP routes', 5_000)
   return { routes, ctx }
 }

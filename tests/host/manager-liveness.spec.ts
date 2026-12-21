@@ -23,10 +23,11 @@ import {
   phaseOf,
   stdioRow,
   waitFor,
+  waitChainIdle,
 } from '../support/manager-kit.js'
 import { FakeSeat } from '../support/fake-seat.js'
 import { makeLogger } from '../support/fixture-kit.js'
-import { deferred } from '../support/wait.js'
+import { deferred, nextTask } from '../support/wait.js'
 
 /** One streamable-http OAuth row (explicit block enables authorization). */
 function oauthRow(serverName: string): StreamableHttpServerDef {
@@ -512,8 +513,11 @@ describe('manager lanes: capacity, queue deadline and logging (C2)', () => {
       const first = b.manager.restart('qdead')
       await waitFor(() => (b.manager.runtimeStatus().chain?.running.length ?? 0) === 1, 'the running job')
       const second = b.manager.restart('qdead')
-      // Let the queue deadline fire, then release the running teardown.
-      await new Promise((resolve) => setTimeout(resolve, 60))
+      // Wait for the queue-deadline abandon, then release the running teardown.
+      await waitFor(
+        () => b.lines.some((line) => line.message.includes('event=abandoned') && line.message.includes('server=qdead')),
+        'the queued restart was abandoned at its deadline',
+      )
       gate.resolve()
       await expect(second).rejects.toMatchObject({ code: 'timeout' })
       await first
@@ -707,7 +711,7 @@ describe('manager stale activation cleanup (M2)', () => {
       await b.manager.connect('stale')
       await waitFor(() => phaseOf(b, 'stale') === 'connected', 'the remounted generation connected')
       gate.resolve()
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      await nextTask()
       expect(phaseOf(b, 'stale')).toBe('connected')
       expect(b.manager.runtimeStatus('stale').servers[0]?.error).toBeUndefined()
     } finally {
@@ -742,7 +746,7 @@ describe('manager plugin-dispose cleanup latch (M5)', () => {
       // teardown proves quiescence: with the gate still held nothing mounts.
       second.setDoc(docOf([stdioRow('unloadlatch', { cwd: '/tmp' })]))
       second.manager.reconcile()
-      await new Promise((resolve) => setTimeout(resolve, 150))
+      await waitChainIdle(second.manager, 'changed-definition reconcile settled')
       expect(second.seatHistory).toHaveLength(0)
       gate.resolve()
       await waitFor(() => second.seatHistory.length === 1, 'the quiescent changed-definition mount')

@@ -16,6 +16,7 @@ import { McpScopeSection, type McpScopeSectionProps } from '../../src/client/sec
 import { RUNTIME_ACTION_PATH, RUNTIME_STATUS_PATH, RUNTIME_TOOLS_PATH } from '../../src/client/runtime.ts'
 import { McpSectionGlyph } from '../../src/client/tool-card/icon.tsx'
 import { en } from '../../src/client/locales.ts'
+import { nextTask } from '../support/wait.ts'
 import type { McpScopeDoc, ServerDef } from '../../src/shared/model.ts'
 import {
   DEFAULT_TOOL_VIEW_LIMIT,
@@ -126,10 +127,6 @@ const doc = (): McpScopeDoc => ({
   overrides: {},
 })
 
-const flush = async (): Promise<void> => {
-  for (let index = 0; index < 5; index += 1) await Promise.resolve()
-}
-
 const mounted: { effects: (() => void)[] }[] = []
 afterEach(() => {
   for (const entry of mounted.splice(0)) {
@@ -157,7 +154,7 @@ describe('browser entry composition', () => {
     try {
       mounted.push({ effects: harness.effects })
       apply(harness.ctx)
-      await flush()
+      await nextTask()
       const section = harness.specs.find(entry => entry.spec['name'] === 'settings.section')!
       const face = (section.spec['inject'] as () => McpScopeSectionProps)()
       await face.refreshRuntime()
@@ -190,7 +187,7 @@ describe('browser entry composition', () => {
     const unset = vi.spyOn(harness.credentials, 'unset').mockResolvedValueOnce(refused)
     mounted.push({ effects: harness.effects })
     apply(harness.ctx)
-    await flush()
+    await nextTask()
     const section = harness.specs.find(entry => entry.spec['name'] === 'settings.section')!
     const face = (section.spec['inject'] as () => McpScopeFace)()
     const rejected = { ok: false, reason: 'secret-write-failed', refs: ['TOKEN'] }
@@ -211,7 +208,7 @@ describe('browser entry composition', () => {
     const harness = makeCtx({ doc: doc() })
     mounted.push({ effects: harness.effects })
     apply(harness.ctx)
-    await flush()
+    await nextTask()
 
     expect(inject).toEqual([
       'slots',
@@ -272,7 +269,7 @@ describe('browser entry composition', () => {
     const harness = makeCtx({ doc: doc() })
     mounted.push({ effects: harness.effects })
     apply(harness.ctx)
-    await flush()
+    await nextTask()
 
     const icon = harness.specs.find((entry) => entry.spec['name'] === 'settings.section.icon')
     expect(icon, 'no settings.section.icon contribution registered').toBeDefined()
@@ -302,7 +299,7 @@ describe('browser entry composition', () => {
     const harness = makeCtx({ doc: doc() })
     mounted.push({ effects: harness.effects })
     apply(harness.ctx)
-    await flush()
+    await nextTask()
 
     expect(Array.from(harness.remoteEvents.keys())).toEqual(
       expect.arrayContaining([
@@ -326,7 +323,7 @@ describe('browser entry composition', () => {
     const harness = makeCtx({ doc: doc() })
     mounted.push({ effects: harness.effects })
     apply(harness.ctx)
-    await flush()
+    await nextTask()
 
     expect(harness.specs.some((entry) => entry.spec['name'] === 'settings.notice')).toBe(false)
   })
@@ -341,7 +338,7 @@ describe('browser entry composition', () => {
     // it must never throw out of the shell's mount path or become an uncaught
     // microtask error on a later declaration epoch.
     expect(() => apply(harness.ctx)).not.toThrow()
-    await flush()
+    await nextTask()
 
     expect(harness.specs.some((entry) => entry.spec['name'] === 'settings.section')).toBe(false)
     expect(harness.specs.some((entry) => entry.spec['name'] === 'settings.section.icon')).toBe(false)
@@ -358,7 +355,7 @@ describe('browser entry composition', () => {
     const harness = makeCtx({ doc: doc(), sessions, failRegistrations: occupied ? ['tool.call.toolview'] : [] })
     mounted.push({ effects: harness.effects })
     apply(harness.ctx)
-    await flush()
+    await nextTask()
     const rows = harness.specs.filter(entry => entry.spec['name'] === 'tool.call.toolview')
     expect(rows).toHaveLength(occupied ? 0 : 256)
     expect(harness.warns.filter(message => message.includes('generic'))).toHaveLength(1)
@@ -370,7 +367,7 @@ describe('browser entry composition', () => {
     const harness = makeCtx({ doc: doc(), sessions })
     mounted.push({ effects: harness.effects })
     apply(harness.ctx)
-    await flush()
+    await nextTask()
 
     const row = harness.specs.find(
       (entry) => entry.spec['name'] === 'tool.call.toolview' && entry.spec['key'] === 'mcp__fixture__greet',

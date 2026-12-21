@@ -1,4 +1,7 @@
-/** Poll a condition with a real timer; the shared bounded wait for host tests. */
+/**
+ * Poll a condition with a real timer; the shared bounded wait for real
+ * asynchronous outcomes across host and client/jsdom suites.
+ */
 export async function waitFor(
   condition: () => boolean,
   what: string,
@@ -17,8 +20,38 @@ export async function waitFor(
 }
 
 /** Sleep with a real timer. */
-export function sleep(ms: number): Promise<void> {
+function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Test synchronization contract.
+ *
+ * Real asynchronous work (WebCrypto, fetch/route, real file/clipboard I/O,
+ * timers, host subprocess/socket I/O) is awaited through `waitFor`/`waitForValue`
+ * over an observable outcome, or through a test-owned gate whose consumer
+ * completion is observable, or through a controlled/fake clock.
+ *
+ * `nextTask()` yields one event-loop turn. It is the deterministic barrier for
+ * continuations of promises owned by the current test (already-settled mocks
+ * and test-resolved deferred gates), which have no external completion event
+ * beyond their microtask chain. When such a continuation updates React state,
+ * its commit lands on the following turn: use `flush()` (or, preferably,
+ * wait for an observable DOM/state fact). Never use either helper to wait for
+ * real I/O, network, WebCrypto or timers.
+ */
+export function nextTask(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve))
+}
+
+/**
+ * Two event-loop turns: drain a test-owned promise continuation and React's
+ * following commit, and settle React clicks/effects. UI/mock-only; prefer
+ * waiting for an observable fact.
+ */
+export async function flush(): Promise<void> {
+  await nextTask()
+  await nextTask()
 }
 
 /** Options of {@link waitForValue}. */

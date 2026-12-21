@@ -148,8 +148,3 @@ export function expectGlobalEmpty(tools: { get(name: string, scope?: unknown): u
     expect(tools.get(name), 'invariant 2: ' + name + ' must never be global').toBeUndefined()
   }
 }
-
-/** Cordis activates injected child fibers off the current tick; let them land. */
-export async function settle(rounds = 10): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await Promise.resolve()
-}

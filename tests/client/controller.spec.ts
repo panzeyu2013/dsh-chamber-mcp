@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { ImportServerInput } from '../../src/shared/wire.js'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import {
@@ -31,7 +31,7 @@ import {
   type WorkspaceOverrides,
 } from '../../src/shared/model.js'
 import { FakeScope } from '../support/settings-scope.ts'
-import { deferred } from '../support/wait.js'
+import { deferred, nextTask, waitFor } from '../support/wait.js'
 
 const stdioServer = (serverName: string, envKeys: string[] = []): ServerDef => ({
   serverName,
@@ -393,7 +393,7 @@ describe('controller write plan: new fields and template refs', () => {
     const { scope, creds, controller, stop } = makePipeline(prev)
     try {
       creds.values.set('ONLY_TEMPLATE', 'v')
-      await flush()
+      await nextTask()
       expect(await controller.removeServer('a')).toEqual({ ok: true })
       expect(creds.unsetCalls).toEqual(['ONLY_TEMPLATE'])
       expect(scope.mirror.servers).toEqual([])
@@ -420,7 +420,7 @@ describe('controller write plan: new fields and template refs', () => {
     const original = httpRow({ headers: { 'X-Api-Key': '\${credential:AUTH}' } })
     const { scope, controller, stop } = makePipeline(doc([original]))
     try {
-      await flush()
+      await nextTask()
       const next = httpRow({
         headers: { 'X-Api-Key': '\${credential:AUTH}' },
         toolLoading: 'on-demand',
@@ -561,12 +561,6 @@ class FakeCredentials implements CredentialsGateway {
   }
 }
 
-const flush = async (): Promise<void> => {
-  await Promise.resolve()
-  await Promise.resolve()
-  await Promise.resolve()
-}
-
 function makePipeline(
   initial: McpScopeDoc,
   log?: string[],
@@ -581,12 +575,18 @@ function makePipeline(
   return { scope, creds, controller, stop }
 }
 
+const spyLateCleanup = (controller: unknown) =>
+  vi.spyOn(
+    controller as { cleanupLateSecret(ref: string, generation: number): Promise<void> },
+    'cleanupLateSecret',
+  )
+
 describe('McpScopeController save pipeline (FE-4)', () => {
   it('lets a clean edit repair a raw cross-transport row and refuses a raw submitted row', async () => {
     const bad = { ...stdioServer('bad'), url: 'https://example.test/mcp' } as ServerDef
     const { controller, scope, stop } = makePipeline(doc([bad]))
     try {
-      await flush()
+      await nextTask()
       const replaced = await controller.replaceServer('bad', { server: stdioServer('bad'), secrets: [] })
       expect(replaced).toEqual({ ok: true })
       expect((scope.mirror.servers[0] as { url?: string }).url).toBeUndefined()
@@ -607,7 +607,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
       httpRow({ serverName: name, oauth: { clientId: 'c', credentialKey: 'mcp-client/other' } })
     const { controller, scope, stop } = makePipeline(doc([foreign('h'), foreign('g')]))
     try {
-      await flush()
+      await nextTask()
       // M4: validateDoc is ROW-LEVEL grammar only. Migrating ONE row must not be
       // blocked by the OTHER foreign row (previously every write answered
       // `invalid`, so the promised in-UI migration path was unusable).
@@ -639,7 +639,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
     expect(validateDoc(initial)).toEqual([])
     const { controller, scope, stop } = makePipeline(initial)
     try {
-      await flush()
+      await nextTask()
       const edited = httpRow({ serverName: 'one', oauth: { clientId: 'c2', credentialKey: shared } })
       expect(await controller.replaceServer('one', { server: edited, secrets: [] })).toEqual({ ok: true })
       // Toggle and removal are not locked either: the user can repair the
@@ -744,7 +744,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
           { ref: 'B', value: 'b' },
         ],
       })
-      await flush() // let set(A) reach its gate
+      await nextTask() // let set(A) reach its gate
       // another writer commits while this save is mid-flight (revision 1 → 2)
       scope.applyExternal(doc([stdioServer('other')]))
       gate.resolve()
@@ -769,7 +769,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
         server: stdioServer('git', [ref]),
         secrets: [{ ref, value: 'new-secret' }],
       })
-      await flush()
+      await nextTask()
       gate.resolve({}) // describe answered but has no view: unknown, not unset
       const outcome = await pending
       expect(outcome.ok).toBe(false)
@@ -794,7 +794,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
     const controller = new McpScopeController(scope, creds)
     const stop = controller.start()
     try {
-      await flush()
+      await nextTask()
       expect(controller.store.getSnapshot().credentials['OLD']?.configured).toBe(true)
       scope.refuseNext = true
       const outcome = await controller.addServer({
@@ -818,7 +818,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
     const { scope, creds, controller, stop } = makePipeline(doc([removed]), log)
     try {
       creds.values.set('X', 'x')
-      await flush()
+      await nextTask()
       const outcome = await controller.removeServer('gone')
       expect(outcome).toEqual({ ok: true })
       expect(scope.mirror.servers).toEqual([])
@@ -832,7 +832,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
   it('toggle works for a serverName colliding with an Object.prototype member (F1)', async () => {
     const { scope, controller, stop } = makePipeline(doc([stdioServer('toString')]))
     try {
-      await flush()
+      await nextTask()
       // Enabling writes an OWN record and flips the read (absence is the
       // default-off state, so the record is what makes it enabled).
       const on = await controller.toggleWorkspace('ws1', 'toString', true)
@@ -857,7 +857,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
       doc([removed, keep], { ws1: { gone: true, keep: true }, ws2: { gone: true } }),
     )
     try {
-      await flush()
+      await nextTask()
       const outcome = await controller.removeServer('gone')
       expect(outcome).toEqual({ ok: true })
       // ws1 keeps its 'keep' row; ws2's row was emptied by the prune and dropped.
@@ -875,7 +875,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
     const existing = stdioServer('existing', ['SHARED'])
     const { scope, creds, controller, stop } = makePipeline(doc([existing]))
     try {
-      await flush()
+      await nextTask()
       scope.refuseNext = true
       const outcome = await controller.addServer({
         server: stdioServer('git'),
@@ -911,7 +911,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
     const { scope, creds, controller, stop } = makePipeline(doc([stdioServer('a', ['X']), stdioServer('b')]))
     try {
       creds.values.set('X', 'x')
-      await flush()
+      await nextTask()
       const outcome = await controller.replaceServer('a', {
         server: stdioServer('a', ['X', 'Y']),
         secrets: [{ ref: 'Y', value: 'y' }],
@@ -1073,7 +1073,7 @@ describe('McpScopeController save pipeline (FE-4)', () => {
       expect(outcome).toEqual({ ok: false, reason: 'secret-write-failed', refs: ['LATE'] })
       expect(creds.values.has('LATE')).toBe(false)
       gate.resolve(undefined)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await waitFor(() => creds.unsetCalls.includes('LATE'), 'late secret cleanup')
       // The doc mutation was never attempted, so the late literal has no
       // reference: best-effort cleanup removed it.
       expect(creds.values.has('LATE')).toBe(false)
@@ -1090,15 +1090,15 @@ describe('McpScopeController save pipeline (FE-4)', () => {
       const gate = deferred<void>()
       scope.mutateGates.push(gate)
       const first = controller.toggleWorkspace('ws-a', 'a', true)
-      await flush()
+      await nextTask()
       const second = controller.toggleWorkspace('ws-b', 'a', true)
-      await flush()
+      await nextTask()
       // The second write waits for the first controller-level slot; without
       // the shared tail it would already have read revision 1.
       expect(scope.mutateCalls).toHaveLength(1)
       gate.resolve(undefined)
       await first
-      await flush()
+      await nextTask()
       expect(scope.mutateCalls).toHaveLength(2)
       expect(scope.mutateCalls[1]!.expectedRevision).toBe(2)
       await Promise.all([first, second])
@@ -1405,7 +1405,7 @@ describe('McpScopeController credential clearing', () => {
       creds.unsetFail.clear()
       await expect(controller.unsetCredential('TOKEN')).resolves.toEqual({ ok: true })
       expect(creds.unsetCalls).toEqual(['TOKEN', 'TOKEN'])
-      await flush()
+      await nextTask()
       expect(controller.store.getSnapshot().credentials['TOKEN']?.configured).toBe(false)
     } finally {
       stop()
@@ -1423,26 +1423,26 @@ describe('McpScopeController credential refresh (FE-6)', () => {
       creds.describeDeferred.push(first)
       // doc change → run 1 describes [A]
       scope.applyExternal(doc([stdioServer('s', ['A'])]))
-      await flush()
+      await nextTask()
       expect(creds.describeCalls.at(-1)).toEqual(['A'])
 
       const second = deferred<Record<string, CredentialInfo>>()
       creds.describeDeferred.push(second)
       // doc moves again while run 1 is in flight → run 2 describes [A, B]
       scope.applyExternal(doc([stdioServer('s', ['A', 'B'])]))
-      await flush()
+      await nextTask()
       expect(creds.describeCalls.at(-1)).toEqual(['A', 'B'])
 
       // run 2 settles first with both views
       second.resolve({ A: aView, B: bView })
-      await flush()
+      await nextTask()
       let snapshot = controller.store.getSnapshot()
       expect(Object.keys(snapshot.credentials).sort()).toEqual(['A', 'B'])
       expect(snapshot.credentialsAt).toBe(1)
 
       // run 1 settles late with the stale [A]-only view: it must NOT publish
       first.resolve({ A: aView })
-      await flush()
+      await nextTask()
       snapshot = controller.store.getSnapshot()
       expect(Object.keys(snapshot.credentials).sort()).toEqual(['A', 'B'])
       expect(snapshot.credentialsAt).toBe(1) // stale run did not bump the counter
@@ -1456,11 +1456,11 @@ describe('McpScopeController credential refresh (FE-6)', () => {
     try {
       const before = creds.describeCalls.length
       controller.onCredentialRefUpdated('A') // not in the map yet (describe pending/failed)
-      await flush()
+      await nextTask()
       expect(creds.describeCalls.length).toBeGreaterThan(before)
       const unrelated = creds.describeCalls.length
       controller.onCredentialRefUpdated('UNRELATED') // not referenced by the doc
-      await flush()
+      await nextTask()
       expect(creds.describeCalls.length).toBe(unrelated)
     } finally {
       stop()
@@ -1481,7 +1481,7 @@ describe('late credential cleanup safety', () => {
       })
       expect(outcome).toEqual({ ok: false, reason: 'secret-write-failed', refs: ['SHARED'] })
       gate.resolve(undefined)
-      await flush()
+      await waitFor(() => creds.values.get('SHARED') === 'new', 'late credential set landed')
       expect(creds.unsetCalls).toEqual([])
       expect(creds.values.get('SHARED')).toBe('new')
     } finally {
@@ -1493,6 +1493,7 @@ describe('late credential cleanup safety', () => {
     const initial = doc([stdioServer('keep', ['TOKEN'])])
     const { creds, controller, stop } = makePipeline(initial, undefined, 'ready', { writeBudgetMs: 25 })
     try {
+      const cleanup = spyLateCleanup(controller)
       const gate = deferred<void>()
       creds.setGates.set('TOKEN', gate)
       const changed: ServerDef = {
@@ -1509,7 +1510,8 @@ describe('late credential cleanup safety', () => {
       })
       expect(outcome).toEqual({ ok: false, reason: 'secret-write-failed', refs: ['TOKEN'] })
       gate.resolve(undefined)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await waitFor(() => cleanup.mock.calls.length === 1, 'late cleanup inspected')
+      await (cleanup.mock.results[0]!.value as Promise<void>)
       // The document references TOKEN, so the late literal must stay.
       expect(creds.unsetCalls).not.toContain('TOKEN')
       expect(creds.values.has('TOKEN')).toBe(true)
@@ -1521,6 +1523,7 @@ describe('late credential cleanup safety', () => {
   it('does not let an earlier timed-out set delete a retried credential', async () => {
     const { creds, controller, stop } = makePipeline(doc([]), undefined, 'ready', { writeBudgetMs: 25 })
     try {
+      const cleanup = spyLateCleanup(controller)
       const gate = deferred<void>()
       creds.setGates.set('R', gate)
       const first = await controller.addServer({
@@ -1535,7 +1538,8 @@ describe('late credential cleanup safety', () => {
       })
       expect(second).toEqual({ ok: true })
       gate.resolve(undefined)
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await waitFor(() => cleanup.mock.calls.length === 1, 'late cleanup inspected')
+      await (cleanup.mock.results[0]!.value as Promise<void>)
       // A newer generation for the same ref supersedes the late cleanup.
       expect(creds.unsetCalls).not.toContain('R')
       expect(creds.values.has('R')).toBe(true)

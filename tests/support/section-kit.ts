@@ -1,7 +1,8 @@
 /** Shared action/mount helpers for the settings-section render suites. */
 import { expect } from 'vitest'
 import { buttonsOf, mountSection as mountShared, type Harness, type MountOptions } from './section-harness.tsx'
-import { flush, httpServer, overridesOf, runtimeWith, stdioServer, t } from './section-fixtures.ts'
+import { httpServer, overridesOf, runtimeWith, stdioServer, t } from './section-fixtures.ts'
+import { flush, waitFor } from './wait.ts'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import type { McpScopeDoc } from '../../src/shared/model.ts'
 import type { SaveOutcome, ServerSaveInput } from '../../src/client/controller.ts'
@@ -70,10 +71,11 @@ export function serverRow(mounted: Mounted, name: string): HTMLElement {
 
 export async function openServer(mounted: Mounted, name: string): Promise<HTMLElement> {
   serverRow(mounted, name).querySelector('button')!.click()
-  await flush()
-  const detail = mounted.host.querySelector<HTMLElement>('[data-mcp-server-detail]')
-  if (detail === null) throw new Error('missing detail for ' + name)
-  return detail
+  const find = (): HTMLElement | null =>
+    Array.from(mounted.host.querySelectorAll<HTMLElement>('[data-mcp-server-detail]'))
+      .find((detail) => detail.dataset.mcpServerDetail === name) ?? null
+  await waitFor(() => find() !== null, 'detail for ' + name)
+  return find()!
 }
 
 export async function openWorkspacesTab(mounted: Mounted): Promise<void> {
@@ -82,7 +84,10 @@ export async function openWorkspacesTab(mounted: Mounted): Promise<void> {
   )
   if (tab === undefined) throw new Error('missing workspaces tab')
   tab.click()
-  await flush()
+  await waitFor(
+    () => mounted.host.querySelector('[data-mcp-workspaces-view]') !== null,
+    'workspaces view',
+  )
 }
 
 export function dialog(): HTMLElement {
@@ -104,18 +109,16 @@ export function labelCheckbox(root: ParentNode, text: string): HTMLInputElement 
 export interface OpenImportOptions {
   /** Import entry label; defaults to the frozen English action key. */
   actionLabel?: string
-  /** Wait after clicking the entry before reading the dialog. */
-  settleMs: number
 }
 
 export async function openImport(
   mounted: Mounted,
-  { actionLabel = t('importScan.action'), settleMs }: OpenImportOptions,
+  { actionLabel = t('importScan.action') }: OpenImportOptions = {},
 ): Promise<HTMLElement> {
   const button = buttonByText(mounted.host, actionLabel)
   expect(button, 'import entry button').toBeDefined()
   button!.click()
-  await flush(settleMs)
+  await waitFor(() => document.querySelector('[role="dialog"]') !== null, 'import dialog')
   return dialog()
 }
 
@@ -127,4 +130,4 @@ export const WS = [
   { workspaceId: 'ws-c', title: 'gamma', path: '/proj/gamma' },
 ]
 
-export { buttonsOf, flush, httpServer, overridesOf, runtimeWith, stdioServer, t }
+export { buttonsOf, flush, httpServer, overridesOf, runtimeWith, stdioServer, t, waitFor }

@@ -27,6 +27,20 @@ import { waitFor } from './wait.js'
 export { waitFor } from './wait.js'
 export type { LoggedLine } from './fixture-kit.js'
 
+/** True once the manager's scheduler projection reports no queued/running job. */
+const chainIdle = (handle: Pick<ManagerHandle, 'runtimeStatus'>): boolean => {
+  const chain = handle.runtimeStatus().chain
+  return chain !== undefined && chain.queued === 0 && chain.running.length === 0
+}
+
+/** Wait for the manager scheduler chain to settle. */
+export async function waitChainIdle(
+  handle: Pick<ManagerHandle, 'runtimeStatus'>,
+  what: string,
+): Promise<void> {
+  await waitFor(() => chainIdle(handle), what)
+}
+
 /** One published capture generation recorded by the applier stub. */
 interface RecordedSync extends ServerStateInput {
   serverName: string

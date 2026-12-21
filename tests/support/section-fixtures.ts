@@ -11,8 +11,6 @@ function translate(dictionary: Record<string, string> = en) {
 
 export const t = translate()
 
-/** Yield for async actions and effects after the section's synchronous mount. */
-export const flush = (ms = 2): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** One stdio definition with the section tests' short argument fixture. */
 export const stdioServer = (

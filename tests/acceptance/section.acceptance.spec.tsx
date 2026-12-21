@@ -23,6 +23,7 @@ import {
   setValue,
   stdioServer,
   t as text,
+  waitFor,
 } from '../support/section-kit.ts'
 import {
   cleanupSections,
@@ -186,8 +187,14 @@ describe('acceptance correctness: off-by-default and optimistic writes', () => {
     scopeSwitch('beta').click()
     await flush()
     failBatch({ ok: false, reason: 'conflict' })
-    await flush()
-    await flush()
+    await waitFor(
+      () => scopeSwitch('alpha').checked === false
+        && scopeSwitch('beta').checked === true
+        && scopeSwitch('gamma').checked === false
+        && mounted.text().includes(text('error.conflict'))
+        && buttonByText(mounted.host, text('action.retry')) !== undefined,
+      'failed bulk write rolled back with conflict notice and retry',
+    )
     expect(scopeSwitch('alpha').checked).toBe(false)
     expect(scopeSwitch('beta').checked).toBe(true)
     expect(scopeSwitch('gamma').checked).toBe(false)

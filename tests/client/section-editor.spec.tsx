@@ -10,13 +10,12 @@ import type { ServerSaveInput } from '../../src/client/controller.ts'
 import { deriveCredentialKeyFromName } from '../../src/client/credential-key.ts'
 import type { ServerDef } from '../../src/shared/model.ts'
 import { cleanupSections } from '../support/section-harness.tsx'
-import { deferred } from '../support/wait.ts'
+import { deferred, flush, nextTask, waitFor } from '../support/wait.ts'
 import {
   buttonByText,
   buttonsOf,
   CONFLICT,
   dialog,
-  flush,
   mountSection,
   openServer,
   runtimeWith,
@@ -52,27 +51,38 @@ describe('editor', () => {
     const click = vi.spyOn(input, 'click')
     buttonByText(dialog(), t('import.chooseFile'))!.click()
     expect(click).toHaveBeenCalledOnce()
-    const choose = async (text: () => Promise<string>, size = 50) => {
+    const choose = (text: () => Promise<string>, size = 50) => {
       Object.defineProperty(input, 'files', { configurable: true, value: [{ text, size }] })
       input.dispatchEvent(new Event('change', { bubbles: true }))
-      await flush()
     }
     return { mounted, choose }
   }
 
   it('keeps a local configuration out of the text box and only fills the chosen draft', async () => {
     const { mounted, choose } = await openFilePicker()
-    await choose(async () => '{"servers":{"first":{"command":"node"}}}')
+    choose(async () => '{"servers":{"first":{"command":"node"}}}')
+    await waitFor(
+      () => buttonByText(dialog(), t('editor.importUse', { name: 'first' })) !== undefined,
+      'first file candidate',
+    )
     expect(dialog().querySelector('textarea')!.hidden).toBe(true)
     expect(buttonByText(dialog(), t('import.parse'))).toBeUndefined()
     buttonByText(dialog(), t('import.backToPaste'))!.click()
-    await flush()
+    await waitFor(() => dialog().querySelector('textarea')!.hidden === false, 'paste mode restored')
     expect(dialog().querySelector('textarea')!.hidden).toBe(false)
-    await choose(async () => '[mcp_servers.demo]\ncommand = "node"\nenabled = false\nenv = { KEY = "CANARY" }')
+    choose(async () => '[mcp_servers.demo]\ncommand = "node"\nenabled = false\nenv = { KEY = "CANARY" }')
+    await waitFor(
+      () => buttonByText(dialog(), t('editor.importUse', { name: 'demo' })) !== undefined,
+      'demo file candidate',
+    )
     expect(dialog().querySelector('textarea')!.value).toBe('')
     expect(dialog().textContent).not.toContain('CANARY')
     buttonByText(dialog(), t('editor.importUse', { name: 'demo' }))!.click()
-    await flush()
+    await waitFor(
+      () => (document.getElementById('mcp-scope-editor-name') as HTMLInputElement).value === 'demo'
+        && document.querySelector('[role="dialog"]') === null,
+      'chosen file imported into the draft',
+    )
     expect(mounted.host.querySelector<HTMLInputElement>('#mcp-scope-editor-name')!.value).toBe('demo')
     expect(mounted.host.querySelector<HTMLInputElement>('#mcp-scope-editor-command')!.value).toBe('node')
     expect(mounted.text()).toContain(t('editor.importedDisabled'))
@@ -84,18 +94,22 @@ describe('editor', () => {
   it('bounds file reads, handles I/O errors, and ignores stale results after typing or closing', async () => {
     const { mounted, choose } = await openFilePicker()
     const text = vi.fn(async () => 'oversize')
-    await choose(text, 4 * 1024 * 1024 + 1)
+    choose(text, 4 * 1024 * 1024 + 1)
+    await waitFor(() => dialog().textContent?.includes(t('import.fileLimit')) === true, 'file limit error')
     expect(text).not.toHaveBeenCalled()
     expect(dialog().textContent).toContain(t('import.fileLimit'))
-    await choose(async () => { throw new Error('CANARY') })
+    choose(async () => { throw new Error('CANARY') })
+    await waitFor(() => dialog().textContent?.includes(t('import.readFailed')) === true, 'file read failure')
     expect(dialog().textContent).toContain(t('import.readFailed'))
     expect(dialog().textContent).not.toContain('CANARY')
-    await choose(async () => JSON.stringify({ servers: Object.fromEntries(
+    choose(async () => JSON.stringify({ servers: Object.fromEntries(
       Array.from({ length: 257 }, (_, i) => ['s' + i, { command: 'node' }]),
     ) }))
+    await waitFor(() => dialog().textContent?.includes(t('importScan.error.tooMany')) === true, 'file entry limit')
     expect(dialog().textContent).toContain(t('importScan.error.tooMany'))
     const pending = deferred<string>()
-    await choose(() => pending.promise)
+    choose(() => pending.promise)
+    await waitFor(() => dialog().textContent?.includes(t('import.reading')) === true, 'reading state')
     expect(dialog().textContent).toContain(t('import.reading'))
     setValue(dialog().querySelector('textarea')!, 'new input')
     pending.resolve('{"servers":{"late":{"command":"node"}}}')
@@ -103,13 +117,13 @@ describe('editor', () => {
     expect(dialog().querySelector('textarea')!.value).toBe('new input')
     expect(dialog().textContent).not.toContain('late')
     const another = deferred()
-    await choose(async () => { await another.promise; throw new Error('CANARY') })
+    choose(async () => { await another.promise; throw new Error('CANARY') })
     dialog().querySelector<HTMLButtonElement>('button[aria-label]')!.click()
-    await flush()
+    await waitFor(() => document.querySelector('[role="dialog"]') === null, 'dialog closed')
     another.resolve()
     await flush()
     buttonByText(mounted.host, t('add.importConfig'))!.click()
-    await flush()
+    await waitFor(() => document.querySelector('[role="dialog"]') !== null, 'dialog reopened')
     expect(dialog().textContent).not.toContain(t('import.readFailed'))
     expect(mounted.calls.writes).toEqual([])
   })
@@ -171,7 +185,12 @@ describe('editor', () => {
     setValue(document.getElementById('mcp-scope-editor-name') as HTMLInputElement, 'github')
     setValue(document.getElementById('mcp-scope-editor-command') as HTMLInputElement, 'npx')
     buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-    await flush()
+    await waitFor(
+      () => added.length === 1
+        && mounted.host.querySelector('[data-mcp-server-detail="github"]') !== null
+        && tested.includes('github'),
+      'saved server detail and auto-test',
+    )
     expect(added).toHaveLength(1)
     expect(added[0]!.server.serverName).toBe('github')
     expect(mounted.host.querySelector('[data-mcp-server-detail="github"]')).not.toBeNull()
@@ -207,7 +226,12 @@ describe('editor', () => {
     buttonByText(detail, t('server.edit'))!.click()
     await flush()
     buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-    await flush()
+    await waitFor(
+      () => replaced.length === 1
+        && mounted.host.querySelector('[data-mcp-server-detail="alpha"]') !== null,
+      'saved disabled server detail',
+    )
+    await nextTask()
     expect(replaced).toHaveLength(1)
     const input = (replaced[0] as [string, ServerSaveInput])[1]
     expect(input.enabled).toBeUndefined()
@@ -288,9 +312,11 @@ describe('editor', () => {
     await flush()
     expect(advanced.getAttribute('aria-expanded')).toBe('false')
     buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-    await flush()
+    await waitFor(
+      () => document.activeElement?.id === 'mcp-scope-editor-tool-call-timeout',
+      'focus on the first invalid tool-call timeout',
+    )
     expect(advanced.getAttribute('aria-expanded')).toBe('true')
-    await new Promise((resolve) => setTimeout(resolve, 10))
     expect(document.activeElement?.id).toBe('mcp-scope-editor-tool-call-timeout')
   })
 
@@ -480,7 +506,10 @@ describe('editor', () => {
       'input[aria-label="' + t('server.workspacesTitle') + ': beta"]',
     )!
     input.click()
-    await flush()
+    await waitFor(
+      () => mounted.text().includes(t('error.conflict')),
+      'failed toggle notice',
+    )
     expect(
       detail.querySelector<HTMLInputElement>(
         'input[aria-label="' + t('server.workspacesTitle') + ': beta"]',
@@ -511,7 +540,10 @@ describe('editor', () => {
     detail
       .querySelector<HTMLInputElement>('input[aria-label="' + t('server.workspacesTitle') + ': gamma"]')!
       .click()
-    await flush()
+    await waitFor(
+      () => calls === 2 && !mounted.text().includes(t('section.saving')),
+      'both queued writes settled and saving cleared',
+    )
     expect(calls).toBe(2)
     expect(mounted.text()).toContain(t('error.saveFailed'))
     expect(mounted.text()).not.toContain(t('section.saving'))
@@ -539,14 +571,17 @@ describe('editor', () => {
     detail
       .querySelector<HTMLInputElement>('input[aria-label="' + t('server.workspacesTitle') + ': gamma"]')!
       .click()
-    await flush()
+    await waitFor(
+      () => order.length === 1 && mounted.text().includes(t('section.saving')),
+      'first queued write in flight',
+    )
     expect(order).toEqual(['ws-b'])
     expect(mounted.text()).toContain(t('section.saving'))
     resolvers[0]!()
-    await flush()
+    await waitFor(() => order.length === 2, 'second queued write starts after the first')
     expect(order).toEqual(['ws-b', 'ws-c'])
     resolvers[1]!()
-    await flush()
+    await waitFor(() => !mounted.text().includes(t('section.saving')), 'write queue settled')
   })
 
   it('opens edit mode with the definition and warns on rename', async () => {
@@ -575,7 +610,11 @@ describe('editor', () => {
     await flush()
     expect(mounted.text()).toContain(t('editor.renameWarning', { old: 'alpha', new: 'renamed' }))
     buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-    await flush()
+    await waitFor(
+      () => replaced.length === 1
+        && mounted.host.querySelector('[data-mcp-server-detail="renamed"]') !== null,
+      'renamed server detail',
+    )
     expect(replaced).toHaveLength(1)
     expect((replaced[0] as [string, ServerSaveInput])[0]).toBe('alpha')
     expect((replaced[0] as [string, ServerSaveInput])[1].server.serverName).toBe('renamed')
@@ -598,10 +637,13 @@ describe('editor', () => {
     await flush()
     const detail = await openServer(mounted, 'alpha')
     buttonByText(detail, t('tools.title'))!.click()
-    await flush()
+    await waitFor(
+      () => detail.querySelector('input[aria-label="' + t('server.toolsSearch') + '"]') !== null,
+      'tool list loaded',
+    )
     const search = detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.toolsSearch') + '"]')!
     setValue(search, 'zzz')
-    await flush()
+    await waitFor(() => detail.textContent?.includes(t('tools.noMatch')) === true, 'no-match state')
     expect(detail.textContent).toContain(t('tools.noMatch'))
   })
 
@@ -623,15 +665,19 @@ describe('editor', () => {
     buttonByText(detail, t('server.remove'))!.click()
     await flush()
     buttonByText(dialog(), t('server.removeAction'))!.click()
-    await flush()
+    await waitFor(() => buttonByText(dialog(), t('action.dismiss')) !== undefined, 'pending removal dialog')
     const dismiss = buttonByText(dialog(), t('action.dismiss'))
     expect(dismiss).not.toBeNull()
     expect(dismiss!.disabled).toBe(false)
     dismiss!.click()
-    await flush()
+    await waitFor(() => document.querySelector('[role="dialog"]') === null, 'dialog dismissed')
     expect(document.querySelector('[role="dialog"]')).toBeNull()
     release()
-    await flush()
+    await waitFor(
+      () => mounted.text().includes(t('toast.removed', { name: 'alpha' }))
+        && mounted.host.querySelector('[data-mcp-server-detail="alpha"]') !== null,
+      'older removal finished',
+    )
     expect(mounted.host.querySelector('[data-mcp-server-detail="alpha"]')).not.toBeNull()
     expect(mounted.text()).toContain(t('toast.removed', { name: 'alpha' }))
   })
@@ -666,7 +712,7 @@ describe('editor', () => {
     await flush()
     expect(dialog().textContent).toContain(t('server.removeTitle', { name: 'beta' }))
     releaseAlpha()
-    await flush()
+    await waitFor(() => mounted.text().includes(t('toast.removed', { name: 'alpha' })), 'older removal finished')
     expect(dialog().textContent).toContain(t('server.removeTitle', { name: 'beta' }))
   })
 
@@ -690,10 +736,17 @@ describe('editor', () => {
     buttonByText(detail, t('server.remove'))!.click()
     await flush()
     buttonByText(dialog(), t('server.removeAction'))!.click()
-    await flush()
+    await waitFor(() => buttonByText(mounted.host, t('action.retry')) !== undefined, 'removal failure retry')
     expect(attempts).toBe(1)
     buttonByText(mounted.host, t('action.retry'))!.click()
-    await flush()
+    await waitFor(
+      () => attempts === 2 && mounted.host.querySelector('[data-server="alpha"]') === null,
+      'retried removal completed',
+    )
+    await waitFor(
+      () => (document.activeElement?.textContent ?? '').includes(t('add.add')),
+      'focus returned to the list action',
+    )
     expect(attempts).toBe(2)
     expect(mounted.host.querySelector('[data-server="alpha"]')).toBeNull()
     expect(document.activeElement?.textContent ?? '').toContain(t('add.add'))
@@ -717,7 +770,12 @@ describe('editor', () => {
     await flush()
     expect(dialog()).toBeDefined()
     buttonByText(dialog(), t('server.removeAction'))!.click()
-    await flush()
+    await waitFor(
+      () => calls.length === 1
+        && document.querySelector('[role="dialog"]') === null
+        && mounted.text().includes(t('toast.removed', { name: 'alpha' })),
+      'removal completed and dialog closed',
+    )
     expect(calls).toEqual(['alpha'])
     expect(document.querySelector('[role="dialog"]')).toBeNull()
     expect(mounted.host.querySelector('[data-mcp-server-detail]')).toBeNull()
@@ -835,7 +893,7 @@ describe('editor: advanced fields', () => {
       // The migration is VISIBLE: a fixed notice, never a silent rewrite.
       expect(mounted.text()).toContain(t('auth.keyMigrated'))
       buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-      await flush()
+      await waitFor(() => replaced.length === 1, 'replaceServer with the derived key')
       expect(replaced).toHaveLength(1)
       const [oldName, input] = replaced[0] as [string, ServerSaveInput]
       expect(oldName).toBe('legacy')
@@ -845,6 +903,56 @@ describe('editor: advanced fields', () => {
       expect(key).toMatch(/^mcp-client\/mcp-scope-[0-9a-f]{16}$/)
       expect(key).toBe(await deriveCredentialKeyFromName('legacy'))
     } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('waits for a delayed derived credential key before replacing the row', async () => {
+    const realDigest = webcrypto.subtle.digest.bind(webcrypto.subtle)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    vi.stubGlobal('crypto', {
+      getRandomValues: webcrypto.getRandomValues.bind(webcrypto),
+      subtle: {
+        digest: async (algorithm: AlgorithmIdentifier, data: BufferSource) => {
+          await gate
+          return realDigest(algorithm, data)
+        },
+      },
+    })
+    try {
+      const replaced: unknown[][] = []
+      const mounted = mountSection(
+        { servers: [oauthHttp('legacy', 'mcp-client/other')], overrides: {} },
+        {
+          replaceServer: async (...args) => {
+            replaced.push(args)
+            return { ok: true }
+          },
+        },
+        { wsItems: WS, runtime: runtimeWith('legacy') },
+      )
+      await flush()
+      const detail = await openServer(mounted, 'legacy')
+      buttonByText(detail, t('server.edit'))!.click()
+      await flush()
+      buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
+      await waitFor(
+        () => buttonByText(mounted.host, t('state.saving'))?.disabled === true,
+        'saving state while the digest is pending',
+      )
+      expect(replaced).toHaveLength(0)
+      release()
+      await waitFor(() => replaced.length === 1, 'replaceServer after the digest resolves')
+      const [oldName, input] = replaced[0] as [string, ServerSaveInput]
+      expect(oldName).toBe('legacy')
+      expect((input.server as { oauth?: { credentialKey?: string } }).oauth?.credentialKey).toMatch(
+        /^mcp-client\/mcp-scope-[0-9a-f]{16}$/,
+      )
+    } finally {
+      release()
       vi.unstubAllGlobals()
     }
   })
@@ -1094,7 +1202,7 @@ describe('editor: advanced fields', () => {
       document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
       await flush()
       buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-      await flush()
+      await waitFor(() => saved.length === 1, 'save with OAuth off')
       expect(saved).toHaveLength(1)
       expect((saved[0] as { oauth?: unknown }).oauth).toBeUndefined()
       mounted.commitDoc({ servers: [saved[0]!], overrides: {}, disabled: {} })
@@ -1111,7 +1219,7 @@ describe('editor: advanced fields', () => {
       document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
       await flush()
       buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-      await flush()
+      await waitFor(() => saved.length === 2, 'save with the derived key')
       expect(saved).toHaveLength(2)
       const reopenedKey = (saved[1] as { oauth?: { credentialKey?: string } }).oauth?.credentialKey
       expect(reopenedKey).toMatch(/^mcp-client\/mcp-scope-[0-9a-f]{16}$/)
@@ -1150,7 +1258,7 @@ describe('editor: advanced fields', () => {
       await flush()
       // ONE: the first edit persists the derived key (rename keeps the grant).
       buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-      await flush()
+      await waitFor(() => saved.length === 1, 'first derived-key save')
       expect(saved).toHaveLength(1)
       const persisted = (saved[0] as { oauth?: { credentialKey?: string } }).oauth?.credentialKey
       expect(persisted).toBe(await deriveCredentialKeyFromName('remote'))
@@ -1165,7 +1273,7 @@ describe('editor: advanced fields', () => {
       document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
       await flush()
       buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-      await flush()
+      await waitFor(() => saved.length === 2, 'save with OAuth off')
       expect(saved).toHaveLength(2)
       expect((saved[1] as { oauth?: unknown }).oauth).toBeUndefined()
       mounted.commitDoc({ servers: [saved[1]!], overrides: {}, disabled: {} })
@@ -1182,7 +1290,7 @@ describe('editor: advanced fields', () => {
       document.getElementById('mcp-scope-editor-oauth-enabled')!.click()
       await flush()
       buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-      await flush()
+      await waitFor(() => saved.length === 3, 'save after re-enabling OAuth')
       expect(saved).toHaveLength(3)
       const reopened = (saved[2] as { oauth?: { credentialKey?: string } }).oauth?.credentialKey
       expect(reopened).toBe(persisted)
@@ -1205,15 +1313,15 @@ describe('configuration previews', () => {
     setValue(input('name'), 'pasted')
     const readText = vi.fn<() => Promise<string>>()
     vi.stubGlobal('navigator', { clipboard: { readText } })
-    const paste = async (key: 'add.pasteCommand' | 'add.pasteEnv' | 'add.pasteHeaders', text: string) => {
+    const paste = (key: 'add.pasteCommand' | 'add.pasteEnv' | 'add.pasteHeaders', text: string) => {
       readText.mockResolvedValueOnce(text)
       buttonByText(mounted.host, t(key))!.click()
-      await flush()
     }
     try {
       const local = transport === 'stdio'
       if (local) {
-        await paste('add.pasteCommand', 'node "app path/index.js" --verbose')
+        paste('add.pasteCommand', 'node "app path/index.js" --verbose')
+        await waitFor(() => input('command').value === 'node', 'pasted command')
         expect(input('command').value).toBe('node')
         expect(mounted.text()).toContain(t('paste.argsImported', { count: 2 }))
       } else {
@@ -1222,13 +1330,25 @@ describe('configuration previews', () => {
         setValue(input('url'), 'https://example.test/mcp')
       }
       const key = local ? 'add.pasteEnv' : 'add.pasteHeaders'
-      await paste(key, '   ')
+      paste(key, '   ')
+      await waitFor(() => mounted.text().includes(t('paste.noneFound')), 'empty credential paste')
       expect(mounted.text()).toContain(t('paste.noneFound'))
-      await paste(key, local ? 'API_KEY=private-one' : 'Api-Key: private-one')
-      await paste(key, local ? 'AUTH_TOKEN=private-two' : 'Auth-Token: private-two')
+      paste(key, local ? 'API_KEY=private-one' : 'Api-Key: private-one')
+      await waitFor(
+        () => mounted.text().includes(t(local ? 'paste.envImported' : 'paste.headersImported', { count: 1 })),
+        'first pasted credential row',
+      )
+      paste(key, local ? 'AUTH_TOKEN=private-two' : 'Auth-Token: private-two')
+      const rowSelector = local
+        ? 'input[id^="mcp-scope-editor-env-key-"]'
+        : 'input[id^="mcp-scope-editor-header-name-"]'
+      await waitFor(
+        () => mounted.host.querySelectorAll(rowSelector).length >= 3,
+        'second pasted credential row',
+      )
       expect(mounted.text()).toContain(t(local ? 'paste.envImported' : 'paste.headersImported', { count: 1 }))
       buttonByText(mounted.host, t('editor.saveAndTest'))!.click()
-      await flush()
+      await waitFor(() => submitted.length === 1, 'pasted server submitted')
       expect(submitted).toHaveLength(1)
       const { server, secrets } = submitted[0]!
       expect(secrets).toEqual([{ ref: 'API_KEY', value: 'private-one' }, { ref: 'AUTH_TOKEN', value: 'private-two' }])
@@ -1253,7 +1373,7 @@ describe('configuration previews', () => {
     vi.stubGlobal('navigator', { clipboard: { readText } })
     try {
       paste.click()
-      await flush()
+      await waitFor(() => mounted.text().includes(t('clipboard.readFailed')), 'clipboard refusal')
       expect(mounted.text()).toContain(t('clipboard.readFailed'))
       expect(command.value).toBe('node')
       paste.click()
@@ -1271,7 +1391,7 @@ describe('configuration previews', () => {
     await flush()
     const open = () => buttonByText(mounted.host, t('add.importConfig'))!.click()
     open()
-    await flush()
+    await waitFor(() => document.querySelector('[role="dialog"]') !== null, 'import dialog opened')
     let finish!: (text: string) => void
     const readText = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))
     vi.stubGlobal('navigator', { clipboard: { readText } })
@@ -1283,9 +1403,9 @@ describe('configuration previews', () => {
       await flush()
       expect(input.value).toBe('manual text')
       dialog().querySelector<HTMLButtonElement>(`button[aria-label="${t('action.cancel')}"]`)!.click()
-      await flush()
+      await waitFor(() => document.querySelector('[role="dialog"]') === null, 'dialog closed')
       open()
-      await flush()
+      await waitFor(() => document.querySelector('[role="dialog"]') !== null, 'dialog reopened')
       expect(dialog().querySelector('textarea')!.value).toBe('')
     } finally {
       vi.unstubAllGlobals()

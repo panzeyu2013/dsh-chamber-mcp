@@ -12,6 +12,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest'
+import { nextTask } from '../support/wait.js'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -33,8 +34,6 @@ import {
 } from '../../src/upstream.js'
 import type { CaptureSnapshot } from '../../src/facade.js'
 import { makeLogger, toolDef, type CapturingLogger } from '../support/fixture-kit.js'
-
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10))
 
 /** A status handle the fake host hands out. */
 function fakeHandle(closeResult: McpCloseResult = { closeConfirmed: true }): McpConnectionStatusHandle {
@@ -235,7 +234,7 @@ describe('per-server seat (src/server-fiber.ts)', () => {
     const first = await startSeat(fakeUpstream().upstream, { sectionOrderCtx: withOrder })
     try {
       first.seat!.mount(config)
-      await flush()
+      await nextTask()
       expect(first.seat!.capture().sections[0]?.order).toBe(3100)
     } finally {
       await first.dispose()
@@ -247,7 +246,7 @@ describe('per-server seat (src/server-fiber.ts)', () => {
     const second = await startSeat(fakeUpstream().upstream, { sectionOrderCtx: throwing })
     try {
       second.seat!.mount(config)
-      await flush()
+      await nextTask()
       expect(second.seat!.capture().sections[0]?.order).toBe(0)
       expect(second.logger.lines.some((line) => line.level === 'warn' && line.message.includes('prompt order lookup failed'))).toBe(true)
     } finally {
@@ -275,7 +274,7 @@ describe('per-server seat (src/server-fiber.ts)', () => {
     })
     try {
       fixture.seat!.mount(config)
-      await flush()
+      await nextTask()
       // The scoped registration went through the admission hook, never the
       // capture store, and the throwing sink was contained with a warning.
       expect(admitted).toHaveLength(1)
@@ -291,7 +290,7 @@ describe('per-server seat (src/server-fiber.ts)', () => {
     const fixture = await startSeat(fakeUpstream().upstream)
     try {
       fixture.seat!.mount(config)
-      await flush()
+      await nextTask()
       // H5: the seat hands the manager a notification counter (the store's
       // version) so publishCaptures can skip the snapshot copy. The real seat
       // must ALWAYS supply it; the values are consecutive from 1.

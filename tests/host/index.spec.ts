@@ -11,7 +11,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import * as entry from '../../src/index.js'
 import { Config, readDocument } from '../../src/schema.js'
-import { sleep } from '../support/wait.js'
+import { nextTask, waitFor } from '../support/wait.js'
 
 // The entry owns the bridge manager; these tests pin the WIRING (route mount,
 // auto-page suppression, volatile-update listener), so the manager's network
@@ -130,11 +130,11 @@ describe('plugin entry shape', () => {
     const { ctx, routes, configureCalls } = build()
     const fiber = await ctx.plugin(entry)
     // The route mount and the settings child run behind nested inject
-    // activations: poll for them instead of sleeping a fixed delay (which
-    // flakes red under load and can pass vacuously on a fast machine).
-    for (let attempt = 0; attempt < 200 && (routes.length < 4 || configureCalls.length < 1); attempt += 1) {
-      await sleep(5)
-    }
+    // activations: wait for the observable effect instead of a fixed delay.
+    await waitFor(
+      () => routes.length >= 4 && configureCalls.length >= 1,
+      'runtime routes and the custom settings page',
+    )
     expect(routes.sort()).toEqual([
       '/api/mcp-scope.action',
       '/api/mcp-scope.imports',
@@ -172,7 +172,7 @@ describe('plugin entry shape', () => {
   it('runs without Settings (optional child) and without a Connection carrier', async () => {
     const { ctx, routes } = build({ settings: false, connection: false })
     await ctx.plugin(entry)
-    await sleep(10)
+    await nextTask()
     expect(routes).toEqual([])
     managerMock.reconcile.mockClear()
     ctx.emit('loader/volatile-update', [['disabled']])
@@ -215,7 +215,10 @@ describe('plugin entry shape', () => {
     const { ctx } = build()
     const warn = vi.spyOn(ctx.logger, 'warn')
     await ctx.plugin(entry, { servers: [] } as never)
-    await sleep(20)
+    await waitFor(
+      () => warn.mock.calls.some((call) => String(call[0]).includes('unavailable at boot')),
+      'the peer load warning at boot',
+    )
     expect(warn.mock.calls.some((call) => String(call[0]).includes('unavailable at boot'))).toBe(true)
     // Activation stays usable: the manager mock still reconciles.
     expect(managerMock.reconcile).toHaveBeenCalled()

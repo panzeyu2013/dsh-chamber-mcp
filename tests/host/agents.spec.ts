@@ -33,10 +33,10 @@ import {
   execContext,
   mountAgentHarness,
   resourceProvider,
-  settle,
   toolDef as def,
   type LoggedLine,
 } from '../support/agent-kit.js'
+import { nextTask } from '../support/wait.js'
 
 const SERVER = 'files'
 const TOOL_A = 'mcp__files__read_file'
@@ -423,7 +423,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       const agentA = h.spawnAgent('agent-a', wsA.path)
       h.createAgent(agentA)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]]), 1))
-      await settle()
+      await nextTask()
       expect(resources.registered).toHaveLength(1)
       expect(resources.unloaded).toEqual([])
       // A foreign registration makes the whole next same-epoch generation fail:
@@ -432,7 +432,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       const tools = agentA.ctx.get('tools') as ToolRuntime
       tools.register(def(TOOL_B, 'foreign'))
       h.push(SERVER, 2, new Map([[TOOL_A, def(TOOL_A)], [TOOL_B, def(TOOL_B)]]))
-      await settle()
+      await nextTask()
       expect(resources.unloaded).toEqual([SERVER])
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeUndefined()
       expect(h.lines.some((line) => line.level === 'error' && line.message.includes('tool registration failed'))).toBe(true)
@@ -550,7 +550,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       h.createAgent(parent)
       h.createAgent(child)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)], [TOOL_B, def(TOOL_B)]])))
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL_A, child)).toBeUndefined()
       expect(h.ctx.tools.get(TOOL_B, child)).toBeUndefined()
       // The parent is not a delegation child: its enabled behaviour is unchanged.
@@ -710,7 +710,7 @@ describe('server context publication (per enabled agent)', () => {
 
       const defs = new Map<string, ToolDefinition>([[TOOL_A, def(TOOL_A)]])
       h.sync(SERVER, contextCapture(defs))
-      await settle()
+      await nextTask()
       // Default off: a host-level registration would have published the three
       // shared resource tools to this agent (and to the global layer) here.
       expect(resources.registered).toEqual([])
@@ -720,14 +720,14 @@ describe('server context publication (per enabled agent)', () => {
       const agentA = h.spawnAgent('agent-a', wsA.path)
       h.createAgent(agentA)
       h.applier.reconcile()
-      await settle()
+      await nextTask()
       expect(resources.registered).toEqual([{ server: SERVER, scope: expect.anything() }])
       expect(resources.registered[0]?.scope).toBeDefined()
 
       // Disabling the pair unloads that agent's copy again.
       h.overrides = {}
       h.applier.reconcile()
-      await settle()
+      await nextTask()
       expect(resources.unloaded).toEqual([SERVER])
     } finally {
       h.cleanup()
@@ -747,7 +747,7 @@ describe('capture facets and generation semantics (A2/A4)', () => {
       // Enablement is decided by the workspace pair, never by tool count: a
       // server that lists no tools still publishes its context facets.
       h.sync(SERVER, contextCapture(new Map()))
-      await settle()
+      await nextTask()
       expect(resources.registered).toHaveLength(1)
       expect(resources.registered[0]?.server).toBe(SERVER)
       expect(h.lines.some((l) => l.message.includes('applied 0 tools of server "files"'))).toBe(true)
@@ -766,14 +766,14 @@ describe('capture facets and generation semantics (A2/A4)', () => {
       const agentA = h.spawnAgent('agent-a', wsA.path)
       h.createAgent(agentA)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]]), 1))
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeDefined()
       expect(resources.registered).toHaveLength(1)
 
       // Same instance (epoch), new tool generation: only the tools swap; the
       // sections/resources are NOT re-registered (no retirement churn).
       h.push(SERVER, 2, new Map([[TOOL_B, def(TOOL_B)]]))
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeUndefined()
       expect(h.ctx.tools.get(TOOL_B, agentA)).toBeDefined()
       expect(resources.registered).toHaveLength(1)
@@ -792,13 +792,13 @@ describe('capture facets and generation semantics (A2/A4)', () => {
       const agentA = h.spawnAgent('agent-a', wsA.path)
       h.createAgent(agentA)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]]), 1), 1)
-      await settle()
+      await nextTask()
       expect(resources.registered).toHaveLength(1)
 
       // A new epoch is a new instance: the previous context is disposed and the
       // capture's facets are replayed exactly once for the new generation.
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]]), 1), 2)
-      await settle()
+      await nextTask()
       expect(resources.unloaded).toEqual([SERVER])
       expect(resources.registered).toHaveLength(2)
       expect([...new Set(resources.registered.map((entry) => entry.server))]).toEqual([SERVER])
@@ -851,17 +851,17 @@ describe('applier failure containment', () => {
       const agentA = h.spawnAgent('agent-a', wsA.path)
       h.createAgent(agentA)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]])))
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeDefined()
       h.overrides = {}
       h.applier.reconcile()
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeUndefined()
       // The throwing cleanup stays contained: no unhandled rejection reaches the
       // suite, and the applier keeps serving other facets afterwards.
       h.overrides = { [wsA.id]: { files: true } }
       h.applier.reconcile()
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeDefined()
     } finally {
       h.cleanup()
@@ -910,7 +910,7 @@ describe('applier failure containment', () => {
       },
       disabled: () => ({}),
     })
-    await settle()
+    await nextTask()
     expect(lines.some((line) => line.level === 'error' && line.message.includes('agent scan failed'))).toBe(true)
     // A capture push whose live-doc read throws is contained to one error line.
     expect(() => applier.syncServerState(SERVER, { epoch: 1, capture: captureOf(new Map([[TOOL_A, def(TOOL_A)]])) })).not.toThrow()

@@ -34,6 +34,7 @@ import {
   runtimeWith,
   stdioServer,
   t,
+  waitFor,
 } from '../support/section-kit.ts'
 import { json, liveView } from '../support/runtime-fixtures.ts'
 
@@ -257,13 +258,18 @@ describe('server detail', () => {
     const switchInput = detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.workspacesTitle') + ': beta"]')!
     expect(switchInput.checked).toBe(false)
     switchInput.click()
-    await flush()
+    await waitFor(
+      () => calls.length === 1
+        && switchInput.checked
+        && mounted.text().includes(t('toast.scopeOn', { server: 'alpha', workspace: 'beta' })),
+      'workspace toggle reported',
+    )
     expect(calls).toEqual([['ws-b', 'alpha', true]])
     expect(detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.workspacesTitle') + ': beta"]')!.checked).toBe(true)
     expect(mounted.text()).toContain(t('toast.scopeOn', { server: 'alpha', workspace: 'beta' }))
     const undo = buttonByText(mounted.host, t('toast.undo'))!
     undo.click()
-    await flush()
+    await waitFor(() => calls.length === 2, 'undo write issued')
     expect(calls).toEqual([
       ['ws-b', 'alpha', true],
       ['ws-b', 'alpha', false],
@@ -283,7 +289,11 @@ describe('server detail', () => {
     expect(allow.disabled).toBe(false)
     expect(allow.hasAttribute('aria-busy')).toBe(false)
     allow.click()
-    await flush()
+    await waitFor(
+      () => setServerEnabled.mock.calls.length === 1
+        && mounted.text().includes(t('toast.allowOff', { server: 'toString' })),
+      'availability toggle reported',
+    )
     expect(setServerEnabled).toHaveBeenCalledWith('toString', false)
     expect(mounted.text()).toContain(t('toast.allowOff', { server: 'toString' }))
   })
@@ -343,7 +353,10 @@ describe('server detail', () => {
     const allow = detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.allowedLabel') + '"]')!
     expect(allow.checked).toBe(true)
     allow.click()
-    await flush()
+    await waitFor(
+      () => calls.length === 1 && mounted.text().includes(t('toast.allowOff', { server: 'alpha' })),
+      'availability toggle reported',
+    )
     expect(calls).toEqual([['alpha', false]])
     expect(mounted.text()).toContain(t('toast.allowOff', { server: 'alpha' }))
   })
@@ -363,7 +376,11 @@ describe('server detail', () => {
     await flush()
     const detail = await openServer(mounted, 'alpha')
     buttonByText(detail, t('row.allOn'))!.click()
-    await flush()
+    await waitFor(
+      () => calls.length === 1
+        && mounted.text().includes(t('toast.scopeBulk', { server: 'alpha', count: 3 })),
+      'bulk toggle reported',
+    )
     expect(calls).toEqual([['alpha', true, WS.map((workspace) => workspace.workspaceId)]])
     expect(mounted.text()).toContain(t('toast.scopeBulk', { server: 'alpha', count: 3 }))
   })
@@ -391,10 +408,13 @@ describe('server detail', () => {
     await flush()
     const detail = await openServer(mounted, 'alpha')
     buttonByText(detail, t('row.allOn'))!.click()
-    await flush()
+    await waitFor(() => calls.length === 1, 'bulk write issued')
     expect(calls[0]).toEqual(['alpha', true, ['ws-a', 'ws-b', 'ws-c']])
     buttonByText(mounted.host, t('toast.undo'))!.click()
-    await flush()
+    await waitFor(
+      () => calls.length === 2 && mounted.text().includes(t('toast.undone')),
+      'undo write reported',
+    )
     // ONE mutation carries the mixed pre-batch values: no half-restored
     // document is possible if a second write would have failed.
     expect(calls.slice(1)).toEqual([
@@ -428,10 +448,13 @@ describe('server detail', () => {
     await flush()
     const detail = await openServer(mounted, 'alpha')
     buttonByText(detail, t('action.test'))!.click()
-    await flush()
+    await waitFor(() => detail.textContent?.includes(t('runtime.error.timeout')) === true, 'test timeout note')
     expect(detail.textContent).toContain(t('runtime.error.timeout'))
     buttonByText(detail, t('action.retry'))!.click()
-    await flush()
+    await waitFor(
+      () => calls === 2 && detail.textContent?.includes(t('server.testNote', { count: 2 })) === true,
+      'test retry note',
+    )
     expect(calls).toBe(2)
     expect(detail.textContent).toContain(t('server.testNote', { count: 2 }))
   })
@@ -487,7 +510,13 @@ describe('server detail', () => {
     const toolsButton = buttonByText(detail, t('tools.title'))!
     expect(toolsButton.getAttribute('aria-expanded')).toBe('false')
     toolsButton.click()
-    await flush()
+    await waitFor(
+      () => toolsButton.getAttribute('aria-expanded') === 'true'
+        && calls.includes('alpha')
+        && detail.textContent?.includes('search') === true
+        && detail.textContent?.includes('Search issues') === true,
+      'tools loaded',
+    )
     expect(toolsButton.getAttribute('aria-expanded')).toBe('true')
     expect(calls).toEqual(['alpha'])
     expect(detail.textContent).toContain('search')
@@ -495,28 +524,48 @@ describe('server detail', () => {
   })
 
   it('keeps a failed action visible and offers retry instead of auto-dismissing', async () => {
-    let attempts = 0
-    const mounted = mountSection(
-      { servers: [stdioServer('alpha')], overrides: {} },
-      {
-        removeServer: async () => {
-          attempts += 1
-          return { ok: false, reason: 'conflict' }
+    const originalSet = window.setTimeout.bind(window)
+    const timers: { handler: TimerHandler; delay: number; args: unknown[] }[] = []
+    const setSpy = vi.spyOn(window, 'setTimeout').mockImplementation(((
+      handler: TimerHandler,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      timers.push({ handler, delay: Number(delay ?? 0), args })
+      return originalSet(handler, delay, ...args)
+    }) as typeof window.setTimeout)
+    try {
+      let attempts = 0
+      const mounted = mountSection(
+        { servers: [stdioServer('alpha')], overrides: {} },
+        {
+          removeServer: async () => {
+            attempts += 1
+            return { ok: false, reason: 'conflict' }
+          },
         },
-      },
-      { wsItems: WS, runtime: runtimeWith('alpha') },
-    )
-    await flush()
-    const detail = await openServer(mounted, 'alpha')
-    buttonByText(detail, t('server.remove'))!.click()
-    await flush()
-    buttonByText(dialog(), t('server.removeAction'))!.click()
-    await flush()
-    expect(attempts).toBe(1)
-    expect(mounted.text()).toContain(t('error.conflict'))
-    await new Promise((resolve) => setTimeout(resolve, 40))
-    expect(mounted.text()).toContain(t('error.conflict'))
-    expect(buttonByText(mounted.host, t('action.retry'))).toBeDefined()
+        { wsItems: WS, runtime: runtimeWith('alpha') },
+      )
+      await flush()
+      const detail = await openServer(mounted, 'alpha')
+      buttonByText(detail, t('server.remove'))!.click()
+      await flush()
+      const failureTimerBaseline = timers.length
+      buttonByText(dialog(), t('server.removeAction'))!.click()
+      await flush()
+      expect(attempts).toBe(1)
+      expect(mounted.text()).toContain(t('error.conflict'))
+      // Run every positive-delay timer the failure action armed: a persistent
+      // failure notice must survive its own timers firing.
+      for (const timer of timers.slice(failureTimerBaseline).filter((entry) => entry.delay > 0)) {
+        if (typeof timer.handler === 'function') timer.handler(...(timer.args as never[]))
+      }
+      await flush()
+      expect(mounted.text()).toContain(t('error.conflict'))
+      expect(buttonByText(mounted.host, t('action.retry'))).toBeDefined()
+    } finally {
+      setSpy.mockRestore()
+    }
   })
 
   it('confirms removal with specific scope and credential consequences', async () => {
@@ -578,7 +627,10 @@ describe('server detail', () => {
     expect(text).toContain(t('server.clearConfirmTitle', { ref: 'TOKEN' }))
     expect(text).toContain('beta')
     buttonByText(dialog(), t('server.clearConfirmAction'))!.click()
-    await flush()
+    await waitFor(
+      () => calls.length === 1 && mounted.text().includes(t('toast.cleared', { ref: 'TOKEN' })),
+      'credential cleared notice',
+    )
     expect(calls).toEqual(['TOKEN'])
     expect(mounted.text()).toContain(t('toast.cleared', { ref: 'TOKEN' }))
   })
@@ -726,7 +778,11 @@ describe('degraded and read-only states', () => {
     expect(mounted.host.querySelector('[data-mcp-workspace-detail="ws-a"]')).not.toBeNull()
     mounted.live.wsItems = WS.filter((workspace) => workspace.workspaceId !== 'ws-a')
     mounted.rerender()
-    await flush()
+    await waitFor(
+      () => mounted.host.querySelector('[data-mcp-workspace-detail]') === null
+        && mounted.host.querySelector('[data-workspace="ws-b"]') !== null,
+      'workspace fallback rendered',
+    )
     expect(mounted.host.querySelector('[data-mcp-workspace-detail]')).toBeNull()
     expect(mounted.host.querySelector('[data-workspace="ws-b"]')).not.toBeNull()
     expect(mounted.live.doc.overrides).toEqual(overridesOf({ 'ws-a': ['alpha'] }))
@@ -805,7 +861,12 @@ describe('fix-round regressions', () => {
     const allow = detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.allowedLabel') + '"]')!
     expect(allow.checked).toBe(true)
     allow.click()
-    await flush()
+    await waitFor(
+      () => allow.checked === true
+        && mounted.text().includes(t('error.conflict'))
+        && buttonByText(mounted.host, t('action.retry')) !== undefined,
+      'availability rollback and retry',
+    )
     expect(allow.checked).toBe(true)
     expect(mounted.text()).toContain(t('error.conflict'))
     expect(buttonByText(mounted.host, t('action.retry'))).toBeDefined()
@@ -854,13 +915,18 @@ describe('fix-round regressions', () => {
     await flush()
     const detail = await openServer(mounted, 'alpha')
     buttonByText(detail, t('row.allOn'))!.click()
-    await flush()
+    await waitFor(() => mounted.text().includes(t('toast.undo')), 'batch toast')
     // gamma disappears (another tab) before the Undo lands.
     mounted.live.wsItems = WS.slice(0, 2)
     mounted.rerender()
-    await flush()
+    await waitFor(
+      () => mounted.host.querySelector(
+        'input[aria-label="' + t('server.workspacesTitle') + ': gamma"]',
+      ) === null && mounted.text().includes(t('toast.undo')),
+      'gamma workspace row removed while the Undo toast survives',
+    )
     buttonByText(mounted.host, t('toast.undo'))!.click()
-    await flush()
+    await waitFor(() => restores.length === 1, 'undo write issued')
     expect(restores[0]!.map((entry) => entry.workspaceId)).toEqual(['ws-a', 'ws-b'])
   })
 
@@ -877,7 +943,10 @@ describe('fix-round regressions', () => {
       buttonByText(mounted.host, t('add.add'))!.click()
       await flush()
       buttonByText(mounted.host, t('add.pasteCommand'))!.click()
-      await flush()
+      await waitFor(
+        () => (document.getElementById('mcp-scope-editor-command') as HTMLInputElement).value === 'npx',
+        'pasted command filled',
+      )
       expect((document.getElementById('mcp-scope-editor-command') as HTMLInputElement).value).toBe('npx')
       // "npx -y @some/mcp --flag" → command "npx" + three arguments.
       expect(mounted.text()).toContain(t('paste.argsImported', { count: 3 }))
@@ -903,7 +972,7 @@ describe('fix-round regressions', () => {
       await flush()
       const detail = await openServer(mounted, 'alpha')
       buttonByText(detail, t('server.copyJson'))!.click()
-      await flush()
+      await waitFor(() => copied.includes('"envKeys"'), 'copied server JSON')
       expect(copied).toContain('"envKeys"')
       expect(copied).toContain('TOKEN')
       // The payload is the definition only: no credential value ever rides it.
@@ -970,7 +1039,6 @@ describe('fix-round regressions', () => {
       await flush()
     }
     failBatch({ ok: false, reason: 'conflict' })
-    await flush()
     await flush()
     // The batch's intent is gone: a banner here would only offer a Retry that
     // replays the stale targets over the user's newer choices.
@@ -1053,7 +1121,7 @@ describe('fix-round regressions', () => {
       await flush()
       const detail = await openServer(mounted, 'alpha')
       buttonByText(detail, t('server.copyDiagnostic'))!.click()
-      await flush()
+      await waitFor(() => copied !== '', 'copied diagnostic JSON')
       expect(JSON.parse(copied)).toMatchObject({
         server: 'alpha',
         transport: 'stdio',
@@ -1181,8 +1249,10 @@ describe('server detail: actions and authorization (wire v2)', () => {
     expect(posts).toHaveLength(1)
     expect(mounted.text()).toContain(t('action.restarting'))
     releaseAction(json({ ok: true, value: { name: 'alpha', phase: 'connecting' } }))
-    await flush()
-    await flush()
+    await waitFor(
+      () => buttonByText(mounted.host, t('action.restart'))?.disabled === false,
+      'restart action settled',
+    )
     expect(buttonByText(mounted.host, t('action.restart'))!.disabled).toBe(false)
     store.dispose()
   })
@@ -1302,7 +1372,18 @@ describe('server detail: actions and authorization (wire v2)', () => {
       // The user gesture must open a blank window and detach the opener synchronously.
       expect(open).toHaveBeenCalledExactlyOnceWith('', '_blank')
       expect(popup.opener).toBeNull()
-      await flush()
+      if (outcome === 'failed' || outcome === 'no-url') {
+        await waitFor(
+          () => popup.close.mock.calls.length === 1 && !mounted.text().includes(url),
+          'authorization popup closed without a URL',
+        )
+      } else {
+        await waitFor(
+          () => mounted.text().includes(url)
+            && popup.location.href === (outcome === 'navigate' ? url : ''),
+          'authorization result applied',
+        )
+      }
       expect(popup.location.href).toBe(outcome === 'navigate' ? url : '')
       if (outcome === 'failed' || outcome === 'no-url') {
         expect(popup.close).toHaveBeenCalledOnce()
@@ -1345,8 +1426,12 @@ describe('server detail: actions and authorization (wire v2)', () => {
       await flush()
       const detail = await openServer(mounted, 'remote')
       buttonByText(detail, t('auth.authorize'))!.click()
-      await flush()
-      await flush()
+      await waitFor(
+        () => authorizeCalls.length === 1
+          && mounted.text().includes(t('auth.popupBlocked'))
+          && mounted.text().includes('https://auth.example/consent'),
+        'blocked popup fallback rendered',
+      )
       expect(authorizeCalls).toEqual(['remote'])
       // Popup blocking is the NORMAL path, not an error: the URL must render.
       expect(mounted.text()).toContain(t('auth.popupBlocked'))
@@ -1369,8 +1454,10 @@ describe('server detail: actions and authorization (wire v2)', () => {
     const detail = await openServer(mounted, 'alpha')
     expect(detail.textContent).toContain(t('status.catalogTools', { count: 5 }))
     buttonByText(detail, t('tools.title'))!.click()
-    await flush()
-    await flush()
+    await waitFor(
+      () => detail.textContent?.includes(t('server.catalogCount', { count: 5 })) === true,
+      'catalog count rendered',
+    )
     expect(detail.textContent).toContain(t('server.catalogCount', { count: 5 }))
     expect(detail.textContent).toContain(t('server.catalogCountHint'))
     // Definitions never cross the wire for an on-demand server: no table.
@@ -1515,11 +1602,14 @@ describe('section repaint discipline', () => {
       wsItems: REPAINT_WS,
       runtime: { phase: 'ready', servers: {} },
     })
-    await flush(20)
+    await flush()
     // Open the server detail so the largest subtree (workspace switches) is on
     // screen; the commit then changes one switch and nothing else.
     mounted.host.querySelector<HTMLElement>('[data-server="alpha"] button')!.click()
-    await flush(20)
+    await waitFor(
+      () => mounted.host.querySelectorAll('.' + styles.scopeRow).length === 5,
+      'the workspace switches rendered',
+    )
     const switches = mounted.host.querySelectorAll('.' + styles.scopeRow).length
     expect(switches).toBe(5)
     const counts = { added: 0, removed: 0 }
@@ -1535,7 +1625,12 @@ describe('section repaint discipline', () => {
       ...mounted.live.doc,
       overrides: overridesOf({ 'ws-1': ['alpha'] }),
     })
-    await flush(20)
+    await waitFor(
+      () => mounted.host.querySelector<HTMLInputElement>(
+        'input[aria-label="' + t('server.workspacesTitle') + ': tmp"]',
+      )?.checked === true,
+      'the committed workspace switch checked',
+    )
     observer.disconnect()
     expect(counts).toEqual({ added: 0, removed: 0 })
     expect(
@@ -1616,14 +1711,19 @@ describe('polling and unmount', () => {
     )
     try {
       await flush()
-      await new Promise((resolve) => originalSet(resolve, 20))
+      await waitFor(() => refreshes.length === 1, 'initial poll refresh')
       expect(refreshes).toHaveLength(1)
       const poll = timers.find((entry) => entry.delay === 10_000)
       expect(poll, 'no 10s poll timer was armed').toBeDefined()
       if (typeof poll!.handler === 'function') poll!.handler()
-      await new Promise((resolve) => originalSet(resolve, 0))
+      await waitFor(
+        () => refreshes.length === 2
+          && timers.filter((entry) => entry.delay === 10_000).length >= 2,
+        'manual poll tick refresh and the re-armed 10s timer',
+      )
       expect(refreshes).toHaveLength(2)
       const latestPoll = [...timers].reverse().find((entry) => entry.delay === 10_000)!
+      expect(latestPoll.id).not.toBe(poll!.id)
       mounted.unmount()
       expect(
         clearSpy.mock.calls.some(([id]) => id === latestPoll.id),
@@ -1660,13 +1760,17 @@ describe('polling and unmount', () => {
       detail
         .querySelector<HTMLInputElement>('input[aria-label="' + t('server.workspacesTitle') + ': alpha"]')!
         .click()
-      await flush()
       const toastText = t('toast.scopeOn', { server: 'alpha', workspace: 'alpha' })
+      await waitFor(
+        () => mounted.text().includes(toastText)
+          && timers.some((entry) => entry.delay === 6000),
+        'scope toast armed its 6s timer',
+      )
       expect(mounted.text()).toContain(toastText)
       const toastTimer = [...timers].reverse().find((entry) => entry.delay === 6000)
       expect(toastTimer, 'no 6s toast timer was armed').toBeDefined()
       if (typeof toastTimer!.handler === 'function') toastTimer!.handler()
-      await flush()
+      await waitFor(() => !mounted.text().includes(toastText), 'toast auto-dismissed')
       expect(mounted.text()).not.toContain(toastText)
       originalClear(toastTimer!.id)
     } finally {
@@ -1676,9 +1780,6 @@ describe('polling and unmount', () => {
 })
 
 const liveDoc = () => ({ servers: [stdioServer('alpha')], overrides: {} })
-
-/** Real-timer wait (budget/deadline transitions are store-owned, not fake). */
-const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 interface ActionReply {
   body: { actionId?: string; action?: string }
@@ -1718,8 +1819,11 @@ describe('client session liveness in the detail', () => {
     buttonByText(detail, t('action.restart'))!.click()
     await flush()
     expect(mounted.text()).toContain(t('action.restarting'))
-    await wait(60)
-    await flush()
+    await waitFor(
+      () => buttonByText(mounted.host, t('action.restart'))?.disabled === false
+        && mounted.text().includes(t('runtime.outcomeUnknown')),
+      'restart budget expiry',
+    )
     // Pending cleared, the button is usable again and the fixed notice appears.
     expect(buttonByText(mounted.host, t('action.restart'))!.disabled).toBe(false)
     expect(mounted.text()).toContain(t('runtime.outcomeUnknown'))
@@ -1736,8 +1840,11 @@ describe('client session liveness in the detail', () => {
     // The manual retry reuses the action id so the host joins/replays it.
     expect(replies[1]!.body.actionId).toBe(firstId)
     ;replies[1]!.resolve?.(json({ ok: true, value: { name: 'alpha', phase: 'connecting' } }))
-    await flush()
-    await flush()
+    await waitFor(
+      () => buttonByText(mounted.host, t('action.restart'))?.disabled === false
+        && !mounted.text().includes(t('runtime.outcomeUnknown')),
+      'restart retry settled',
+    )
     expect(buttonByText(mounted.host, t('action.restart'))!.disabled).toBe(false)
     expect(mounted.text()).not.toContain(t('runtime.outcomeUnknown'))
     store.dispose()
@@ -1751,8 +1858,11 @@ describe('client session liveness in the detail', () => {
     buttonByText(detail, t('action.test'))!.click()
     await flush()
     expect(mounted.text()).toContain(t('action.testing'))
-    await wait(60)
-    await flush()
+    await waitFor(
+      () => buttonByText(mounted.host, t('action.test'))?.disabled === false
+        && mounted.text().includes(t('runtime.outcomeUnknown')),
+      'test budget expiry',
+    )
     expect(buttonByText(mounted.host, t('action.test'))!.disabled).toBe(false)
     expect(mounted.text()).toContain(t('runtime.outcomeUnknown'))
     buttonByText(mounted.host, t('action.retry'))!.click()
@@ -1761,8 +1871,7 @@ describe('client session liveness in the detail', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
     expect(replies).toHaveLength(2)
     ;replies[1]!.resolve?.(json({ ok: true, value: { ok: true, toolCount: 3 } }))
-    await flush()
-    await flush()
+    await waitFor(() => mounted.text().includes(t('server.testNote', { count: 3 })), 'test result')
     expect(mounted.text()).toContain(t('server.testNote', { count: 3 }))
     store.dispose()
   })
@@ -1782,8 +1891,10 @@ describe('client session liveness in the detail', () => {
     expect(buttonByText(detail, t('action.restart'))!.disabled).toBe(true)
     expect(mounted.text()).toContain(t('action.restarting'))
     store.resetBases()
-    await flush()
-    await flush()
+    await waitFor(
+      () => buttonByText(mounted.host, t('action.restart'))?.disabled === false,
+      'reset action session cleared',
+    )
     expect(buttonByText(mounted.host, t('action.restart'))!.disabled).toBe(false)
     store.dispose()
   })
@@ -1804,7 +1915,10 @@ describe('client session liveness in the detail', () => {
     try {
       Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
       const pending = store.act('alpha', 'restart').catch((error: unknown) => error)
-      await new Promise((resolve) => setTimeout(resolve, 5))
+      await waitFor(
+        () => store.getSnapshot().actions?.alpha?.control?.state === 'sent',
+        'action session started',
+      )
       clock += 20_000
       Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
       document.dispatchEvent(new Event('visibilitychange'))
@@ -1825,8 +1939,10 @@ describe('client session liveness in the detail', () => {
     const detail = await openServer(mounted, 'alpha')
     buttonByText(detail, t('tools.title'))!.click()
     await flush()
-    await wait(60)
-    await flush()
+    await waitFor(
+      () => detail.textContent?.includes(t('runtime.outcomeUnknown')) === true,
+      'tools budget expiry',
+    )
     expect(detail.textContent).toContain(t('runtime.outcomeUnknown'))
     // The retry lives in the tools block and issues a second tools request.
     const retry = buttonByText(detail, t('action.retry'))!
@@ -1862,8 +1978,11 @@ describe('client session liveness in the detail', () => {
     const detail = await openServer(mounted, 'alpha')
     buttonByText(detail, t('action.restart'))!.click()
     await flush()
-    await wait(40)
-    await flush()
+    await waitFor(
+      () => store.getSnapshot().actions?.alpha?.control?.state === 'reconciled'
+        && mounted.text().includes(t('runtime.actionSettled')),
+      '504 action reconciled',
+    )
     expect(store.getSnapshot().actions?.alpha?.control?.state).toBe('reconciled')
     expect(mounted.text()).toContain(t('runtime.actionSettled'))
     expect(buttonByText(mounted.host, t('action.restart'))!.disabled).toBe(false)
@@ -1903,8 +2022,7 @@ describe('client session liveness in the detail', () => {
     const detail = await openServer(mounted, 'alpha')
     buttonByText(detail, t('action.restart'))!.click()
     await flush()
-    await wait(60)
-    await flush()
+    await waitFor(() => mounted.text().includes(t('runtime.outcomeUnknown')), 'mutating retry timeout')
     expect(mounted.text()).toContain(t('runtime.outcomeUnknown'))
     buttonByText(mounted.host, t('action.retry'))!.click()
     await flush()
@@ -1915,7 +2033,7 @@ describe('client session liveness in the detail', () => {
     await store.refresh({ silent: true })
     await flush()
     buttonByText(dialog(), t('action.retry'))!.click()
-    await flush()
+    await waitFor(() => document.querySelector('[role="dialog"]') === null, 'retry confirmation closed')
     expect(replies).toHaveLength(1)
     store.dispose()
   })
@@ -1936,26 +2054,23 @@ describe('client session liveness in the detail', () => {
     })
     const mounted = mountSection(liveDoc(), {}, { wsItems: WS, runtimeStore: store })
     await flush()
-    // Let the mount's first silent pass reach the injected fetch (2ms flush can
-    // run ahead of the store's async first pass on a cold worker).
-    await wait(40)
-    await flush()
-    expect(statusGets).toBeGreaterThan(0)
+    await waitFor(
+      () => statusGets > 0 && mounted.text().includes(t('runtime.stale')),
+      'initial failed status pass',
+    )
     const detail = await openServer(mounted, 'alpha')
     const afterFirstPass = statusGets
     // The detail Refresh is user-initiated (never the silent poll): it must
     // issue a REAL request instead of resolving locally with zero fetches.
     buttonByText(detail, t('runtime.refresh'))!.click()
-    await wait(20)
-    await flush()
+    await waitFor(() => statusGets > afterFirstPass, 'visible refresh request')
     expect(statusGets).toBeGreaterThan(afterFirstPass)
-    // The failed refresh lane offers a Retry; that too must reach the network.
+    // The failed snapshot keeps its visible Retry; that too must reach the network.
     const retry = buttonByText(mounted.host, t('action.retry'))
-    expect(retry, 'the failed refresh notice has no Retry').toBeDefined()
+    expect(retry, 'the failed snapshot has no Retry').toBeDefined()
     const beforeRetry = statusGets
     retry!.click()
-    await wait(20)
-    await flush()
+    await waitFor(() => statusGets > beforeRetry, 'retry request')
     expect(statusGets).toBeGreaterThan(beforeRetry)
     store.dispose()
   })
@@ -1976,16 +2091,17 @@ describe('client session liveness in the detail', () => {
     // notification on, so the failed SNAPSHOT itself must offer the Retry.
     const mounted = mountSection({ servers: [], overrides: {} }, {}, { wsItems: WS, runtimeStore: store })
     await flush()
-    await wait(40)
-    await flush()
+    await waitFor(
+      () => statusGets > 0 && mounted.text().includes(t('runtime.stale')),
+      'stale empty snapshot',
+    )
     expect(statusGets).toBeGreaterThan(0)
     expect(mounted.text()).toContain(t('runtime.stale'))
     const retry = buttonByText(mounted.host, t('action.retry'))
     expect(retry, 'the failed empty snapshot has no visible Retry').toBeDefined()
     const before = statusGets
     retry!.click()
-    await wait(40)
-    await flush()
+    await waitFor(() => statusGets > before, 'retry request')
     // The visible Retry is non-silent: it re-arms the dead-base cache and
     // issues a real request instead of resolving locally with zero fetches.
     expect(statusGets).toBeGreaterThan(before)

@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createRoot, type Root } from 'react-dom/client'
 import { en } from '../../src/client/locales.ts'
 import { t as fixtureT } from '../support/section-fixtures.ts'
+import { flush } from '../support/wait.ts'
 import type { SectionT } from '../../src/client/section.tsx'
 import { styles } from '../../src/client/styles.ts'
 import type { ServerDef } from '../../src/shared/model.ts'
@@ -39,8 +40,6 @@ const t = fixtureT as unknown as SectionT
 
 const STDIO: ServerDef = { serverName: 'fixture', transport: 'stdio', command: 'node', args: ['srv.mjs'] }
 const HTTP: ServerDef = { serverName: 'github', transport: 'streamable-http', url: 'https://mcp.example.com/x' }
-
-const flush = () => new Promise((resolve) => setTimeout(resolve, 20))
 
 interface Mounted {
   host: HTMLElement
@@ -570,8 +569,6 @@ const nodeOf = (state: InjectionRowState): Record<string, unknown> | null =>
 let root: Root | undefined
 let host: HTMLElement | undefined
 
-/** React commits concurrently: wait one tick before asserting on the DOM. */
-const flushRow = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 async function render(data: unknown): Promise<HTMLElement> {
   root?.unmount()
@@ -580,7 +577,7 @@ async function render(data: unknown): Promise<HTMLElement> {
   document.body.appendChild(host)
   root = createRoot(host)
   root.render(<McpInjectionRow node={{ data }} t={t} />)
-  await flushRow()
+  await flush()
   return host
 }
 
@@ -630,7 +627,7 @@ describe('MCP injection row view', () => {
     })
     const head = injectionHeadOf(node)
     head.click()
-    await flushRow()
+    await flush()
     expect(head.getAttribute('aria-expanded')).toBe('true')
     expect(node.querySelector('[data-mcp-injection]')?.hasAttribute('data-open')).toBe(true)
     // FIRST line: every source with its count.
@@ -643,7 +640,7 @@ describe('MCP injection row view', () => {
     expect(node.querySelector('[data-injection-tool]')).toBeNull()
     // Expanding ONE source names only that source's tools.
     ;(serverHeads[0] as HTMLElement).click()
-    await flushRow()
+    await flush()
     expect(serverHeads[0]?.getAttribute('aria-expanded')).toBe('true')
     expect(Array.from(node.querySelectorAll('[data-injection-tool]')).map((el) => el.textContent)).toEqual([
       'mcp__zotero__search',
@@ -653,7 +650,7 @@ describe('MCP injection row view', () => {
     expect(node.querySelector('[data-injection-server-tools]')?.textContent).not.toContain('not listed')
     // The root collapses the whole body again.
     head.click()
-    await flushRow()
+    await flush()
     expect(head.getAttribute('aria-expanded')).toBe('false')
     expect(node.querySelector('[data-injection-body]')).toBeNull()
   })
@@ -662,28 +659,28 @@ describe('MCP injection row view', () => {
     const node = await render({ servers: [{ name: 'a', toolCount: 1, tools: ['mcp__a__x'] }] })
     const head = injectionHeadOf(node)
     head.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-    await flushRow()
+    await flush()
     expect(head.getAttribute('aria-expanded')).toBe('true')
     const source = node.querySelector('[data-injection-server-head]') as HTMLElement
     source.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-    await flushRow()
+    await flush()
     expect(source.getAttribute('aria-expanded')).toBe('true')
     expect(node.querySelector('[data-injection-tool]')?.textContent).toBe('mcp__a__x')
     source.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
-    await flushRow()
+    await flush()
     expect(source.getAttribute('aria-expanded')).toBe('false')
     expect(node.querySelector('[data-injection-tool]')).toBeNull()
     head.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
-    await flushRow()
+    await flush()
     expect(head.getAttribute('aria-expanded')).toBe('false')
     // Any other key leaves the row alone…
     head.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }))
-    await flushRow()
+    await flush()
     expect(head.getAttribute('aria-expanded')).toBe('false')
     // …and Enter/Space swallow the default (a Space would otherwise scroll).
     const space = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })
     expect(head.dispatchEvent(space)).toBe(false)
-    await flushRow()
+    await flush()
     expect(head.getAttribute('aria-expanded')).toBe('true')
   })
 
@@ -691,11 +688,11 @@ describe('MCP injection row view', () => {
     // The packed-bundle artifact check renders exactly this shape.
     const node = await render({ servers: [{ name: 'fixture', toolCount: 2 }] })
     injectionHeadOf(node).click()
-    await flushRow()
+    await flush()
     const source = node.querySelector('[data-injection-server-head]') as HTMLElement
     expect(source.textContent).toBe('fixture (2)')
     source.click()
-    await flushRow()
+    await flush()
     expect(node.querySelector('[data-injection-server-tools]')?.textContent).not.toContain('not listed')
   })
 
@@ -703,9 +700,9 @@ describe('MCP injection row view', () => {
     const carried = Array.from({ length: INJECTION_NAME_LIMIT }, (_, index) => `mcp__big__t${String(index)}`)
     const node = await render({ servers: [{ name: 'big', toolCount: INJECTION_NAME_LIMIT + 41, tools: carried }] })
     injectionHeadOf(node).click()
-    await flushRow()
+    await flush()
     ;(node.querySelector('[data-injection-server-head]') as HTMLElement).click()
-    await flushRow()
+    await flush()
     const tools = node.querySelector('[data-injection-server-tools]')
     expect(tools?.querySelectorAll('[data-injection-tool]')).toHaveLength(INJECTION_NAME_LIMIT)
     expect(tools?.textContent).toContain(t('injection.omitted', { count: 41 }))
@@ -933,12 +930,12 @@ describe('MCP injection row view (on-demand catalog)', () => {
     const summary = t('injection.catalog', { name: 'github', count: 2 })
     expect(summary).toContain('github')
     injectionHeadOf(node).click()
-    await flushRow()
+    await flush()
     expect(node.querySelector('[data-injection-summary]')?.textContent).toBe(summary)
     const source = node.querySelector('[data-injection-server-head]') as HTMLElement
     expect(source.textContent).toBe(summary)
     source.click()
-    await flushRow()
+    await flush()
     // The catalog names are RAW names under their own title…
     expect(node.querySelector('[data-injection-catalog]')?.textContent).toBe(t('injection.catalogTitle'))
     expect(Array.from(node.querySelectorAll('[data-injection-catalog-tool]')).map((el) => el.textContent)).toEqual([
@@ -956,9 +953,9 @@ describe('MCP injection row view (on-demand catalog)', () => {
       servers: [{ name: 'big', toolCount: 0, tools: [], catalog: INJECTION_NAME_LIMIT + 5, catalogNames: carried, onDemand: true }],
     })
     injectionHeadOf(node).click()
-    await flushRow()
+    await flush()
     ;(node.querySelector('[data-injection-server-head]') as HTMLElement).click()
-    await flushRow()
+    await flush()
     expect(node.querySelectorAll('[data-injection-catalog-tool]')).toHaveLength(INJECTION_NAME_LIMIT)
     expect(node.textContent).toContain(t('injection.catalogOmitted', { count: 5 }))
   })

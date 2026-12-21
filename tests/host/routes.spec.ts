@@ -22,6 +22,7 @@ import {
   MCP_SCOPE_TOOLS_PATH,
 } from '../../src/routes.js'
 import { makeLogger } from '../support/fixture-kit.ts'
+import { waitFor } from '../support/wait.js'
 import type {
   RuntimePhase,
   ServerRuntimeView,
@@ -158,7 +159,7 @@ describe('mcp-scope runtime routes', () => {
     const pending = routes
       .get(MCP_SCOPE_STATUS_PATH)!
       .fetch(new Request(statusUrl('?wait=1'), { signal: controller.signal }))
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await waitFor(() => seen !== undefined, 'the long-poll handler started')
     expect(seen).toBeDefined()
     controller.abort()
     const response = await pending

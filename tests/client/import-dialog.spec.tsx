@@ -12,6 +12,7 @@ import {
   openImport,
   setValue,
   t,
+  waitFor,
   WS,
 } from '../support/section-kit.ts'
 import type { ImportItemView, ImportScanView, ImportSourceView } from '../../src/shared/wire.ts'
@@ -98,16 +99,24 @@ describe('host-file import dialog and write flow', () => {
     await flush()
     const trigger = buttonByText(mounted.host, t('importScan.action'))!
     trigger.focus()
-    const first = await openImport(mounted, { settleMs: 5 })
+    const first = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(first, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(first, t('action.cancel'))!.click()
     await flush()
     expect(document.activeElement).toBe(trigger)
     expect(mounted.calls.writes).toEqual([])
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
-    await flush(10)
+    await waitFor(() => buttonByText(panel, t('importScan.result.done')) !== undefined, 'import result page')
     buttonByText(panel, t('importScan.result.done'))!.click()
-    await flush()
+    await waitFor(() => document.activeElement === trigger, 'focus restored to import trigger')
     expect(mounted.calls.writes).toEqual(['importServers'])
     expect(mounted.host.contains(field)).toBe(true)
     expect(field.value).toBe('unsaved')
@@ -124,9 +133,13 @@ describe('host-file import dialog and write flow', () => {
       scanServerImports: async () => ({ ok: true, value: view(++n) }),
     })
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
-    await flush(10)
+    await waitFor(() => panel.textContent?.includes(t('importScan.stale')) === true, 'stale preview')
     expect(mounted.calls.writes).toEqual([])
     expect(panel.textContent).toContain(t('importScan.stale'))
     expect(panel.textContent).toContain(t('importScan.project', { project: '3' }))
@@ -160,7 +173,11 @@ describe('host-file import dialog and write flow', () => {
       { wsItems: WS },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => panel.textContent?.includes(t('importScan.source.codex')) === true,
+      'import preview ready',
+    )
     expect(mounted.calls.scans).toBe(1)
     expect(document.activeElement, 'focus starts inside the dialog').toBeDefined()
     expect(panel.contains(document.activeElement)).toBe(true)
@@ -238,7 +255,7 @@ describe('host-file import dialog and write flow', () => {
     labelCheckbox(panel, t('importScan.riskAck')).click()
     await flush()
     buttonByText(panel, t('importScan.import', { count: 2 }))!.click()
-    await flush(10)
+    await waitFor(() => panel.textContent?.includes(t('importScan.result.title')) === true, 'import results')
     expect(mounted.calls.scans).toBe(2)
     expect(importServers).toHaveBeenCalledTimes(1)
     const input = importServers.mock.calls[0]![0] as {
@@ -263,7 +280,11 @@ describe('host-file import dialog and write flow', () => {
     expect(results).not.toBeNull()
     expect(done.getAttribute('aria-describedby')?.split(' ')).toContain(results!.id)
     done.click()
-    await flush()
+    await waitFor(
+      () => document.querySelector('[role="dialog"]') === null
+        && mounted.calls.refresh.some((entry) => entry.silent === false),
+      'dialog closed after done',
+    )
     expect(document.querySelector('[role="dialog"]')).toBeNull()
     expect(mounted.calls.refresh.some((entry) => entry.silent === false)).toBe(true)
   })
@@ -304,9 +325,13 @@ describe('host-file import dialog and write flow', () => {
       },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 2 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 2 }))!.click()
-    await flush(10)
+    await waitFor(() => panel.textContent?.includes(t('importScan.result.title')) === true, 'import results')
     expect(importServers).toHaveBeenCalledTimes(1)
     const input = importServers.mock.calls[0]![0] as { servers: { name: string }[] }
     expect(input.servers.map((server) => server.name)).toEqual(['beta'])
@@ -339,9 +364,13 @@ describe('host-file import dialog and write flow', () => {
       },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
-    await flush(10)
+    await waitFor(() => panel.textContent?.includes(t('importScan.stale')) === true, 'stale preview')
     expect(importServers).not.toHaveBeenCalled()
     expect(mounted.calls.scans).toBe(2)
     expect(panel.textContent).toContain(t('importScan.stale'))
@@ -363,13 +392,17 @@ describe('host-file import dialog and write flow', () => {
       },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => panel.textContent?.includes(t('importScan.error.timeout')) === true,
+      'scan failure',
+    )
     expect(panel.textContent).toContain(t('importScan.error.timeout'))
     expect(panel.textContent).not.toContain('raw host')
     const retry = buttonByText(panel, t('action.retry'))!
     expect(document.activeElement).toBe(retry)
     retry.click()
-    await flush()
+    await waitFor(() => panel.textContent?.includes(t('importScan.intro')) === true, 'preview after retry')
     expect(mounted.calls.scans).toBe(2)
     expect(panel.textContent).toContain(t('importScan.intro'))
     expect(labelCheckbox(panel, 'alpha').checked).toBe(true)
@@ -394,9 +427,16 @@ describe('host-file import dialog and write flow', () => {
       },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
-    await flush(10)
+    await waitFor(
+      () => panel.textContent?.includes(t('importScan.error.timeout')) === true,
+      'second scan failure',
+    )
     expect(mounted.calls.scans).toBe(2)
     expect(importServers).not.toHaveBeenCalled()
     expect(panel.textContent).toContain(t('importScan.error.timeout'))
@@ -429,7 +469,11 @@ describe('host-file import dialog and write flow', () => {
       },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
     await flush()
     expect(panel.textContent).toContain(t('importScan.importing'))
@@ -445,7 +489,7 @@ describe('host-file import dialog and write flow', () => {
     await flush()
     expect(document.querySelector('[role="dialog"]')).not.toBeNull()
     resolveSecond({ ok: true, value: view })
-    await flush(10)
+    await waitFor(() => panel.textContent?.includes(t('importScan.result.title')) === true, 'import results')
     expect(panel.textContent).toContain(t('importScan.result.title'))
   })
 
@@ -468,9 +512,16 @@ describe('host-file import dialog and write flow', () => {
       },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
-    await flush(10)
+    await waitFor(
+      () => panel.textContent?.includes(t('importScan.result.enabledAll', { count: 0 })) === true,
+      'import results',
+    )
     expect(panel.textContent).toContain(t('importScan.result.enabledAll', { count: 0 }))
     expect(panel.textContent).toContain(t('importScan.result.enabledNone'))
   })
@@ -497,9 +548,13 @@ describe('host-file import dialog and write flow', () => {
       },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
-    await flush(10)
+    await waitFor(() => panel.textContent?.includes(t('importScan.stale')) === true, 'third stale preview')
     expect(mounted.calls.scans).toBe(3)
     expect(panel.textContent).toContain(t('importScan.stale'))
     expect(panel.textContent).not.toContain(t('importScan.result.title'))
@@ -524,9 +579,13 @@ describe('host-file import dialog and write flow', () => {
       },
     )
     await flush()
-    const panel = await openImport(mounted, { settleMs: 5 })
+    const panel = await openImport(mounted)
+    await waitFor(
+      () => buttonByText(panel, t('importScan.import', { count: 1 })) !== undefined,
+      'import preview ready',
+    )
     buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
-    await flush(10)
+    await waitFor(() => panel.textContent?.includes(t('importScan.error.conflict')) === true, 'import conflict')
     expect(importServers).toHaveBeenCalledTimes(1)
     expect(panel.textContent).toContain(t('importScan.error.conflict'))
     expect(labelCheckbox(panel, 'alpha').checked).toBe(true)
@@ -555,7 +614,10 @@ describe('host-file import dialog and write flow', () => {
     const button = buttonByText(mounted.host, zh['importScan.action'])
     expect(button, 'zh import entry button').toBeDefined()
     button!.click()
-    await flush(5)
+    await waitFor(
+      () => document.querySelector('[role="dialog"]')?.textContent?.includes(t('importScan.source.codex')) === true,
+      'zh import preview',
+    )
     const panel = dialog()
     expect(mounted.missing).toEqual([])
     expect(panel.textContent).toContain(t('importScan.source.codex'))

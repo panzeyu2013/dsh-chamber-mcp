@@ -30,7 +30,6 @@ export {
   capturedSection,
   execContext,
   resourceProvider,
-  settle,
   toolDef,
   type LoggedLine,
 } from './fixture-kit.js'

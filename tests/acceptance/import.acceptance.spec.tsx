@@ -50,8 +50,8 @@ import {
   type ImportWorld,
   type ImportWorldOptions,
 } from '../support/import-fixture.js'
-import { mountAgentHarness, settle, toolDef } from '../support/agent-kit.ts'
-import { waitFor } from '../support/wait.ts'
+import { mountAgentHarness, toolDef } from '../support/agent-kit.ts'
+import { nextTask, waitFor } from '../support/wait.ts'
 
 const WORKSPACES = ['ws-a', 'ws-b', 'ws-c'] as const
 const CANARY = /CANARY_[A-Z0-9_]+/
@@ -357,7 +357,7 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       const outside = h.spawnAgent('agent-out', h.makeOutsideDir())
       const noWorkspace = h.spawnAgent('agent-none', undefined)
       for (const agent of [existingA, existingB, outside, noWorkspace]) h.createAgent(agent)
-      await settle()
+      await nextTask()
 
       const world = createAcceptanceWorld()
       const { route } = await mountImportRoute(world)
@@ -372,7 +372,7 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       for (const name of Object.keys(scope.mirror.disabled ?? {})) h.globalDisabled.add(name)
       const TOOL = 'mcp__codex_std__echo'
       h.push('codex_std', 1, new Map([[TOOL, toolDef(TOOL)]]))
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL, existingA)).toBeDefined()
       expect(h.ctx.tools.get(TOOL, existingB)).toBeDefined()
       expect(h.ctx.tools.get(TOOL, outside)).toBeUndefined()
@@ -383,7 +383,7 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       // ws-c had no session at import time; a session started there later sees the imported server.
       const laterC = h.spawnAgent('agent-c', wsC.path)
       h.createAgent(laterC)
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL, laterC)).toBeDefined()
 
       // A workspace created after the import stays OFF (default OFF).
@@ -391,13 +391,13 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       expect(h.overrides['ws-future']).toBeUndefined()
       const future = h.spawnAgent('agent-future', wsFuture.path)
       h.createAgent(future)
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL, future)).toBeUndefined()
 
       // A removed/deleted workspace root revokes its tools fail-closed.
       h.workspaces = h.workspaces.filter((workspace) => workspace.id !== wsA.id)
       h.applier.reconcile()
-      await settle()
+      await nextTask()
       expect(h.ctx.tools.get(TOOL, existingA)).toBeUndefined()
       expect(h.ctx.tools.get(TOOL, existingB)).toBeDefined()
     } finally {
@@ -423,7 +423,11 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
     buttonByText(mounted.host, t('add.add'))!.click()
     await flush()
     expect(mounted.calls.scans).toBe(0)
-    const panel = await openImport(mounted, { actionLabel: t('importScan.action'), settleMs: 10 })
+    const panel = await openImport(mounted, { actionLabel: t('importScan.action') })
+    await waitFor(
+      () => panel.textContent?.includes('https://remote.example/mcp') === true,
+      'import preview',
+    )
     expect(panel.textContent).toContain('https://remote.example/mcp')
     expect(panel.textContent).toContain('https://claude.example/mcp')
     expect(panel.textContent).toContain('srv.js')
@@ -521,7 +525,8 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       { wsItems: WS },
     )
     await flush()
-    const panel = await openImport(mounted, { actionLabel: t('importScan.action'), settleMs: 10 })
+    const panel = await openImport(mounted, { actionLabel: t('importScan.action') })
+    await waitFor(() => panel.textContent?.includes('alpha') === true, 'import preview')
     expect(labelCheckbox(panel, 'alpha').checked).toBe(true)
     // The file changes between preview and confirmation: digest changes.
     world.files.set(CODEX_PATH, '[mcp_servers.alpha]' + String.fromCharCode(10) + 'url = "https://two.example/mcp"')
@@ -554,7 +559,11 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       { wsItems: WS, locale: 'zh' },
     )
     await flush()
-    const panel = await openImport(mounted, { actionLabel: zh['importScan.action'], settleMs: 10 })
+    const panel = await openImport(mounted, { actionLabel: zh['importScan.action'] })
+    await waitFor(
+      () => panel.textContent?.includes(zh['importScan.source.codex']) === true,
+      'zh import preview',
+    )
     expect(panel.textContent).toContain(zh['importScan.title'])
     expect(panel.textContent).toContain(zh['importScan.source.codex'])
     buttonByText(panel, zh['importScan.import'].replace('{count}', '1'))!.click()

@@ -7,8 +7,9 @@ import {
   phaseOf,
   stdioRow,
   waitFor,
+  waitChainIdle,
 } from '../support/manager-kit.js'
-import { deferred, sleep } from '../support/wait.js'
+import { deferred, nextTask } from '../support/wait.js'
 import { deriveInstBudget, deriveSeatBudgets, seedAbsentRowCleanupForTests } from '../../src/manager.js'
 
 const never = () => new Promise<void>(() => {})
@@ -172,7 +173,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       await waitFor(() => codeOf(boot, 'readd') === 'cleanup', 'removal latch')
       boot.setDoc({ servers: [stdioRow('readd')], overrides: {} })
       boot.manager.reconcile()
-      await waitFor(() => boot.manager.runtimeStatus().chain?.queued === 0 && boot.manager.runtimeStatus().chain?.running.length === 0, 're-add settled')
+      await waitChainIdle(boot.manager, 're-add settled')
       expect(codeOf(boot, 'readd')).toBe('cleanup')
       expect(boot.seatHistory).toHaveLength(1)
     } finally {
@@ -297,7 +298,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       // Late quiescence: the abandoned instance teardown confirms while the
       // intent is still queued behind the slot (its queue entry is not consumed).
       disposeGate.resolve()
-      await new Promise<void>((resolve) => setImmediate(resolve))
+      await nextTask()
       seatGate.resolve()
       await waitFor(() => wakeSeats().length >= 2, 'the re-armed reconcile remounts', 5_000)
       await hog
@@ -370,7 +371,7 @@ describe('lifecycle regressions (M1/M2/M3)', () => {
       // Quiescence proves BEFORE the retried pass is enqueued, so the coalesced
       // re-arm has nothing left to deliver: only the bounded retry can remount.
       disposeGate.resolve()
-      await new Promise<void>((resolve) => setImmediate(resolve))
+      await nextTask()
       expect(wakeSeats()).toHaveLength(1)
       boot.setDoc({ servers: [stdioRow('wake', { args: ['two.mjs'] }), stdioRow('hog')], overrides: {} })
       const hog = boot.manager.connect('hog')
@@ -564,7 +565,7 @@ describe('cleanup latch details', () => {
       // changed definition may release it once the abandoned seat proves silence.
       boot.setDoc({ servers: [stdioRow('present', { cwd: '/tmp' })], overrides: {} })
       boot.manager.reconcile()
-      await sleep(120)
+      await waitChainIdle(boot.manager, 'changed-definition reconcile settled')
       expect(boot.seatHistory).toHaveLength(1)
       gate.resolve()
       await waitFor(() => boot.seatHistory.length >= 2, 'the quiescent changed-definition mount', 5_000)
@@ -586,7 +587,7 @@ describe('cleanup latch details', () => {
       // quiescence is ALREADY proven must still never release.
       seedAbsentRowCleanupForTests('absent')
       boot.manager.reconcile()
-      await sleep(120)
+      await waitChainIdle(boot.manager, 'absent-row reconcile settled')
       const row = boot.manager.runtimeStatus('absent').servers[0]
       expect(row?.phase).toBe('failed')
       expect(row?.error?.code).toBe('cleanup')
@@ -595,7 +596,7 @@ describe('cleanup latch details', () => {
       // A later CHANGED definition can never release it either.
       boot.setDoc({ servers: [stdioRow('absent', { cwd: '/tmp' })], overrides: {} })
       boot.manager.reconcile()
-      await sleep(150)
+      await waitChainIdle(boot.manager, 'changed absent-row reconcile settled')
       expect(boot.manager.runtimeStatus('absent').servers[0]?.error?.code).toBe('cleanup')
       expect(boot.seatHistory).toHaveLength(0)
     } finally {

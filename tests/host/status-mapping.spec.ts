@@ -9,7 +9,8 @@
  * @module
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { nextTask } from '../support/wait.js'
 import { type ManagerHandle } from '../../src/manager.js'
 import {
   TOOL_LIST_MAX,
@@ -302,9 +303,14 @@ describe('upstream status -> runtime phase', () => {
       expect(viewOf(b.manager, 'fix').syncedAt).toBe(first)
 
       // A new capture generation does.
-      await new Promise((resolve) => setTimeout(resolve, 5))
-      seat.setCapture(captureOf([toolDef('mcp__fix__a'), toolDef('mcp__fix__b')], { version: 2 }))
-      await waitFor(() => viewOf(b.manager, 'fix').syncedAt !== first, 'second capture publish')
+      const realNow = Date.now
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 1_000)
+      try {
+        seat.setCapture(captureOf([toolDef('mcp__fix__a'), toolDef('mcp__fix__b')], { version: 2 }))
+        await waitFor(() => viewOf(b.manager, 'fix').syncedAt !== first, 'second capture publish')
+      } finally {
+        nowSpy.mockRestore()
+      }
       expect(viewOf(b.manager, 'fix').toolCount).toBe(2)
     } finally {
       await b.dispose()
@@ -523,8 +529,8 @@ describe('capture publication version-first skip (H5)', () => {
       // The SAME version again (status wake-up / duplicate notification) must be
       // skipped on the forwarded counter: no snapshot copy, no second publish.
       seat.setCapture(captureOf([toolDef('mcp__fix__a')], { version: 1 }))
-      await new Promise((resolve) => setTimeout(resolve, 0))
-      await new Promise((resolve) => setTimeout(resolve, 0))
+      await nextTask()
+      await nextTask()
       expect(seat.captureCalls).toBe(baseline + 1)
       expect(b.applier.versionsOf('fix')).toEqual([0, 1])
 

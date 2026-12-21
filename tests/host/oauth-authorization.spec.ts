@@ -47,7 +47,7 @@ import type { McpScopeDoc, ServerDef, StreamableHttpServerDef } from '../../src/
 import type { OAuthAttemptView } from '../../src/shared/oauth.ts'
 import type { McpClientHostLike } from '../../src/upstream.ts'
 import { FakeHost, FakeSeat } from '../support/fake-seat.js'
-import { deferred, waitForValue } from '../support/wait.js'
+import { deferred, nextTask, waitForValue } from '../support/wait.js'
 
 /** Server name used by the key pins and the manager fixtures. */
 const SERVER_NAME = 'oauth-unit'
@@ -663,7 +663,7 @@ describe('registry', () => {
     expect(failure.quiescence).toBeDefined()
     let settled = false
     void failure.quiescence?.then(() => { settled = true })
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    await nextTask()
     expect(settled).toBe(false)
     gate.resolve()
     await expect(failure.quiescence).resolves.toBe(true)
@@ -686,7 +686,7 @@ describe('registry', () => {
     expect(harness.host.authorizations).toBe(1)
     gate.resolve()
     await expect(second.quiescence).resolves.toBe(true)
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await nextTask()
     // Proven silence clears the record: a fresh owner may start now.
     const view = await harness.registry.authorize(SERVER_NAME)
     expect(view.phase).toBe('starting')
@@ -739,7 +739,6 @@ interface ManagerHarness {
   deleted: CredentialKey[]
   credentials: { failDelete: boolean }
   setDoc(next: McpScopeDoc): void
-  flush(): Promise<void>
   logger: { lines: string[] }
 }
 
@@ -837,13 +836,6 @@ async function bootManager(options: {
       return seat
     },
   })
-  const flush = async (): Promise<void> => {
-    for (let index = 0; index < 4; index += 1) {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 0)
-      })
-    }
-  }
   return {
     manager,
     seats,
@@ -861,7 +853,6 @@ async function bootManager(options: {
     setDoc: (next) => {
       doc = next
     },
-    flush,
     logger,
   }
 }
@@ -872,7 +863,7 @@ describe('manager integration', () => {
       doc: { servers: [httpDef()], overrides: {}, disabled: { [SERVER_NAME]: true } },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     // H1: reconcile MUST NOT provision a seat + private host for a globally
     // disabled OAuth row (the old eager branch cost one child fiber + host per
     // row); the authorize action provisions it on demand.
@@ -904,7 +895,7 @@ describe('manager integration', () => {
       seatErrorOnce: new Error('transient provisioning failure'),
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     expect(harness.seats).toHaveLength(0)
 
     // The first authorize fails while lazily provisioning: the record is left
@@ -923,7 +914,7 @@ describe('manager integration', () => {
     // no explicit connect, no false activation failure.
     harness.setDoc({ servers: [httpDef()], overrides: {} })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     const status = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
     expect(status?.phase).toBe('waiting-authorization')
     expect(status?.error).toBeUndefined()
@@ -937,7 +928,7 @@ describe('manager integration', () => {
       doc: { servers: [httpDef()], overrides: {}, disabled: { [SERVER_NAME]: true } },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     expect(harness.seats).toHaveLength(0)
     // Sign-out only reads the document and deletes the grant: it needs no seat,
     // host or instance for a row that was never authorized.
@@ -953,7 +944,7 @@ describe('manager integration', () => {
       doc: { servers: [httpDef()], overrides: {}, disabled: { [SERVER_NAME]: true } },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     // No eager seat (H1); the explicit authorization below creates the one seat
     // a disabled row can legitimately hold.
     expect(harness.seats).toHaveLength(0)
@@ -971,7 +962,7 @@ describe('manager integration', () => {
       disabled: { [SERVER_NAME]: true },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     expect(seat.disposeSeatCalls).toBe(1)
     expect(owner?.disposals).toBe(1)
     // The reconcile never re-provisions while disabled...
@@ -991,7 +982,7 @@ describe('manager integration', () => {
       },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     let status = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
     expect(status?.phase).toBe('waiting-authorization')
     expect(status?.authReason).toBe('scope')
@@ -1029,7 +1020,7 @@ describe('manager integration', () => {
       },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     const result = await harness.manager.test(SERVER_NAME)
     expect(result).toMatchObject({ ok: false, stage: 'connect', code: 'oauth-required' })
     await harness.manager.dispose()
@@ -1043,7 +1034,7 @@ describe('manager integration', () => {
       },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     expect(harness.seats).toHaveLength(0)
     const probed = await harness.manager.test(SERVER_NAME)
     expect(probed.ok).toBe(true)
@@ -1055,7 +1046,7 @@ describe('manager integration', () => {
   it('refuses test while an OAuth attempt is active', async () => {
     const harness = await bootManager()
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await harness.manager.authorize(SERVER_NAME)
     await expect(harness.manager.test(SERVER_NAME)).rejects.toMatchObject({ code: 'oauth-busy' })
     await harness.manager.dispose()
@@ -1064,7 +1055,7 @@ describe('manager integration', () => {
   it('signs out in order, deletes the derived key and remounts', async () => {
     const harness = await bootManager()
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await harness.manager.authorize(SERVER_NAME)
     const owner = harness.owners[0]
     expect(owner).toBeDefined()
@@ -1095,7 +1086,7 @@ describe('manager integration', () => {
       },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await harness.manager.authorize(SERVER_NAME)
     await expect(harness.manager.signOut(SERVER_NAME)).rejects.toMatchObject({ code: 'cleanup' })
     expect(harness.deleted).toEqual([])
@@ -1113,7 +1104,7 @@ describe('manager integration', () => {
       budgets: { oauthOwnerDisposeMs: 40, mountMs: 2_000, pluginDisposeMs: 500 },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await harness.manager.authorize(SERVER_NAME)
     const owner = harness.owners[0] as FakeOwner
     expect(owner).toBeDefined()
@@ -1136,7 +1127,7 @@ describe('manager integration', () => {
     // Held quiescence: a changed definition must not mount yet.
     harness.setDoc({ servers: [{ ...httpDef(), url: 'http://127.0.0.1:3/mcp' }], overrides: {} })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     const latched = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
     expect(latched?.phase).toBe('failed')
     expect(latched?.error?.code).toBe('cleanup')
@@ -1152,7 +1143,7 @@ describe('manager integration', () => {
       seat: { disposeResult: { closeConfirmed: false, cleanupError: 'close hung' } },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await expect(harness.manager.restart(SERVER_NAME)).resolves.toMatchObject({ name: SERVER_NAME })
     expect(harness.manager.runtimeStatus(SERVER_NAME).servers[0]?.error?.code).toBe('cleanup')
     const mountsBefore = harness.seats[0]?.instances.length ?? 0
@@ -1175,7 +1166,7 @@ describe('manager integration', () => {
       budgets: { teardownMs: 40, pluginDisposeMs: 500 },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
     // The sign-out unmount overruns its teardown budget. The manager's catch
     // must NOT merge a synthetic upstream-unconfirmed/resolved(false) close over
@@ -1205,7 +1196,7 @@ describe('manager integration', () => {
       budgets: { teardownMs: 5_000, pluginDisposeMs: 500 },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
     // Hold the lane with a slow restart teardown, then queue the sign-out.
     const restarting = harness.manager.restart(SERVER_NAME)
@@ -1239,7 +1230,7 @@ describe('manager integration', () => {
       budgets: { oauthOwnerDisposeMs: 40, probeDrainMs: 500, mountMs: 2_000, pluginDisposeMs: 1_000 },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await harness.manager.authorize(SERVER_NAME)
     const owner = harness.owners[0] as FakeOwner
     const seat = harness.seats[0]!
@@ -1255,7 +1246,11 @@ describe('manager integration', () => {
     // DURING the exclusive job records a non-owner latch before the pre-delete
     // recheck, so the manager answers the fixed cleanup 409 and keeps the grant.
     const signOut = harness.manager.signOut(SERVER_NAME)
-    await new Promise((resolve) => setTimeout(resolve, 60)) // sign-out is draining the probe
+    await waitForValue(
+      () => harness.manager.runtimeStatus().chain?.running,
+      (running) => running?.some((job) => job.action === 'sign-out') === true,
+      'the sign-out job draining the probe',
+    )
     probeGate.resolve()
     await probing.catch(() => undefined)
     await expect(signOut).rejects.toMatchObject({ code: 'cleanup' })
@@ -1271,7 +1266,7 @@ describe('manager integration', () => {
       budgets: { teardownMs: 5_000, queueDeadlineMs: 40, pluginDisposeMs: 500 },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the first seat')
     const blocker = harness.manager.restart(SERVER_NAME)
     await waitForValue(
@@ -1280,7 +1275,11 @@ describe('manager integration', () => {
       'restart teardown',
     )
     const signOut = harness.manager.signOut(SERVER_NAME)
-    await new Promise((resolve) => setTimeout(resolve, 120)) // the queue deadline abandons it
+    await waitForValue(
+      () => harness.logger.lines,
+      (lines) => lines.some((line) => line.includes('event=abandoned') && line.includes('server=' + SERVER_NAME)),
+      'the queued sign-out was abandoned at its deadline',
+    )
     gate.resolve()
     await expect(blocker).resolves.toMatchObject({ name: SERVER_NAME })
     await expect(signOut).rejects.toMatchObject({ code: 'timeout' })
@@ -1298,7 +1297,7 @@ describe('manager integration', () => {
     }
     const harness = await bootManager({ doc: { servers: [subject, twin], overrides: {} } })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await expect(harness.manager.test(SERVER_NAME)).rejects.toMatchObject({ code: 'config' })
     expect(harness.seats).toHaveLength(0)
     await harness.manager.dispose()
@@ -1314,7 +1313,7 @@ describe('manager integration', () => {
     }
     const harness = await bootManager({ doc: { servers: [subject, twin], overrides: {} } })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     const status = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
     expect(status?.phase).toBe('failed')
     expect(status?.error?.code).toBe('config')
@@ -1331,7 +1330,7 @@ describe('manager integration', () => {
       seat: { status: { state: 'connected', toolCount: 0, connectedAt: 1 } },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     const seat = harness.seats[0]
     expect(seat?.instances).toHaveLength(1)
     const twin: StreamableHttpServerDef = {
@@ -1358,7 +1357,7 @@ describe('manager integration', () => {
       budgets: { teardownMs: 40, pluginDisposeMs: 500 },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the seat')
     const restarting = harness.manager.restart(SERVER_NAME)
     await waitForValue(
@@ -1384,7 +1383,7 @@ describe('manager integration', () => {
       budgets: { teardownMs: 300, pluginDisposeMs: 600 },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await waitForValue(
       () => harness.manager.runtimeStatus(SERVER_NAME).servers[0],
       (row) => row.phase === 'failed',
@@ -1413,7 +1412,7 @@ describe('manager integration', () => {
       budgets: { teardownMs: 40, oauthOwnerDisposeMs: 40, seatDisposeMs: 40, pluginDisposeMs: 600 },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await waitForValue(() => harness.seats, (seats) => seats.length === 1, 'the seat')
     await harness.manager.authorize(SERVER_NAME)
     const owner = harness.owners[0] as FakeOwner
@@ -1441,7 +1440,7 @@ describe('manager integration', () => {
       doc: { servers: [foreign], overrides: {}, disabled: { [SERVER_NAME]: true } },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     const expectConfig = (call: Promise<unknown>): Promise<void> =>
       expect(call).rejects.toMatchObject({ code: 'config', message: expect.stringContaining('must match') })
     await expectConfig(harness.manager.authorize(SERVER_NAME))
@@ -1460,7 +1459,7 @@ describe('manager integration', () => {
     }
     const harness = await bootManager({ doc: { servers: [subject, twin], overrides: {} } })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     const status = harness.manager.runtimeStatus(SERVER_NAME).servers[0]
     expect(status?.phase).toBe('failed')
     expect(status?.error?.code).toBe('config')
@@ -1494,7 +1493,7 @@ describe('manager integration', () => {
       doc: { servers: [httpDef()], overrides: {}, disabled: { [SERVER_NAME]: true } },
     })
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await expect(harness.manager.authorize(SERVER_NAME)).rejects.toMatchObject({ code: 'oauth-unavailable' })
     // The fixed unavailable code short-circuits BEFORE the lazy seat creation.
     expect(harness.seats).toHaveLength(0)
@@ -1504,7 +1503,7 @@ describe('manager integration', () => {
   it('treats a stale cancel id as a successful no-op', async () => {
     const harness = await bootManager()
     harness.manager.reconcile()
-    await harness.flush()
+    await nextTask()
     await harness.manager.authorize(SERVER_NAME)
     await expect(harness.manager.cancelAuthorization(SERVER_NAME, 'stale-attempt')).resolves.toMatchObject({ name: SERVER_NAME })
     expect(harness.owners[0]?.cancels).toEqual(['stale-attempt'])

@@ -21,6 +21,7 @@ import {
   readShellBasePath,
 } from '../../src/client/runtime.js'
 import { json, liveView } from '../support/runtime-fixtures.ts'
+import { nextTask, waitFor } from '../support/wait.ts'
 
 /**
  * jsdom-less suites have no `location`; the chamber recovery reads its origin
@@ -457,7 +458,7 @@ describe('runtime store refresh', () => {
     // discovery, and the second must join the first probe rather than start one.
     const first = store.refresh({ server: 'alpha' })
     const second = store.refresh({ server: 'beta' })
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(() => probes === 1, 'shared probe started')
     expect(probes).toBe(1)
     releaseProbe?.()
     await Promise.all([first, second])
@@ -506,14 +507,14 @@ describe('runtime store refresh', () => {
     })
     await store.refresh()
     const first = store.refresh({ server: 'srv' })
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(() => serverCalls === 1, 'first per-server pass')
     expect(serverCalls).toBe(1)
     // resetBases must clear serverInFlight: otherwise the new caller joins the
     // pass that the reset already invalidated.
     const firstSettled = first.catch((error: unknown) => error)
     store.resetBases()
     const second = store.refresh({ server: 'srv' })
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(() => serverCalls === 2, 'new per-server pass after reset')
     expect(serverCalls).toBe(2)
     releaseFirst?.()
     expect(await firstSettled).toMatchObject({ code: 'timeout' })
@@ -627,7 +628,7 @@ describe('runtime store refresh', () => {
     void store.refresh({ silent: true }) // absorbed, but queues a trailing pass
     resolveFirst(json({ ok: true, value: { v: 1, at: 1, servers: [] } }))
     await first
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(() => calls === 2 && store.getSnapshot().at === 2, 'trailing refresh settled')
     expect(calls).toBe(2)
     expect(store.getSnapshot().at).toBe(2)
   })
@@ -656,11 +657,14 @@ describe('runtime store refresh', () => {
       },
     })
     const waiting = store.refresh({ silent: true, wait: 25 })
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(() => waitSignal !== undefined, 'long-poll request dispatched')
     expect(waitSignal).toBeDefined()
     await store.refresh({ silent: true })
     await waiting
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(
+      () => waitRejected && immediate >= 1 && store.getSnapshot().at === 2,
+      'long-poll aborted and immediate refresh settled',
+    )
     expect(waitRejected).toBe(true)
     expect(immediate).toBeGreaterThanOrEqual(1)
     expect(store.getSnapshot().at).toBe(2)
@@ -878,7 +882,10 @@ describe('runtime store actions', () => {
     })
     expect((requests[0]?.body as { actionId?: unknown }).actionId).toMatch(/^[A-Za-z0-9-]{1,64}$/)
     // The follow-up refresh is fire-and-forget; wait a tick for it.
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(
+      () => requests.some((request) => request.url === RUNTIME_STATUS_PATH),
+      'follow-up status refresh',
+    )
     expect(requests.some((request) => request.url === RUNTIME_STATUS_PATH)).toBe(true)
   })
 
@@ -1355,10 +1362,21 @@ describe('runtime store: actions', () => {
       body: { action: 'connect', server: 'x' },
     })
     expect((requests[0]?.body as { actionId?: unknown }).actionId).toMatch(/^[A-Za-z0-9-]{1,64}$/)
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(
+      () => requests.some((request) => request.url === RUNTIME_STATUS_PATH),
+      'follow-up status refresh',
+    )
     expect(requests.some((request) => request.url === RUNTIME_STATUS_PATH)).toBe(true)
     expect(await store.act('x', 'restart')).toEqual({ name: 'x', phase: 'connecting' })
-    expect(requests.at(-2)?.body).toMatchObject({ action: 'restart', server: 'x' })
+    expect(
+      requests.some((request) =>
+        request.url === RUNTIME_ACTION_PATH
+        && request.method === 'POST'
+        && (request.body as { action?: string; server?: string } | undefined)?.action === 'restart'
+        && (request.body as { server?: string } | undefined)?.server === 'x',
+      ),
+      'the restart POST',
+    ).toBe(true)
   })
 
   it('refreshes even when the action refuses (a refusal can still move host state)', async () => {
@@ -1381,7 +1399,7 @@ describe('runtime store: actions', () => {
     expect(thrown).toBeInstanceOf(RuntimeCallError)
     expect((thrown as RuntimeCallError).code).toBe('cleanup')
     expect((thrown as RuntimeCallError).status).toBe(409)
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(() => calls.includes(RUNTIME_STATUS_PATH), 'refresh after refusal')
     expect(calls).toContain(RUNTIME_STATUS_PATH)
   })
 
@@ -1473,7 +1491,7 @@ describe('runtime store: actions', () => {
       },
     })
     expect(await store.test('oauth')).toEqual({ ok: false, stage: 'list', code: 'oauth-required', truncated: false })
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(() => refreshes > 0, 'refresh after probe refusal')
     expect(refreshes).toBeGreaterThan(0)
   })
 })
@@ -1488,30 +1506,37 @@ describe('runtime store: credential record updates', () => {
       },
     })
     store.onCredentialRecordUpdated('some-other/record')
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await nextTask()
     expect(calls).toEqual([])
     store.onCredentialRecordUpdated('mcp-client/mcp-scope-0123456789abcdef')
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitFor(() => calls.includes(RUNTIME_STATUS_PATH), 'credential record refresh')
     expect(calls).toEqual([RUNTIME_STATUS_PATH])
   })
 
   it('coalesces a record-update burst into the in-flight refresh dedupe', async () => {
+    let releaseFirst!: () => void
     let calls = 0
     const store = createRuntimeStore({
       fetchLike: () => {
         calls += 1
+        if (calls === 1) {
+          return new Promise<Response>((resolve) => {
+            releaseFirst = () => resolve(json({ ok: true, value: { v: 1, at: 1, servers: [] } }))
+          })
+        }
         return new Promise<Response>((resolve) => {
-          setTimeout(() => resolve(json({ ok: true, value: { v: 1, at: 1, servers: [] } })), 0)
+          resolve(json({ ok: true, value: { v: 1, at: calls, servers: [] } }))
         })
       },
     })
     store.onCredentialRecordUpdated('mcp-client/a')
     store.onCredentialRecordUpdated('mcp-client/b')
     store.onCredentialRecordUpdated('mcp-client/c')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    // One pass in flight + at most one trailing pass (never one per event).
-    expect(calls).toBeLessThanOrEqual(2)
-    expect(calls).toBeGreaterThanOrEqual(1)
+    await waitFor(() => calls === 1, 'first refresh in flight')
+    releaseFirst()
+    // One pass in flight + exactly one trailing pass (never one per event).
+    await waitFor(() => calls === 2 && store.getSnapshot().at === 2, 'single trailing refresh')
+    expect(calls).toBe(2)
   })
 
   it('never throws for a malformed or hostile key', async () => {
@@ -1717,13 +1742,9 @@ describe('runtime store: official-plane ledger and long-poll', () => {
 
 const statusValue = (servers: unknown[]) => ({ ok: true, value: { v: 1, at: 5, servers } })
 
-/** Poll one predicate with real timers (deadlines are tiny in these tests). */
+/** Poll one predicate with the shared bounded wait (deadlines are tiny here). */
 const settled = async (predicate: () => boolean, timeoutMs = 500): Promise<void> => {
-  const started = Date.now()
-  while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error('predicate did not settle')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
+  await waitFor(predicate, 'predicate to settle', timeoutMs)
 }
 
 describe('client budgets (C-A1)', () => {
@@ -1828,7 +1849,10 @@ describe('client budgets (C-A1)', () => {
       },
     })
     const pending = store.act('alpha', 'restart').catch((error: unknown) => error)
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    await waitFor(
+      () => store.getSnapshot().actions?.alpha?.control?.state === 'sent',
+      'action pending before reset',
+    )
     store.resetBases()
     const failure = (await pending) as RuntimeCallError
     expect(failure).toBeInstanceOf(RuntimeCallError)
@@ -1837,7 +1861,10 @@ describe('client budgets (C-A1)', () => {
     expect(store.getSnapshot().actions?.alpha?.control?.reason).toBe('reset')
 
     const second = store.act('alpha', 'restart').catch((error: unknown) => error)
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    await waitFor(
+      () => store.getSnapshot().actions?.alpha?.control?.state === 'sent',
+      'action pending before dispose',
+    )
     store.dispose()
     expect(await second).toBeInstanceOf(RuntimeCallError)
   })
@@ -1848,6 +1875,7 @@ describe('action journal consumption (C-C1)', () => {
     let postedId = ''
     let journal: unknown[] = []
     const statusCalls: string[] = []
+    let autoPassApplied = false
     const store = createRuntimeStore({
       budgets: { action: 20, status: 50 },
       fetchLike: async (input, init) => {
@@ -1858,11 +1886,13 @@ describe('action journal consumption (C-C1)', () => {
           return new Response(JSON.stringify({ error: 'upstream_timeout' }), { status: 504 })
         }
         statusCalls.push(url)
+        const autoPerServer = url.includes('?server=alpha') && journal.length === 0
+        if (autoPerServer) autoPassApplied = true
         const row = liveView('alpha', {
           ...(journal.length === 0 ? {} : { lastAction: journal[0] }),
           ...(url.includes('?server=') ? { actions: journal } : {}),
         })
-        return json(statusValue([row]))
+        return json({ ok: true, value: { v: 1, at: autoPerServer ? 42 : 5, servers: [row] } })
       },
     })
     const outcome = store.act('alpha', 'restart').catch((error: unknown) => error)
@@ -1871,9 +1901,12 @@ describe('action journal consumption (C-C1)', () => {
     expect(failure.status).toBe(504)
     const timedOut = store.getSnapshot().actions?.alpha?.control
     expect(timedOut?.state).toBe('timed-out')
-    // Let the automatic reconciliation pass finish against the still-empty
-    // journal (a later pass must then upgrade the session).
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    // Let the automatic per-server reconciliation read and apply the empty journal
+    // (a later pass must then upgrade the session).
+    await waitFor(
+      () => autoPassApplied && store.getSnapshot().at === 42,
+      'automatic per-server reconciliation applied its empty-journal response',
+    )
     // The host journal later proves the action settled despite the lost reply.
     journal = [{ id: postedId, action: 'restart', state: 'settled', phase: 'connected', startedAt: 1, settledAt: 2 }]
     // A later status pass (the panel's poll in production) proves the outcome.
@@ -1892,6 +1925,7 @@ describe('action journal consumption (C-C1)', () => {
   it('maps a host journal failure into a reconciled failed session', async () => {
     let postedId = ''
     let journal: unknown[] = []
+    let autoPassApplied = false
     const store = createRuntimeStore({
       budgets: { action: 20, status: 50 },
       fetchLike: async (input, init) => {
@@ -1900,16 +1934,21 @@ describe('action journal consumption (C-C1)', () => {
           postedId = String((JSON.parse(String(init?.body)) as { actionId: string }).actionId)
           return new Response('{}', { status: 504 })
         }
+        const autoPerServer = url.includes('?server=alpha') && journal.length === 0
+        if (autoPerServer) autoPassApplied = true
         const row = liveView('alpha', {
           lastAction: journal[0],
           ...(url.includes('?server=') ? { actions: journal } : {}),
         })
-        return json(statusValue([row]))
+        return json({ ok: true, value: { v: 1, at: autoPerServer ? 42 : 5, servers: [row] } })
       },
     })
     const outcome = store.act('alpha', 'restart').catch((error: unknown) => error)
     await outcome
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await waitFor(
+      () => autoPassApplied && store.getSnapshot().at === 42,
+      'automatic per-server reconciliation applied its empty-journal response',
+    )
     journal = [{ id: postedId, action: 'restart', state: 'failed', code: 'cleanup', startedAt: 1, settledAt: 2 }]
     await store.refresh({ server: 'alpha' })
     await settled(() => store.getSnapshot().actions?.alpha?.control?.state === 'reconciled')

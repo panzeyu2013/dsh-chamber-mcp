@@ -25,10 +25,12 @@ import {
   phaseOf,
   stdioRow,
   waitFor,
+  waitChainIdle,
   type BootedManager,
 } from '../support/manager-kit.js'
 import { captureOf, started, stopped, toolDef } from '../support/fixture-kit.js'
 import { FakeSeat } from '../support/fake-seat.js'
+import { nextTask } from '../support/wait.js'
 
 /** Reconcile and wait for the first mount of one server. */
 async function mountOne(b: BootedManager, name = 'fix'): Promise<{ seat: FakeSeat; instance: ReturnType<FakeSeat['mount']> extends never ? never : NonNullable<FakeSeat['instance']> }> {
@@ -140,7 +142,7 @@ describe('official instance lifecycle through the production manager', () => {
 
       // A settings commit that does not touch the definition keeps it off.
       b.manager.reconcile()
-      await new Promise((resolve) => setTimeout(resolve, 40))
+      await waitChainIdle(b.manager, 'no-op reconcile settled')
       expect(started(b.lines, 'fix')).toBe(1)
       expect(phaseOf(b, 'fix')).toBe('stopped')
 
@@ -561,7 +563,7 @@ describe('official instance lifecycle through the production manager', () => {
     const b = await bootManager({ doc: docOf([stdioRow('off')], { off: true }) })
     try {
       b.manager.reconcile()
-      await new Promise((resolve) => setTimeout(resolve, 40))
+      await waitChainIdle(b.manager, 'disabled reconcile settled')
       expect(b.seatHistory).toHaveLength(0)
       expect(phaseOf(b, 'off')).toBe('disabled')
 
@@ -727,7 +729,7 @@ describe('retired manager listeners', () => {
       // Upstream's instance subscribes to credentials/reference-updated itself;
       // the manager must not duplicate that listener (D3).
       b.ctx.emit('credentials/reference-updated', credentialRef('SOME_TOKEN'))
-      await new Promise((resolve) => setTimeout(resolve, 60))
+      await nextTask()
       expect(seat.instances).toHaveLength(1)
       expect(seat.disposeSeatCalls).toBe(0)
       expect(started(b.lines, 'fix')).toBe(1)
