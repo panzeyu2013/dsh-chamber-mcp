@@ -550,7 +550,10 @@ describe('official instance lifecycle through the production manager', () => {
       const reconciles = b.applier.reconciles
       const seats = b.seatHistory.length
       b.ctx.emit('domain/changed', { domain: 'workspace', table: 'workspaces', key: 'ws-1', operation: 'put', value: {} })
+      b.ctx.emit('domain/changed', { domain: 'workspace', table: 'workspaces', key: 'ws-2', operation: 'put', value: {} })
+      expect(b.applier.reconciles).toBe(reconciles)
       await waitFor(() => b.applier.reconciles > reconciles, 'applier reconcile on the workspace event')
+      expect(b.applier.reconciles).toBe(reconciles + 1)
       expect(b.seatHistory).toHaveLength(seats)
       expect(started(b.lines, 'fix')).toBe(1)
       expect(b.lines.filter((line) => line.level === 'error')).toEqual([])

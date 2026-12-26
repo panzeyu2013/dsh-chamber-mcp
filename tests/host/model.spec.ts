@@ -1,12 +1,8 @@
 /**
- * Document-eval unit tests over the shared model (src/shared/model.ts) and
- * the workspace helper (src/workspace.ts).
+ * Document-eval unit tests over the shared model (src/shared/model.ts).
  */
 
 import { describe, expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import {
   type DisabledServers,
   EMPTY_DOC,
@@ -42,7 +38,6 @@ import {
   type WorkspaceOverrides,
 } from '../../src/shared/model.js'
 import { MAX_TIMER_DELAY_MS as UPSTREAM_MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
-import { canonicalCwd, workspaceIdOf } from '../../src/workspace.js'
 
 describe('canonicalDoc', () => {
   it('returns the frozen empty document for non-object input', () => {
@@ -567,50 +562,6 @@ describe('workspace helpers', () => {
     }
   })
 
-  it('canonicalCwd tolerates missing/empty cwd and unreadable paths', () => {
-    expect(canonicalCwd(undefined)).toBeUndefined()
-    expect(canonicalCwd('')).toBeUndefined()
-    expect(canonicalCwd('/definitely/not/a/real/path-xyz')).toBeUndefined()
-    const dir = mkdtempSync(join(tmpdir(), 'mcp-ws-'))
-    try {
-      expect(canonicalCwd(dir)).toBe(realpathSync(dir))
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('matches a session cwd to its workspace by canonical path', () => {
-    const root = mkdtempSync(join(tmpdir(), 'mcp-ws-'))
-    try {
-      const wsA = join(root, 'a')
-      const wsB = join(root, 'b')
-      mkdirSync(wsA)
-      mkdirSync(wsB)
-      const workspaces = [
-        { id: 'ws-b', path: realpathSync(wsB) },
-        { id: 'ws-a', path: realpathSync(wsA) },
-      ]
-      expect(workspaceIdOf(wsA, workspaces)).toBe('ws-a')
-      expect(workspaceIdOf(join(wsB, '..', 'b'), workspaces)).toBe('ws-b')
-      // Non-member directory.
-      expect(workspaceIdOf(root, workspaces)).toBeUndefined()
-      // Unknown/missing path.
-      expect(workspaceIdOf(join(root, 'missing'), workspaces)).toBeUndefined()
-      expect(workspaceIdOf(undefined, workspaces)).toBeUndefined()
-      // Symlinked spellings resolve through realpath.
-      const link = join(root, 'link-a')
-      symlinkSync(wsA, link)
-      expect(workspaceIdOf(link, workspaces)).toBe('ws-a')
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('workspaceIdOf honors an injected realpath (deterministic error path)', () => {
-    const workspaces = [{ id: 'ws-a', path: '/canon/a' }]
-    expect(workspaceIdOf('/alias/a', workspaces, () => '/canon/a')).toBe('ws-a')
-    expect(workspaceIdOf('/alias/a', workspaces, () => { throw new Error('gone') })).toBeUndefined()
-  })
 })
 
 describe('validateDoc oauth/header/reconnect branches', () => {

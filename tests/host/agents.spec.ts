@@ -7,10 +7,10 @@
  * over real temp directories, and drives the production applier with capture
  * snapshots:
  *
- * - tools visible only to agents whose session cwd canonicalizes to a
+ * - tools visible only to agents whose session belongs to a
  *   registered workspace holding an explicit ENABLE record for the server
  *   (default off: an absent record means invisible);
- * - no enable record -> invisible; cwd outside every workspace -> invisible;
+ * - no enable record -> invisible; unaccounted session -> invisible;
  * - settings reconcile + capture-driven revocation; nothing ever lands in the
  *   global layer; context (sections/resources) follows the same gate once per
  *   epoch and survives a same-epoch tool generation swap (A2/A4).
@@ -23,7 +23,6 @@ import { scopeOf } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition, ToolRuntime } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createAgentApplier } from '../../src/agents.js'
-import { createWorkspaceResolver, workspaceIdOf } from '../../src/workspace.js'
 import { mountReal } from '../support/mount-real.js'
 import type { CaptureSnapshot } from '../../src/facade.js'
 import {
@@ -54,6 +53,90 @@ function contextCapture(defs: Map<string, ToolDefinition>, version = 1): Capture
 }
 
 describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () => {
+  it('refreshes every server when a single capture observes a session move', async () => {
+    const h = await mountAgentHarness()
+    try {
+      const a = await h.addWorkspace('a')
+      const b = await h.addWorkspace('b')
+      h.overrides = { [a.id]: { files: true }, [b.id]: { search: true } }
+      const agent = h.spawnAgent('moving', a)
+      h.createAgent(agent)
+      const search = 'mcp__search__find'
+      h.push(SERVER, 1, new Map([[TOOL_A, def(TOOL_A)]]))
+      h.push('search', 1, new Map([[search, def(search)]]))
+      expect(h.ctx.tools.get(TOOL_A, agent)).toBeDefined()
+      expect(h.ctx.tools.get(search, agent)).toBeUndefined()
+
+      h.memberships.set(agent.id, b.id)
+      expect(h.applier.isApplied(agent, SERVER)).toBe(false)
+      h.push('search', 2, new Map([[search, def(search)]]))
+      expect(h.ctx.tools.get(TOOL_A, agent)).toBeUndefined()
+      expect(h.ctx.tools.get(search, agent)).toBeDefined()
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('refreshes late assignment and revocation before the next model step', async () => {
+    const h = await mountAgentHarness()
+    try {
+      const ws = await h.addWorkspace('enabled')
+      h.overrides = { [ws.id]: { files: true } }
+      const agent = h.spawnAgent('late', undefined)
+      h.createAgent(agent)
+      h.push(SERVER, 1, new Map([[TOOL_A, def(TOOL_A)]]))
+      expect(h.ctx.tools.get(TOOL_A, agent)).toBeUndefined()
+      const ctx = agent.ctx as unknown as {
+        waterfall(thisArg: unknown, name: string, ...args: unknown[]): Promise<unknown>
+      }
+      const visibleAtStep: boolean[] = []
+      const step = () => ctx.waterfall(ctx, 'agent/pre-step', { agent }, async () => {
+        visibleAtStep.push(!!h.ctx.tools.get(TOOL_A, agent))
+      })
+      h.memberships.set(agent.id, ws.id)
+      await step()
+      h.memberships.delete(agent.id)
+      await step()
+      expect(visibleAtStep).toEqual([true, false])
+      expect(h.ctx.tools.get(TOOL_A)).toBeUndefined()
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('follows only delegation ancestry, respects direct ownership and revokes on lookup failure', async () => {
+    const h = await mountAgentHarness()
+    try {
+      const on = await h.addWorkspace('on')
+      const off = await h.addWorkspace('off')
+      h.overrides = { [on.id]: { files: true } }
+      // The accounted root no longer needs a live agent.
+      h.memberships.set('root', on.id)
+      const child = (id: string, parentSession: string, owner?: typeof on) =>
+        h.spawnAgent(id, owner, 'subagent', { parentSession, events: [descriptorEvent({ allow: [TOOL_A] })] })
+      const middle = child('middle', 'root')
+      const leaf = child('leaf', 'middle')
+      const denied = [
+        child('direct', 'root', off),
+        child('missing', 'gone'),
+        child('cycle1', 'cycle2'),
+        child('cycle2', 'cycle1'),
+        h.spawnAgent('fork', undefined, undefined, { parentSession: 'root', cwd: on.path }),
+      ]
+      for (const agent of [middle, leaf, ...denied]) h.createAgent(agent)
+      h.push(SERVER, 1, new Map([[TOOL_A, def(TOOL_A)], [TOOL_B, def(TOOL_B)]]))
+      expect(h.ctx.tools.get(TOOL_A, leaf)).toBeDefined()
+      expect(h.ctx.tools.get(TOOL_B, leaf)).toBeUndefined()
+      for (const agent of denied) expect(h.ctx.tools.get(TOOL_A, agent)).toBeUndefined()
+      h.workspaceRegistry.resolveBySession = () => { throw new Error('unavailable') }
+      h.applier.reconcile()
+      expect(h.ctx.tools.get(TOOL_A, leaf)).toBeUndefined()
+      expect(h.ctx.tools.get(TOOL_A, middle)).toBeUndefined()
+    } finally {
+      h.cleanup()
+    }
+  })
+
   it('serves tools only to enabled-workspace agents; the global layer stays empty', async () => {
     const h = await mountAgentHarness()
     try {
@@ -61,9 +144,9 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       const wsB = await h.addWorkspace('b')
       h.overrides = { [wsA.id]: { files: true } } // only A enables it; B has no record
 
-      const agentA = h.spawnAgent('agent-a', wsA.path)
-      const agentB = h.spawnAgent('agent-b', wsB.path)
-      const agentOut = h.spawnAgent('agent-out', h.makeOutsideDir())
+      const agentA = h.spawnAgent('agent-a', wsA)
+      const agentB = h.spawnAgent('agent-b', wsB)
+      const agentOut = h.spawnAgent('agent-out', undefined, undefined, { cwd: wsA.path })
       const agentNone = h.spawnAgent('agent-none', undefined)
       h.createAgent(agentA)
       h.createAgent(agentB)
@@ -82,7 +165,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       // Workspace B has no enable record (default off).
       expect(h.ctx.tools.get(TOOL_A, agentB)).toBeUndefined()
       expect(h.ctx.tools.get(TOOL_B, agentB)).toBeUndefined()
-      // Cwd outside every registered workspace.
+      // Same cwd as workspace A, no session assignment.
       expect(h.ctx.tools.get(TOOL_A, agentOut)).toBeUndefined()
       // No cwd at all.
       expect(h.ctx.tools.get(TOOL_A, agentNone)).toBeUndefined()
@@ -103,7 +186,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     const h = await mountAgentHarness()
     try {
       const wsA = await h.addWorkspace('a')
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.overrides = { [wsA.id]: { files: true, other: true } }
       // Prove the spy is LIVE before trusting an empty result, then clear it:
       // adoption itself is part of the exercised surface.
@@ -141,7 +224,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     const h = await mountAgentHarness()
     try {
       const wsA = await h.addWorkspace('a')
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.overrides = { [wsA.id]: { alpha: true, beta: true } }
       h.createAgent(agentA)
 
@@ -182,7 +265,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     const h = await mountAgentHarness()
     try {
       const wsA = await h.addWorkspace('a')
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.overrides = { [wsA.id]: { files: true } }
       h.createAgent(agentA)
 
@@ -207,7 +290,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     const h = await mountAgentHarness()
     try {
       const wsA = await h.addWorkspace('a')
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.overrides = { [wsA.id]: { files: true } }
       h.createAgent(agentA)
       // dsh 0.2.2-rc.3 removed AgentRegistry.roots(): the registry exposes
@@ -216,7 +299,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
         ctx: h.hostCtx,
         logger: h.hostCtx.logger,
         agents: { list: () => [...h.live.values()], get: (id: string) => h.live.get(id) },
-        workspaceRegistry: { list: () => [...h.workspaces] },
+        workspaceRegistry: h.workspaceRegistry,
         overrides: () => h.overrides,
         disabled: () => ({}),
       })
@@ -236,7 +319,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       h.push(SERVER, 1, new Map([[TOOL_A, def(TOOL_A)]]))
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeDefined()
@@ -264,7 +347,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
 
       // Pre-restart handle committed its first generation (epoch 1, syncId 1).
@@ -304,7 +387,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
 
       const defs = new Map([[TOOL_A, def(TOOL_A)], [TOOL_B, def(TOOL_B)]])
@@ -349,7 +432,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       h.push(SERVER, 1, new Map([[TOOL_A, def(TOOL_A)]]))
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeDefined()
@@ -370,20 +453,22 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     }
   })
 
-  it("revokes when the workspace's directory disappears from disk (R2I-7)", async () => {
+  it("retains ownership when the workspace's directory disappears from disk", async () => {
     const h = await mountAgentHarness()
     try {
       const wsA = await h.addWorkspace('dirgone')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       const defs = new Map([[TOOL_A, def(TOOL_A)]])
       h.push(SERVER, 1, defs)
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeDefined()
 
-      // The directory is removed while the registry row still exists: the
-      // canonical-cwd resolution fails closed and the next reconcile revokes.
+      // The account survives directory deletion. Only loss of ownership revokes.
       rmSync(wsA.path, { recursive: true, force: true })
+      h.applier.reconcile()
+      expect(h.ctx.tools.get(TOOL_A, agentA)).toBeDefined()
+      h.memberships.delete(agentA.id)
       h.applier.reconcile()
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeUndefined()
       expect(h.lines.at(-1)?.message).toContain('revoked server "files" from agent agent-a (agent has no workspace)')
@@ -396,17 +481,18 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     const h = await mountAgentHarness()
     try {
       const dir = h.makeOutsideDir()
-      const agentA = h.spawnAgent('agent-a', dir)
+      const agentA = h.spawnAgent('agent-a', undefined, undefined, { cwd: dir })
       h.createAgent(agentA)
       const defs = new Map([[TOOL_A, def(TOOL_A)]])
       h.push(SERVER, 1, defs)
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeUndefined()
 
-      // The session's directory becomes a registered workspace AFTER
-      // adoption, and that workspace enables the server: the next reconcile
-      // resolves the entry into it and registers its tools.
+      // Adding a workspace for this directory does not attach the session.
       h.workspaces.push({ id: 'ws-late', path: dir })
       h.overrides = { 'ws-late': { files: true } }
+      h.applier.reconcile()
+      expect(h.ctx.tools.get(TOOL_A, agentA)).toBeUndefined()
+      h.memberships.set(agentA.id, 'ws-late')
       h.applier.reconcile()
       expect(h.ctx.tools.get(TOOL_A, agentA)).toBeDefined()
     } finally {
@@ -420,7 +506,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       const resources = new RecordingResources(h.ctx)
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]]), 1))
       await nextTask()
@@ -446,12 +532,12 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const root = h.spawnAgent('agent-root', wsA.path)
+      const root = h.spawnAgent('agent-root', wsA)
       // A continuable child whose descriptor declares no narrowing: nothing to mirror.
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', { events: [descriptorEvent()] })
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', { events: [descriptorEvent()] })
       // A one-shot child has no descriptor at this point at all (upstream appends
       // it at its first `agent/pre-step`): absent must behave like unnarrowed.
-      const oneShot = h.spawnAgent('agent-one-shot', wsA.path, 'subagent', { events: [] })
+      const oneShot = h.spawnAgent('agent-one-shot', wsA, 'subagent', { events: [] })
       h.createAgent(oneShot)
       h.createAgent(root)
       h.createAgent(child)
@@ -480,7 +566,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
           error: (message) => void bootLines.push({ level: 'error', message }),
         },
         agents: h.registry(),
-        workspaceRegistry: { list: () => [...h.workspaces] },
+        workspaceRegistry: h.workspaceRegistry,
         overrides: () => h.overrides,
         disabled: () => ({}),
       })
@@ -507,7 +593,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', {
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', {
         events: [descriptorEvent({ allow: [TOOL_A] })],
       })
       h.createAgent(child)
@@ -525,7 +611,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', {
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', {
         events: [descriptorEvent({ deny: [TOOL_B] })],
       })
       h.createAgent(child)
@@ -543,8 +629,8 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       const resources = new RecordingResources(h.ctx)
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const parent = h.spawnAgent('agent-parent', wsA.path)
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', {
+      const parent = h.spawnAgent('agent-parent', wsA)
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', {
         events: [descriptorEvent({ allow: ['fs_read'] })],
       })
       h.createAgent(parent)
@@ -581,7 +667,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', {
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', {
         events: [{ type: 'subagent/descriptor', seq: 0, time: 0, data: { version: 4, mode: 'continuable' } }],
       })
       h.createAgent(child)
@@ -598,7 +684,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', {
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', {
         events: [descriptorEvent({ allow: 'fs_read' })],
       })
       h.createAgent(child)
@@ -619,7 +705,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       h.overrides = { [wsA.id]: { files: true } }
       // The parent was itself a narrowed child: its descriptor sits in the
       // fork-inherited prefix of this child's log, which is NOT this child's.
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', {
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', {
         inheritedEvents: [descriptorEvent({ allow: ['fs_read'] })],
         events: [descriptorEvent()],
       })
@@ -640,7 +726,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
       // A seeded fork's parent descriptor sits in the inherited prefix: without
       // the boundary that separates it from the child's own events, folding it
       // would withhold tools the child was never denied.
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', {
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', {
         inheritedEvents: [descriptorEvent({ allow: ['fs_read'] })],
         withoutInheritedCount: true,
       })
@@ -660,7 +746,7 @@ describe('per-agent scope gating (real ToolRuntime + dsh-scope contexts)', () =>
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const child = h.spawnAgent('agent-child', wsA.path, 'subagent', { withoutSnapshotApi: true })
+      const child = h.spawnAgent('agent-child', wsA, 'subagent', { withoutSnapshotApi: true })
       h.createAgent(child)
       h.push(SERVER, 1, new Map([[TOOL_A, def(TOOL_A)]]))
       expect(h.ctx.tools.get(TOOL_A, child)).toBeDefined()
@@ -705,7 +791,7 @@ describe('server context publication (per enabled agent)', () => {
       const wsB = await h.addWorkspace('b')
 
       // Only workspace B has a live agent, and it has NO enable record.
-      const agentB = h.spawnAgent('agent-b', wsB.path)
+      const agentB = h.spawnAgent('agent-b', wsB)
       h.createAgent(agentB)
 
       const defs = new Map<string, ToolDefinition>([[TOOL_A, def(TOOL_A)]])
@@ -717,7 +803,7 @@ describe('server context publication (per enabled agent)', () => {
 
       // Workspace A enables the pair -> exactly its agent gets the context.
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       h.applier.reconcile()
       await nextTask()
@@ -742,7 +828,7 @@ describe('capture facets and generation semantics (A2/A4)', () => {
       const resources = new RecordingResources(h.ctx)
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       // Enablement is decided by the workspace pair, never by tool count: a
       // server that lists no tools still publishes its context facets.
@@ -763,7 +849,7 @@ describe('capture facets and generation semantics (A2/A4)', () => {
       const resources = new RecordingResources(h.ctx)
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]]), 1))
       await nextTask()
@@ -789,7 +875,7 @@ describe('capture facets and generation semantics (A2/A4)', () => {
       const resources = new RecordingResources(h.ctx)
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]]), 1), 1)
       await nextTask()
@@ -815,7 +901,7 @@ describe('applier failure containment', () => {
     try {
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       // A foreign registration occupies the name inside the SAME agent scope:
       // registering the captured generation must fail and roll the whole set back.
@@ -848,7 +934,7 @@ describe('applier failure containment', () => {
       new ThrowingResources(h.ctx)
       const wsA = await h.addWorkspace('a')
       h.overrides = { [wsA.id]: { files: true } }
-      const agentA = h.spawnAgent('agent-a', wsA.path)
+      const agentA = h.spawnAgent('agent-a', wsA)
       h.createAgent(agentA)
       h.sync(SERVER, contextCapture(new Map([[TOOL_A, def(TOOL_A)]])))
       await nextTask()
@@ -904,7 +990,7 @@ describe('applier failure containment', () => {
         },
         get: () => undefined,
       },
-      workspaceRegistry: { list: () => [] },
+      workspaceRegistry: { resolveBySession: () => undefined },
       overrides: () => {
         throw new Error('doc exploded')
       },
@@ -920,202 +1006,21 @@ describe('applier failure containment', () => {
   })
 })
 
-/** One fake session cwd → canonical path mapping used by the counting realpath. */
-const canonical = (path: string): string => '/canon' + path
-
-describe('canonical workspace memo (src/workspace.ts)', () => {
-  it('pays one realpath per NEW session and zero on the warm per-pass fan-out', () => {
-    const calls: string[] = []
-    const stats: string[] = []
-    const resolver = createWorkspaceResolver(
-      (path) => {
-        calls.push(path)
-        return canonical(path)
-      },
-      (path) => {
-        stats.push(path)
-        return true
-      },
-    )
-    const workspaces = [{ id: 'ws-a', path: '/canon/a' }, { id: 'ws-b', path: '/canon/b' }]
-
-    // First pass: 100 sessions, one realpath each (the unmemoized cost).
-    resolver.refresh(workspaces)
-    for (let index = 0; index < 50; index += 1) {
-      expect(resolver.workspaceOf('session-a-' + index, '/a')).toBe('ws-a')
-      expect(resolver.workspaceOf('session-b-' + index, '/b')).toBe('ws-b')
-    }
-    expect(calls).toHaveLength(100)
-
-    // Warm pass (same registry list): 0 realpath syscalls.
-    resolver.refresh(workspaces)
-    for (let index = 0; index < 50; index += 1) {
-      expect(resolver.workspaceOf('session-a-' + index, '/a')).toBe('ws-a')
-      expect(resolver.workspaceOf('session-b-' + index, '/b')).toBe('ws-b')
-    }
-    expect(calls).toHaveLength(100)
-
-    // Changed registry list: membership re-decided, canonical cwd still memoized
-    // (a cwd is an immutable fact of the session) → 0 realpath syscalls.
-    resolver.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    for (let index = 0; index < 50; index += 1) {
-      expect(resolver.workspaceOf('session-a-' + index, '/a')).toBe('ws-a')
-      expect(resolver.workspaceOf('session-b-' + index, '/b')).toBeUndefined()
-    }
-    expect(calls).toHaveLength(100)
-    // One existence probe per registered workspace per pass (2 + 2 + 1).
-    expect(stats).toHaveLength(5)
-  })
-
-  it('replaces one realpath per (agent, pass) with one per new session', () => {
-    // 50 sessions over 10 passes: the unmemoized helper pays a realpath syscall
-    // per (agent, pass); the resolver pays it once per session and zero on the
-    // warm passes (the pre/post H4 syscall budget).
-    const sessions = Array.from({ length: 50 }, (_, index) => ({ id: 'session-' + index, cwd: '/a' }))
-    const workspaces = [{ id: 'ws-a', path: '/canon/a' }]
-    let before = 0
-    for (let pass = 0; pass < 10; pass += 1) {
-      for (const session of sessions) workspaceIdOf(session.cwd, workspaces, (path) => {
-        before += 1
-        return canonical(path)
-      })
-    }
-    expect(before).toBe(500)
-    let after = 0
-    let stats = 0
-    const resolver = createWorkspaceResolver(
-      (path) => {
-        after += 1
-        return canonical(path)
-      },
-      () => {
-        stats += 1
-        return true
-      },
-    )
-    for (let pass = 0; pass < 10; pass += 1) {
-      resolver.refresh(workspaces)
-      for (const session of sessions) resolver.workspaceOf(session.id, session.cwd)
-    }
-    // 50 realpath syscalls for 500 resolutions (one per NEW session), plus one
-    // cheap existence check per pass (1 workspace), never one per agent.
-    expect(after).toBe(50)
-    expect(stats).toBe(10)
-  })
-
-  it('stops matching a removed or renamed workspace on the next pass', () => {
-    const resolver = createWorkspaceResolver(canonical, () => true)
-    resolver.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    expect(resolver.workspaceOf('session-a', '/a')).toBe('ws-a')
-
-    // Removed from the registry: the memo is invalidated and the session has no
-    // workspace (its MCP tools must be withheld on the next applier pass).
-    resolver.refresh([])
-    expect(resolver.workspaceOf('session-a', '/a')).toBeUndefined()
-
-    // Re-added: the same session matches again without a new realpath.
-    resolver.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    expect(resolver.workspaceOf('session-a', '/a')).toBe('ws-a')
-
-    // Renamed (same id, new canonical root): the old cwd no longer matches.
-    resolver.refresh([{ id: 'ws-a', path: '/canon/moved' }])
-    expect(resolver.workspaceOf('session-a', '/a')).toBeUndefined()
-    expect(resolver.workspaceOf('session-b', '/moved')).toBe('ws-a')
-  })
-
-  it('drops the membership of a workspace whose directory vanished (R2I-7 fail-closed)', () => {
-    let present = true
-    const resolver = createWorkspaceResolver(canonical, () => present)
-    resolver.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    expect(resolver.workspaceOf('session-a', '/a')).toBe('ws-a')
-
-    // The registry row (and the list signature) is unchanged but the directory
-    // is gone: the next pass must fail closed instead of serving the memo.
-    present = false
-    resolver.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    expect(resolver.workspaceOf('session-a', '/a')).toBeUndefined()
-
-    // Reappearing directory restores the match without a new realpath.
-    present = true
-    resolver.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    expect(resolver.workspaceOf('session-a', '/a')).toBe('ws-a')
-  })
-
-  it("forgets one session's memo on agent/disposed without disturbing the others", () => {
-    const calls: string[] = []
-    const resolver = createWorkspaceResolver((path) => {
-      calls.push(path)
-      return canonical(path)
-    }, () => true)
-    resolver.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    expect(resolver.workspaceOf('session-a', '/a')).toBe('ws-a')
-    expect(resolver.workspaceOf('session-b', '/a')).toBe('ws-a')
-    expect(calls).toHaveLength(2)
-
-    // Both warm: no realpath.
-    expect(resolver.workspaceOf('session-a', '/a')).toBe('ws-a')
-    expect(resolver.workspaceOf('session-b', '/a')).toBe('ws-a')
-    expect(calls).toHaveLength(2)
-
-    // Evict ONE session (the agent/disposed wiring): only it re-canonicalizes.
-    resolver.forget('session-a')
-    expect(resolver.workspaceOf('session-a', '/a')).toBe('ws-a')
-    expect(calls).toHaveLength(3)
-    expect(resolver.workspaceOf('session-b', '/a')).toBe('ws-a')
-    expect(calls).toHaveLength(3)
-
-    // Fail-closed semantics are unchanged: after eviction an unreadable cwd is
-    // no workspace (the memo cannot serve a stale match).
-    let readable = false
-    const retry = createWorkspaceResolver((path) => {
-      if (!readable) throw new Error('gone')
-      return canonical(path)
-    }, () => true)
-    retry.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    readable = true
-    expect(retry.workspaceOf('session-a', '/a')).toBe('ws-a')
-    readable = false
-    expect(retry.workspaceOf('session-a', '/a')).toBe('ws-a')
-    retry.forget('session-a')
-    expect(retry.workspaceOf('session-a', '/a')).toBeUndefined()
-  })
-
-  it('does not memoize an unreadable cwd (it may become readable later)', () => {
-    let readable = false
-    const calls: string[] = []
-    const resolver = createWorkspaceResolver((path) => {
-      calls.push(path)
-      if (!readable) throw new Error('gone')
-      return canonical(path)
-    }, () => true)
-    resolver.refresh([{ id: 'ws-a', path: '/canon/a' }])
-    expect(resolver.workspaceOf('session-a', '/a')).toBeUndefined()
-    expect(calls).toHaveLength(1)
-    // Retried on the next pass instead of caching "no workspace".
-    expect(resolver.workspaceOf('session-a', '/a')).toBeUndefined()
-    expect(calls).toHaveLength(2)
-    readable = true
-    expect(resolver.workspaceOf('session-a', '/a')).toBe('ws-a')
-    expect(calls).toHaveLength(3)
-  })
-})
-
 describe('applier workspace membership after a registry change (H4)', () => {
   const SERVER = 'files'
   const TOOL = 'mcp__files__read'
 
-  it('revokes tools when the owning workspace is removed/renamed and restores them on re-add', async () => {
+  it('revokes when the workspace is removed and follows the account across path changes', async () => {
     const harness = await mountAgentHarness()
     try {
       const wsA = await harness.addWorkspace('a')
-      const agentA = harness.spawnAgent('agent-a', wsA.path)
+      const agentA = harness.spawnAgent('agent-a', wsA)
       harness.overrides = { [wsA.id]: { files: true } }
       harness.createAgent(agentA)
       harness.push(SERVER, 1, new Map<string, ToolDefinition>([[TOOL, def(TOOL)]]))
       expect(harness.ctx.tools.get(TOOL, agentA)).toBeDefined()
 
-      // Removed workspace: the canonical cwd no longer maps to a registered
-      // workspace, so the next reconcile must revoke the tools (fail closed).
+      // Removing the owner makes the next pass revoke the tools.
       harness.workspaces = []
       harness.applier.reconcile()
       expect(harness.ctx.tools.get(TOOL, agentA)).toBeUndefined()
@@ -1125,40 +1030,33 @@ describe('applier workspace membership after a registry change (H4)', () => {
       harness.push(SERVER, 2, new Map<string, ToolDefinition>([[TOOL, def(TOOL)]]), 2)
       expect(harness.ctx.tools.get(TOOL, agentA)).toBeUndefined()
 
-      // Re-added (same id + canonical path): the memo invalidation re-matches it
-      // and the retained generation is re-published.
+      // Restoring the same owner republishes the retained generation.
       harness.workspaces = [{ id: wsA.id, path: wsA.path }]
       harness.applier.reconcile()
       expect(harness.ctx.tools.get(TOOL, agentA)).toBeDefined()
 
-      // Renamed workspace (same id, different canonical root): the session's
-      // immutable cwd no longer matches → revoked again.
       harness.workspaces = [{ id: wsA.id, path: harness.makeOutsideDir() }]
       harness.applier.reconcile()
-      expect(harness.ctx.tools.get(TOOL, agentA)).toBeUndefined()
+      expect(harness.ctx.tools.get(TOOL, agentA)).toBeDefined()
     } finally {
       harness.cleanup()
     }
   })
 
-  it("evicts a disposed agent's workspace memo (a reused session id re-resolves)", async () => {
+  it("resolves ownership again for a reused session id", async () => {
     const harness = await mountAgentHarness()
     try {
       const wsA = await harness.addWorkspace('a')
       const wsB = await harness.addWorkspace('b')
       // Only ws-b enables the server: a stale ws-a membership would withhold it.
       harness.overrides = { [wsB.id]: { [SERVER]: true } }
-      const first = harness.spawnAgent('agent-reused', wsA.path)
+      const first = harness.spawnAgent('agent-reused', wsA)
       harness.createAgent(first)
       harness.push(SERVER, 1, new Map<string, ToolDefinition>([[TOOL, def(TOOL)]]))
       expect(harness.ctx.tools.get(TOOL, first)).toBeUndefined()
 
-      // agent/disposed must evict the session's resolver memo. A new agent that
-      // RE-USES the session id with a cwd in another workspace can then resolve
-      // the new workspace; with the memo retained it would keep the stale
-      // canonical cwd (ws-a) and withhold the tool.
       harness.disposeAgent(first)
-      const second = harness.spawnAgent('agent-reused', wsB.path)
+      const second = harness.spawnAgent('agent-reused', wsB)
       harness.createAgent(second)
       harness.push(SERVER, 2, new Map<string, ToolDefinition>([[TOOL, def(TOOL)]]))
       expect(harness.ctx.tools.get(TOOL, second)).toBeDefined()

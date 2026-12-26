@@ -375,7 +375,7 @@ function tomlEntry(name: string, body: readonly string[]): string {
 }
 
 describe('host import scanner: source discovery and read states', () => {
-  it('locates the two user-level files via env or home, keeping Codex before Claude', async () => {
+  it('locates user-level files via env or home, keeping Codex before Claude', async () => {
     const world = createImportWorld({
       env: { CODEX_HOME: '/alt/codex', CLAUDE_CONFIG_DIR: '   ' },
       files: {
@@ -384,7 +384,7 @@ describe('host import scanner: source discovery and read states', () => {
       },
     })
     const view = scanOk(await createHostImporter(world.ports).scan())
-    expect(view.sources.map((source) => source.kind)).toEqual(['codex', 'claude-code'])
+    expect(view.sources.map((source) => source.kind)).toEqual(['codex', 'claude-code', 'kimi-code', 'zcode', 'antigravity', 'cursor', 'vscode', 'opencode'])
     expect(view.sources[0]?.path).toBe('/alt/codex/config.toml')
     expect(view.sources[1]?.path).toBe(CLAUDE_PATH)
     expect(view.v).toBe(1)
@@ -398,7 +398,7 @@ describe('host import scanner: source discovery and read states', () => {
     expect(view.sources[1]?.state).toBe('missing')
     const missingWorld = createImportWorld()
     const missingView = scanOk(await createHostImporter(missingWorld.ports).scan())
-    expect(missingView.sources.map((source) => source.state)).toEqual(['missing', 'missing'])
+    expect(missingView.sources.map((source) => source.state)).toEqual(Array(8).fill('missing'))
   })
 
   it('maps access errors, syntax errors and >4MiB files to fixed reasons without leaking text', async () => {
@@ -422,8 +422,8 @@ describe('host import scanner: source discovery and read states', () => {
       },
     })
     const syntaxView = scanOk(await createHostImporter(syntaxWorld.ports).scan())
-    expect(syntaxView.sources.map((source) => source.state)).toEqual(['unreadable', 'unreadable'])
-    expect(syntaxView.sources.map((source) => (source.state === 'unreadable' ? source.reason : undefined))).toEqual(['syntax', 'syntax'])
+    expect(syntaxView.sources.slice(0, 2).map((source) => source.state)).toEqual(['unreadable', 'unreadable'])
+    expect(syntaxView.sources.slice(0, 2).map((source) => (source.state === 'unreadable' ? source.reason : undefined))).toEqual(['syntax', 'syntax'])
     expect(JSON.stringify(syntaxView)).not.toContain('CANARY_')
     expect(syntaxWorld.logger.lines.map((line) => line.message).join(String.fromCharCode(10))).not.toContain('CANARY_')
 
@@ -602,6 +602,7 @@ describe('host import scanner: Claude mapping and blocked table', () => {
   })
 
   const config = {
+    disabledMcpServers: ['disabledentry', 'local'],
     mcpServers: {
       user: { type: 'stdio', command: 'node', args: ['a.js'], cwd: '/ignored', enabled: false, disabled: true },
       userremote: { type: 'http', url: 'https://example.test/mcp' },
@@ -647,7 +648,8 @@ describe('host import scanner: Claude mapping and blocked table', () => {
     expect(itemNamed(view, 'user').definition).toEqual({ transport: 'stdio', command: 'node', args: ['a.js'] })
     expect(itemNamed(view, 'user').disabled).toBe(false)
     expect(itemNamed(view, 'userremote').definition).toEqual({ transport: 'streamable-http', url: 'https://example.test/mcp' })
-    expect(itemNamed(view, 'disabledentry').disabled).toBe(false)
+    expect(itemNamed(view, 'disabledentry').disabled).toBe(true)
+    expect(itemNamed(view, 'local').disabled).toBe(false)
     expect(itemNamed(view, 'nostypeurl')).toMatchObject({ blocked: { kind: 'entry', detail: 'type' } })
     expect(itemNamed(view, 'stdiourl')).toMatchObject({ blocked: { kind: 'entry', detail: 'type' } })
     expect(itemNamed(view, 'badtype')).toMatchObject({ blocked: { kind: 'transport', detail: 'type' } })
@@ -841,5 +843,76 @@ describe('host import scanner: ids, display, digest and ports', () => {
     const unsafeView = scanOk(await createHostImporter(unsafe.ports).scan())
     expect(itemNamed(unsafeView, 'envunsafe').blocked).toEqual({ kind: 'environment' })
     expect(isImportScanView(unsafeView)).toBe(true)
+  })
+})
+
+describe('additional user-level MCP sources', () => {
+  it('rejects unfinished JSONC without falling back to a different OpenCode file', async () => {
+    const { view } = await scanWorld({
+      env: { XDG_CONFIG_HOME: '/cfg' },
+      files: {
+        '/cfg/opencode/opencode.jsonc': '{"mcp":{}} /* unfinished',
+        '/cfg/opencode/opencode.json': '{"mcp":{"other":{"type":"local","command":["node"]}}}',
+        '/cfg/Code/User/mcp.json': '// heading\r{"servers":{"vs":{"command":"demo"}}}',
+      },
+    })
+    expect(view.sources.find(source => source.kind === 'opencode')).toMatchObject({
+      state: 'unreadable', reason: 'syntax',
+    })
+    expect(itemNamed(view, 'vs').definition).toEqual({ transport: 'stdio', command: 'demo' })
+  })
+
+  it('normalizes six JSON sources and suppresses credentials, blocked definitions and nonlocal commands', async () => {
+    const url = 'https://example.test/mcp'
+    const { view } = await scanWorld({
+      env: { KIMI_CODE_HOME: '/kimi', XDG_CONFIG_HOME: '/cfg' },
+      files: {
+        '/kimi/mcp.json': JSON.stringify({ mcpServers: {
+          kimi: { command: 'node', transport: 'stdio', executor: 'local', enabled: false, env: { KEY: 'CANARY' } },
+          foreign: { command: 'CANARY', executor: 'remote' },
+          elsewhere: { command: 'CANARY', environment_id: 'other' },
+          sse: { url, transport: 'sse' },
+        } }),
+        '/home/test/.zcode/cli/config.json': JSON.stringify({ mcp: { servers: { zed: { type: 'streamableHttp', url, enable: false } } } }),
+        '/home/test/.gemini/config/mcp_config.json': JSON.stringify({ mcpServers: { anti: { serverUrl: url, disabled: true } } }),
+        '/home/test/.cursor/mcp.json': JSON.stringify({ mcpServers: { cursor: { url, headers: { Authorization: 'CANARY' } } } }),
+        '/cfg/Code/User/mcp.json': '{/* comment */"servers":{"vs":{"command":"demo","args":["a"],},},}',
+        '/cfg/opencode/opencode.json': JSON.stringify({ mcp: { oc: { type: 'local', command: ['path with spaces', 'one'], environment: { KEY: 'CANARY' } } } }),
+      },
+    })
+    expect(isImportScanView(view)).toBe(true)
+    expect(JSON.stringify(view)).not.toContain('CANARY')
+    expect(itemNamed(view, 'kimi')).toMatchObject({ disabled: true, definition: { command: 'node' } })
+    for (const name of ['foreign', 'elsewhere', 'sse']) {
+      expect(itemNamed(view, name).blocked?.kind).toBe(name === 'sse' ? 'transport' : 'environment')
+      expect(itemNamed(view, name).definition).toBeUndefined()
+    }
+    for (const name of ['zed', 'anti', 'cursor']) {
+      expect(itemNamed(view, name)).toMatchObject({ disabled: name !== 'cursor', definition: { transport: 'streamable-http', url } })
+    }
+    expect(itemNamed(view, 'vs').definition).toEqual({ transport: 'stdio', command: 'demo', args: ['a'] })
+    expect(itemNamed(view, 'oc').definition).toEqual({ transport: 'stdio', command: 'path with spaces', args: ['one'] })
+    expect(isImportScanView({ ...view, sources: view.sources.slice(0, 7) })).toBe(false)
+    expect(isImportScanView({ ...view, sources: [...view.sources].reverse() })).toBe(false)
+  })
+
+  it('distinguishes exact saved endpoints from other name holders and different arguments', async () => {
+    const url = 'https://example.test/mcp'
+    const { view } = await scanWorld({
+      doc: { servers: [
+        { serverName: 'same', transport: 'streamable-http', url },
+        { serverName: 'local', transport: 'stdio', command: 'node', cwd: '/tmp' },
+        { serverName: 'other', transport: 'stdio', command: 'node', args: ['b'] },
+      ], overrides: {}, disabled: { same: true } },
+      files: { '/home/test/.cursor/mcp.json': JSON.stringify({ mcpServers: {
+        same: { url }, local: { command: 'node', args: [], cwd: '/tmp' }, other: { command: 'node', args: ['a'] },
+      } }) },
+    })
+    expect(isImportScanView(view)).toBe(true)
+    for (const name of ['local', 'same']) {
+      expect(itemNamed(view, name).blocked).toEqual({ kind: 'already-imported' })
+      expect(itemNamed(view, name).definition).toBeUndefined()
+    }
+    expect(itemNamed(view, 'other').blocked?.kind).toBe('name-taken')
   })
 })

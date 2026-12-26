@@ -12,7 +12,9 @@ budgets/ActionSession, host lanes/seams/journal, additive wire; §Known
 limitations). The post-0.3.0 import-absorption line adds E16 (host-only read-only
 Codex/Claude scan import; §Known limitations), and 0.3.2 extends the import entry
 points (Add-server batch import, browser-local config file selection) and hardens
-settings saves. Each row: requirement → how we prove it (smoke / unit / E2E) →
+settings saves. Version 0.4.0 extends host import to eight sources, adds
+workspace selection and save-only import, and uses dsh session membership
+for workspace authorization. Each row: requirement → how we prove it (smoke / unit / E2E) →
 evidence location.
 
 ## Must (MVP)
@@ -21,7 +23,7 @@ evidence location.
 |---|---|---|---|
 | R1 | Settings → MCP section with server rows + add/edit/remove forms; management is UI-native (the settings document stays hand-editable by design) | jsdom render/flow tests of the real components + `scripts/verify-client-artifact.mjs`; recorded scripted Chromium click-through passes cover 0.3.0–0.3.2 (see Gate evidence; the harness scripts live under `.scratch/`, not in the repository), and an unscripted 0.1.0 desktop pass also informed the initial UI review | tests/client/section-render.spec.tsx, scripts/verify-client-artifact.mjs, docs/acceptance.md §Gate evidence, docs/design.md §9 |
 | R2 | **Default OFF (0.1.0, supersedes the original):** after add, the server is configured but effective NOWHERE until a workspace explicitly enables it | unit (evaluation fn) + E2E two workspaces | tests/host/agents.spec.ts, tests/host/model.spec.ts |
-| R3 | A session can see MCP tools only for servers explicitly enabled in its workspace. | Compare two actual model requests. Missing requests fail the run. | `npm run test:smoke` (M1) checks both `mcp__fixture__echo` and `mcp__fixture__env_report` on the enabled side and no fixture tool on the disabled side. See also `tests/host/agents.spec.ts`. |
+| R3 | A session can see MCP tools only for servers explicitly enabled in its workspace. | Compare five actual model requests in one directory, including an unassigned session and a live switch reversal. Missing requests fail the run. | `npm run test:smoke` (M1) checks both `mcp__fixture__echo` and `mcp__fixture__env_report` on the enabled side and no fixture tool on the disabled side. See also `tests/host/agents.spec.ts`. |
 | R4 | Distribution: ordinary third-party dsh plugin, user-installed per dsh; chamber not seeded, not bundled, zero code involvement | install test on scratch instance; chamber untouched | `npm run test:smoke` (M0) |
 
 ## Extended (0.0.3 — supersedes the original cuts C3–C5; 0.2.6 adds E12–E13, 0.2.7 adds E14–E15, import line adds E16)
@@ -43,7 +45,7 @@ evidence location.
 | E13 | **OAuth browser authorization (0.2.6, O2):** http-only `oauth` block (refused for stdio and beside an `Authorization` header), persisted per-row credential key confined to the plugin namespace `mcp-client/mcp-scope-*` (legacy rows derive the same namespace; `validateDoc` checks row-level grammar only, so a document holding a foreign or duplicate key stays editable — save/migrate/remove/toggle — and the host is the fail-closed authority: mount/probe/reconcile project `failed{config}`, the three OAuth actions (authorize/sign-out/cancel-authorization) answer `config` through the same precheck, and a mounted row that starts sharing a record is revoked; the editor shows an edit-only migration notice and re-derives a plugin key on save; pinned by tests/host/oauth-authorization.spec.ts), the official browser flow through the seat's private isolated host (PKCE S256/DCR/`webserver/request` callback), a token-free attempt view on the wire, the authorize/cancel/sign-out actions, the grant committed in the credentials domain and refreshed by the mounted instance, and the sign-out ordering with its cleanup guard (the bypass opens only for a non-absent latch whose EVERY merged cause is `owner-budget`, re-checked at lane start and immediately before `deleteRecord`; the unmount reuses the cached seat stop so an unconfirmed close is never treated as clean; any other latch answers the fixed cleanup 409 and keeps the grant); the UI renders reason lines, Authorize/Authorize again, Cancel, confirmed Sign out and a copyable URL fallback | owner/registry/wire tests + real-host acceptance against the fake authorization server + route tests + key/migration client tests | tests/host/oauth-authorization.spec.ts, tests/host/oauth-acceptance.spec.ts, tests/host/routes.spec.ts, tests/host/model.spec.ts, tests/host/host-config.spec.ts, tests/client/controller.spec.ts, tests/client/draft.spec.ts, tests/client/section-editor.spec.tsx, tests/client/section-render.spec.tsx |
 | E14 | **Official-plane read-only ledger (0.2.7):** the full runtime status carries `host: HostFleetView` projected from the official `mcpManager.list()` (cap 200 fleet rows; `configured` flag only — upstream does not distinguish registered vs configured origins), with fixed phases/codes and no `lastError`/cleanup text/attempt id/URL; the settings section shows a read-only Host MCP tab with no test/restart/authorize controls; polling no longer gates on a non-empty document so a late official plane recovers, and a failed/unavailable pass shows the section stale banner with a non-silent Retry even when the document (and the Host tab) is empty | host projection/route/client tests + jsdom host-tab render + SECRET canary | tests/host/status-mapping.spec.ts, tests/host/routes.spec.ts, tests/client/runtime.spec.ts, tests/client/section-render.spec.tsx |
 | E15 | **Refresh and probe diagnostics (0.2.7):** full status `?wait=1..25` long-poll with `waited:true`, immediate mount/action/Host-tab paths and abort-on-immediate, 10 s fallback; `test` accepts bounded probe options; its fresh-probe path returns sanitised `durationMs`/`serverInfo` (the bare connected test returns only the live count); a globally disabled/manual-stopped row is probeable through a temporary released seat (OAuth/attempt exempt); `safeErrorText` redacts URL query/fragment, Bearer/Basic and credential assignments | route/runtime/manager tests + log redaction tests | tests/host/routes.spec.ts, tests/host/upstream-lifecycle.spec.ts, tests/host/log.spec.ts, tests/client/runtime.spec.ts |
-| E16 | **Codex / Claude Code scan import (import line):** read-only host `GET /api/mcp-scope.imports` on the Connection carrier reads exactly two user-level files (Codex `CODEX_HOME`/`~/.codex/config.toml`; Claude `CLAUDE_CONFIG_DIR`/`~/.claude.json` with projects + `disabledMcpServers`), never repo files or other sources, never env/headers/tokens/OAuth/tool policies, and never writes settings/credentials/connects servers; it returns frozen bounded DTO with Codex→Claude sources, `workspaceIds`, allowlisted final-write `definition`, 36-char hash ids, singleton-importer HMAC digests and the closed blocked/skip/error tables (no raw parser/OS/file text). The browser previews multi-select with exact-name exclusivity, blocked/disabled/same-name tags and project groups, requires complete local-command risk confirmation, then forces a second id+digest scan before `controller.importServers` performs ONE revision-fenced mutate: new rows (never overwriting existing rows) + `overrides` for every current registered workspace (including 0-session) + clearing stale own `disabled[name]` and preserving other rows/overrides/disabled; source-disabled picks import enabled; future workspaces stay OFF and workspace-less sessions stay invisible; a successful result page is always shown with imported/skipped fixed codes and `Enabled in all current workspaces (N)`; all-skipped returns to preview+stale and failures stay top-level with no per-item failed. The same dialog opens from the Add server editor, and an unfinished Add draft remains mounted. Paste import remains independent (existing tolerant parser, warnings and `enabled:false→disabled` semantics); exact-only naming vs upstream `credentialRef` normalization, stricter input/URL/type/args/priority rules, TOCTOU window, display/id bounds and canonical existing-row rewrite limits are recorded under Known limitations | host scan/route/importer tests + controller/flow/dialog tests + black-box acceptance + canary/locale/purity gates | tests/host/import-route.spec.ts, tests/host/import-gate.spec.ts, tests/client/import.spec.ts, tests/client/controller.spec.ts, tests/client/runtime.spec.ts, tests/client/import-dialog.spec.tsx, tests/acceptance/import-rules.spec.ts, tests/acceptance/import.acceptance.spec.tsx, tests/client/locales.spec.ts, tests/host/routes.spec.ts |
+| E16 | **Multi-source MCP scan import:** read-only host `GET /api/mcp-scope.imports` on the Connection carrier reads the eight user-level sources listed in README.md, never repo files or other sources, never env/headers/tokens/OAuth/tool policies, and never writes settings/credentials/connects servers; it returns frozen bounded DTO with ordered sources, `workspaceIds`, allowlisted final-write `definition`, 36-char hash ids, singleton-importer HMAC digests and the closed blocked/skip/error tables (no raw parser/OS/file text). The browser previews multi-select with exact-name exclusivity, blocked/disabled/same-name tags and project groups, requires complete local-command risk confirmation, then forces a second id+digest scan before `controller.importServers` performs ONE revision-fenced mutate: new rows (never overwriting existing rows) + `overrides` for selected current workspaces (default all) + removing orphan grants and setting `disabled[name]` only for save-only and preserving other rows/overrides/disabled; source-disabled picks follow the selected scope; future workspaces stay OFF and workspace-less sessions stay invisible; a successful result page is always shown with imported/skipped fixed codes and `Enabled in N workspaces`; all-skipped returns to preview+stale and failures stay top-level with no per-item failed. The same dialog opens from the Add server editor, and an unfinished Add draft remains mounted. Paste import remains independent (existing tolerant parser, warnings and `enabled:false→disabled` semantics); exact-only naming vs upstream `credentialRef` normalization, stricter input/URL/type/args/priority rules, TOCTOU window, display/id bounds and canonical existing-row rewrite limits are recorded under Known limitations | host scan/route/importer tests + controller/flow/dialog tests + black-box acceptance + canary/locale/purity gates | tests/host/import-route.spec.ts, tests/host/import-gate.spec.ts, tests/client/import.spec.ts, tests/client/controller.spec.ts, tests/client/runtime.spec.ts, tests/client/import-dialog.spec.tsx, tests/acceptance/import-rules.spec.ts, tests/acceptance/import.acceptance.spec.tsx, tests/client/locales.spec.ts, tests/host/routes.spec.ts |
 
 ## Cut (must NOT exist)
 
@@ -83,8 +85,8 @@ evidence location.
   `isServerDisabled(doc, s)`. The default is OFF — a new server, a new workspace
   and a fresh session register no tools until the pair is explicitly enabled —
   and prototype-member server names keep working.
-- Decisions: subagent/delegation children ARE adopted — a child inherits its parent's
-  cwd, so the same workspace enablement decides — and the narrowing a **continuable**
+- Decisions: subagent/delegation children ARE adopted — an unassigned child follows its
+  parent session to the owning workspace — and the narrowing a **continuable**
   child's delegator declared is mirrored per name from that child's OWN durable
   `subagent/descriptor` (`src/delegation.ts`; one-shot descriptors persist no filter
   and are logged, never guessed; a descriptor that cannot be folded fails open with a
@@ -123,7 +125,7 @@ capture cap (configurable 10000) and 30 s/512/4096 probe caps; local long-poll
 instead of upstream push; default live `test` with explicit fresh; per-server
 probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 
-- Scripted real-browser passes are recorded under Gate evidence for 0.3.2,
+- Scripted real-browser passes are recorded under Gate evidence for 0.4.0, 0.3.2,
   0.3.1, 0.3.0, 0.2.8 and 0.2.7; 0.2.9 recorded the pass as not re-run. The harness
   scripts live under `.scratch/` rather than in the repository. An unscripted
   0.1.0 desktop pass also informed the initial UI review (workspace switches,
@@ -138,14 +140,13 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   stdio) and its give-up branch are upstream behaviour and are no longer
   asserted here; the legacy `toolResult` branch and the hand-rolled pagination
   guards are gone with the 1.x client, so they need no test at all.
-- **Codex / Claude Code import (scan + paste).** The new scan dialog is a
-  read-only host scan of exactly two user-level files
-  (`CODEX_HOME`/`~/.codex/config.toml` and `CLAUDE_CONFIG_DIR`/`~/.claude.json`)
+- **MCP import (scan + paste).** The new scan dialog is a
+  read-only host scan of the eight user-level sources listed in README.md
   — it never scans repo `.mcp.json`/`.codex/config.toml` or other sources,
   never reads/returns env/headers/tokens/OAuth/tool policies (no warnings/draft
   codes), never writes official settings/mcpManager/credentials, and never
-  connects/starts a server. It reads only name/type/environment_id/command/
-  args/cwd/url plus source disable markers (Codex `enabled`, Claude
+  connects/starts a server. It reads only name/type/transport/executor/environment_id/command/
+  args/cwd/url/serverUrl plus source disable markers (`enable`, `disabled`, `enabled`, Claude
   `disabledMcpServers`) and Claude project scope markers (`projects.<dir>`);
   the final written definition carries only stdio command/args/cwd or http(s)
   URL plus the `disabled`/override semantics. Compared with upstream rc1 it is deliberately stricter: URL
@@ -163,8 +164,8 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   Import is A-architecture: host scan is read-only; the browser forces a second
   scan matching id+digest and writes through the existing controller settings
   pipeline (one revision-fenced `scope.mutate` + landed `docsEqual` check),
-  enabling all CURRENT registered workspaces including 0-session workspaces and
-  clearing stale own `disabled[name]`, while **future workspaces stay OFF and
+  enabling selected current workspaces (default all including those with no sessions) and
+  clearing stale grants for imported names. Save-only keeps servers disabled. **Future workspaces stay OFF and
   sessions outside every workspace stay invisible** (no wildcard). The
   scan→mutate TOCTOU window (source changes/new official name/new workspace) is
   a recorded limitation with the manager mount `failed{conflict}` backstop.
@@ -187,17 +188,18 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   404 degrades to fixed `unavailable` without killing the cached base for the
   other three routes, and the scan call budget is 15 s. Tool filters,
   approval policies and auth/env fields do not transfer in either path.
-  Browser-local config files (0.3.2) read only an explicit MCP map from one
+  Browser-local config files read only an explicit MCP map from one
   user-selected file — Codex TOML or JSON/JSONC (`mcpServers` / `servers` / `mcp`;
-  Claude Code projects included; Cursor, VS Code and OpenCode supported; 4 MiB
+  including Claude Code projects, Kimi Code, ZCode, Antigravity, Cursor,
+  VS Code and OpenCode, with a 4 MiB
   file and 256 selectable entries) — stay in the browser, fill one draft without
   uploading, keep disabled entries disabled, and never copy env/headers/OAuth/tool
   policies. The batch scan dialog can also start from the Add server editor; a
   pending read is invalidated by typing, closing or starting another read, and an
   unfinished Add draft stays mounted.
 - **One supported generation.** The current checkout targets dsh
-  `0.3.0-alpha.1`. For the previous `0.2.3-alpha.4` target see the v0.2.9 gate
-  below. The multi-line window ended with v0.2.5. On the pinned
+  `0.4.0-alpha.1`. See the v0.3.2 gate for dsh `0.3.0-alpha.1` and the
+  v0.2.9 gate for dsh `0.2.3-alpha.4`. The multi-line window ended with v0.2.5. On the pinned
   generation `ctx.root` no longer exists: the three reads are
   `ctx[Context.root]` (direct, no shim). `AgentRegistry.roots()` — removed on
   the 0.2.2-rc.3 line before this move — is not read; the manager adapter and
@@ -205,7 +207,7 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
 - **The official global-plane MCP manager is a different plane; a same-name
   configuration is a hard mount error.** The Web profile mounts
   `@deepseek-ai/dsh-mcp-manager` through `dsh-web-app`'s `mcp-manager` row (the
-  0.3.0-alpha.1 composition still carries it): it manages one Host-wide fleet
+  0.4.0-alpha.1 composition still carries it): it manages one Host-wide fleet
   (Settings, `${credential:…}` templates, status/restart/probe) and registers
   each enabled server's tools in the global layer. This plugin still owns the
   per-workspace gate, and the two planes coexist — but the plugin now mounts
@@ -225,8 +227,8 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   `prepack` hook (`scripts/build.mjs`), so the smoke always packs a fresh
   `lib/` from `src/`; a stale `lib/` can only be exercised by a manual pack with
   `--ignore-scripts`.
-- Delegation children (`origin: 'subagent'`) ARE adopted: a child inherits its
-  parent's cwd, so the workspace's own enablement decides, and the narrowing its
+- Delegation children (`origin: 'subagent'`) ARE adopted: an unassigned child follows its
+  parent session to the owning workspace, and the narrowing its
   delegator declared — the durable `subagent/descriptor` a continuable child carries
   (`toolFilter: {allow?, deny?}`) — is mirrored per name, so a server whose names are
   all filtered out publishes neither tools nor its context. A descriptor that cannot
@@ -267,7 +269,7 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   (redirects are rejected). OAuth also needs the composition to mount
   `authorization` + `webServer`: a headless/partial composition answers the
   fixed `oauth-unavailable` code (the host logs one boot warning when OAuth rows
-  are configured). OAuth exists only on the declared `0.3.0-alpha.1` line — the
+  are configured). OAuth exists only on the declared `0.4.0-alpha.1` line — the
   old lines have no OAuth surface and are no longer supported. An explicit
   `oauth.credentialKey` must stay in this plugin's namespace
   (`mcp-client/mcp-scope-*`), but that is a HOST fail-closed rule, not a document
@@ -362,9 +364,9 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   manually stopped row provisions a seat for the explicit probe and releases it
   afterwards; OAuth rows and in-flight authorization attempts are exempt so a
   probe can never abort a browser flow.
-- **Peer range wording.** `^0.3.0-alpha.1` is semver syntax and can be satisfied by
-  later 0.3.x releases; only **0.3.0-alpha.1** is compile-verified and live-smoke
-  verified. The dsh runtime preflight does not reject a later 0.3.x host, so read
+- **Peer range wording.** `^0.4.0-alpha.1` is semver syntax and can be satisfied by
+  later 0.4.x releases; only **0.4.0-alpha.1** is compile-verified and live-smoke
+  verified. The dsh runtime preflight does not reject a later 0.4.x host, so read
   "one declared line" as the supported/verified line, not an exact-version
   guard.
 - **Cross-transport fields: host warning + clean-edit repair (near-sync).** A
@@ -459,6 +461,30 @@ probe single-flight; and the A2 host-warning/row-refusal tradeoff.
   discards each owner's dispose result, so an abandoned owner cleanup is not
   folded into the per-record `plugin-dispose` quiescence; its late confirmation
   cannot release that latch on its own.
+
+## Gate evidence (0.4.0)
+
+Local candidate checks ran on 2026-12-26 with Node.js 24.22.3 and dsh
+0.4.0-alpha.1. The browser and live checks installed the packed
+`@dsh-chamber/mcp@0.4.0` in isolated web profiles.
+
+- `npm run check` passed 1,271 tests in 44 files, both type checks, package
+  verification and deterministic builds. Line coverage was 95.36%.
+- M0 verified installation, settings revisions, credential redaction,
+  tool sync, restart and workspace toggles. M1 observed two fixture tools
+  for the enabled session, zero for the disabled session and zero for the
+  unassigned session, all in the same directory. Reversing the switches
+  yielded zero and two tools in the original workspace sessions.
+- Chromium 158.0.8127.18 exercised the Settings and Plugins entry points,
+  light and dark icons (22/36/30 px), the read-only Host tab with empty
+  plugin settings, name conflicts, OAuth with PKCE and sign-out, connection
+  testing and restart.
+- Chromium covered Codex and Claude previews, project grouping, blocked
+  and disabled entries, command confirmation, targeted import in a single
+  revision, independent switches for two workspaces sharing a directory,
+  save-only import from the Add editor, draft preservation and JSONC/TOML
+  file selection. Fixtures and browser logs stay under `.scratch/release-040/`.
+  Live transcripts stay under `.smoke/logs/`.
 
 ## Gate evidence (0.3.2)
 

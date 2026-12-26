@@ -667,7 +667,7 @@ export function createManager(options: ManagerOptions): ManagerHandle {
       get: (id: SessionId) => ctx.agents.get(id),
     },
     workspaceRegistry: {
-      list: () => [...ctx.workspaceRegistry.list()],
+      resolveBySession: id => ctx.workspaceRegistry.resolveBySession(id),
     },
     overrides: () => options.getDoc().overrides,
     disabled: () => options.getDoc().disabled ?? {},
@@ -2683,18 +2683,26 @@ export function createManager(options: ManagerOptions): ManagerHandle {
   // agent membership so a deleted workspace revokes its sessions' tools promptly
   // instead of waiting for the next settings event. No server mutation.
   ctx.effect(() => {
-    const off = ctx.on('domain/changed', (change) => {
-      if (disposed) return
-      if (change.domain !== WORKSPACE_DOMAIN_NAME || change.table !== 'workspaces') return
-      // H4-adjacent: this is pure membership bookkeeping (synchronous, total)
-      // and must never queue behind a busy server lane.
-      try {
-        applier.reconcile()
-      } catch (error) {
-        logger.error('mcp-scope: applier reconcile failed: ' + safeErrorText(error))
-      }
+    // dsh emits the durable write before the Workspace entity replaces
+    // its in-memory session account. Read it after those continuations run.
+    let pending: NodeJS.Immediate | undefined
+    const off = ctx.on('domain/changed', change => {
+      if (disposed || pending || change.domain !== WORKSPACE_DOMAIN_NAME) return
+      if (change.table !== 'workspaces' && change.table !== '') return
+      pending = setImmediate(() => {
+        pending = undefined
+        if (disposed) return
+        try {
+          applier.reconcile()
+        } catch (error) {
+          logger.error('mcp-scope: applier reconcile failed: ' + safeErrorText(error))
+        }
+      })
     })
-    return () => off()
+    return () => {
+      off()
+      if (pending) clearImmediate(pending)
+    }
   }, 'mcp-scope.workspace-domain()')
 
   /**

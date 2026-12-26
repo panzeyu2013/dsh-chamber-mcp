@@ -69,6 +69,8 @@ import {
   scanErrorKey,
   toggleImportPick,
   type ImportDialogState,
+  type ImportScope,
+  importTargets,
 } from './import-flow.js'
 
 /** Locale seat type of this section's namespace. */
@@ -92,6 +94,7 @@ export interface McpScopeSectionProps {
   t: SectionT
   useDoc: DocHook
   useWorkspaces: WorkspaceListHook
+  currentSessionId?(): string | undefined
   addServer: McpScopeFace['addServer']
   replaceServer: McpScopeFace['replaceServer']
   removeServer: McpScopeFace['removeServer']
@@ -296,6 +299,8 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
   const activeConfirmId = useRef<number | null>(null)
   const [autoTestName, setAutoTestName] = useState<string | null>(null)
   const [editorAutoImport, setEditorAutoImport] = useState(false)
+  const [importScope, setImportScope] = useState<ImportScope>({ mode: 'all' })
+  const [importSession, setImportSession] = useState<string>()
   const [importState, setImportState] = useState<ImportDialogState>({ phase: 'closed' })
   const importScanSeq = useRef(0)
   const keepEditorDraft = useRef(false)
@@ -859,6 +864,8 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
 
   function openImportScan(hasDraft = false): void {
     if (!writable) return
+    setImportScope({ mode: 'all' })
+    setImportSession(props.currentSessionId?.())
     keepEditorDraft.current = hasDraft
     setFailure(null)
     setAutoTestName(null)
@@ -947,14 +954,19 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
 
     const fresh = result.value
     const { servers, skipped } = recheckImports(current.sources, picked, fresh.sources)
-    if (servers.length === 0) {
+    const workspaceIds = importTargets(importScope, fresh.workspaceIds)
+    const lostSelection = 'ids' in importScope && workspaceIds.length === 0
+    if (servers.length === 0 || lostSelection) {
+      if (lostSelection) setImportScope({ mode: 'none' })
       setImportState(importPreview(scan, fresh, true))
       return
     }
 
     let outcome: ImportSaveOutcome
     try {
-      outcome = await queue.run(() => props.importServers({ servers, workspaceIds: fresh.workspaceIds }))
+      outcome = await queue.run(() => props.importServers({
+        servers, workspaceIds, ...(importScope.mode === 'none' ? { saveOnly: true } : {}),
+      }))
     } catch {
       outcome = { ok: false, reason: 'save-failed' }
     }
@@ -1400,6 +1412,10 @@ export function McpScopeSection(props: McpScopeSectionProps): ReactNode {
       writable={writable}
       onClose={closeImportDialog}
       onScanAgain={rescanImportDialog}
+      scope={importScope}
+      workspaces={workspaces}
+      sessionId={importSession}
+      onScope={setImportScope}
       onTogglePick={toggleImportPickInDialog}
       onEnterRisk={enterImportRisk}
       onRiskCancel={cancelImportRisk}

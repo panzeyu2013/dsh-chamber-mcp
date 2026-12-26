@@ -8,7 +8,7 @@ and use it; [`README.en.md`](README.en.md) is the English mirror.
 |---|---|
 | [`README.en.md`](README.en.md) | English README: positioning, core advantages, quick start, configuration, compatibility, troubleshooting |
 | [`design.md`](design.md) | Architecture: host/browser halves, the landed architecture A (mounted official `McpClientHost` instance + per-workspace injection, §5(g)), settings document, seat lifecycle, OAuth O2 data flow, the frozen wire vocabulary, the behaviour-change ledger, upstream contracts, deliberate deviations, the style seat and the UI layout reference (wireframe: [`mcp-desktop-layout.svg`](mcp-desktop-layout.svg)) |
-| [`acceptance.md`](acceptance.md) | Requirements and scope decisions (R1–R4, E1–E16, C1–C6), known limitations and verification for 0.2.7–0.3.2 |
+| [`acceptance.md`](acceptance.md) | Requirements and scope decisions (R1–R4, E1–E16, C1–C6), known limitations and verification for 0.2.7–0.4.0 |
 | [`RELEASE.md`](RELEASE.md) | Release & CI runbook: pre-tag checklist, tag-driven publication, rollback |
 
 These pages describe the repository itself. Audits, reconnaissance reports and

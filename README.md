@@ -15,7 +15,7 @@
 
 dsh 自带的 `@deepseek-ai/dsh-mcp-client` 负责把 MCP **桥**进模型；本插件不再自己维护连接层——**每个配置的服务器都以官方 `McpClientHost` 实例挂载**：一个按定义创建的隔离 seat fiber（隔离 `tools`/`systemPrompt`/`mcpResources`/`credentials`/`mcpClientHost`，装四个只捕获的 façade），连接、`${credential:…}` 模板、重连退避、世代切换、instructions 与资源 provider、OAuth 授权的读取/刷新/脱敏都归官方实例。本插件保留**按工作区注入的闸门**、设置界面、状态/动作路由、OAuth 授权动作与转录行。
 
-dsh 0.3.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager`，它管理整个宿主的 MCP 服务器。
+dsh 0.4.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager`，它管理整个宿主的 MCP 服务器。
 
 - 官方 manager 的服务器对整个 Host 生效，一台启用后**每个**会话都背着它的全部 MCP 工具：既烧上下文，也可能误调；
 - 官方 manager 覆盖 settings 增删改、`${credential:…}` 模板、状态/重启/探测，但**没有"工作区"这个维度**；
@@ -28,7 +28,7 @@ dsh 0.3.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager
 | 优点 | 具体表现 |
 | --- | --- |
 | **设置界面原生管理** | *设置 → MCP 服务器* 里增删改查，不碰 `cordis.patch.yml`；UI 写入提交到**正在运行**的插件上，只重启受影响的服务器，不重启实例 |
-| **Codex / Claude Code 导入** | 宿主只读扫描 Codex 与 Claude Code 的两处用户级 MCP 配置；覆盖预览、多选、风险确认与过期重扫；导入写入自有文档并**为当前所有已注册 workspace（含 0-session）开启**，之后新建 workspace 仍默认关闭、无 workspace 会话仍不可见 |
+| **批量导入 MCP** | 只读扫描八种应用的用户配置。可仅保存、在当前或指定工作区启用，或沿用默认的全部现有工作区。新工作区仍默认关闭 |
 | **按工作区注入，默认全关** | 单独添加的服务器默认不开启任何工作区。关闭某工作区的开关后，该工作区会话的工具表会移除对应的 `mcp__<serverName>__*` |
 | **凭据引用，不是密钥** | 设置文档里只有 `${credential:REF}` 模板字符串（连接时由挂载的官方实例解析，值从不回写）；值存在 dsh 凭据域、**只写不可读**，永远不出现在设置文档、API 响应或日志行里 |
 | **MCP 专用转录行** | 调用渲染为插件通过 keyed `tool.call.toolview` 槽注册的 MCP 行：插头标记、`server · tool` 标题、传输标签、运行/成功/失败/中断状态，可展开参数与结果——而不是官方通用卡片 |
@@ -38,6 +38,18 @@ dsh 0.3.0-alpha.1 的 Web 组合仍挂载官方的 `@deepseek-ai/dsh-mcp-manager
 | **手改与 UI 分工清晰** | UI 写入 = 实时、叶子级 YAML diff（注释/锚点/格式保留）；手改补丁行 = 下次启动生效，loader 先校验再运行 |
 
 ## 30 秒上手
+
+### 插件 0.4.0 · dsh 0.4.0-alpha.1（发布前本地安装）
+
+需要 Node.js `^24.22.3 || >=26.13.1`、pnpm 和 PATH 中的 `dsh`。在仓库根目录执行以下命令，安装后重启 dsh。原有 `mcp-scope` 以工作区 ID 保存的开关继续生效。两个工作区即使共用目录也独立授权，切换目录不会改变会话归属。
+
+```sh
+npm ci
+npm run pack:tgz
+dsh plugin --profile web add "file:$PWD/.smoke/dsh-chamber-mcp-0.4.0.tgz"
+```
+
+### dsh 0.3.0-alpha.1（旧版发布包）
 
 **v0.3.2 适配 dsh 0.3.0-alpha.1**，需要 Node.js `^24.22.3 || >=26.13.1`、pnpm 和 PATH 中的 `dsh`。如果仍在使用 dsh 0.2.3-alpha.4，请安装 [v0.2.9](https://github.com/panzeyu2013/dsh-chamber-mcp/releases/tag/v0.2.9)。
 
@@ -55,7 +67,7 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 - 重启 dsh。若不改这一步，loader 会按 name mismatch 跳过整行（默认 `dsh web` 输出不会显示该诊断），原有的 `servers` / `overrides` 不会生效（设置页显示为空配置，数据仍留在文件里）。
 - 在修正该行之前不要通过设置页保存配置；此时设置页看到的是空文档，而旧配置仍在文件里，先修正 patch 行再启动/保存。
 
-1. 打开 *设置 → MCP 服务器*。要批量迁移已有配置，点击 **从 Codex / Claude Code 导入…**。要单独添加一台，点击 **添加服务器**，可选择配置文件、粘贴配置或手动填写。保存并测试会运行所选命令或连接远端。
+1. 打开 *设置 → MCP 服务器*。要批量迁移已有配置，点击 **从 Codex 等应用导入…**。要单独添加一台，点击 **添加服务器**，可选择配置文件、粘贴配置或手动填写。保存并测试会运行所选命令或连接远端。
 2. 点击服务器查看状态、工具和启用范围。在 **Workspaces** 中逐个开关工作区，改动立即生效且可撤销。关闭 **Availability → 允许运行** 会保留配置、停止服务器并撤销所有工作区的工具。
 3. 页签 **Workspaces** 反过来回答"这个 workspace 能用哪些服务器"，支持跨服务器批量开启/关闭。详情还包含 **Tools**（搜索、复制）、**Configuration**（定义与凭据引用、复制 JSON）、实时状态 / 诊断、以及 **Danger zone** 的移除（会具体列出受影响的 workspace 和将被清理的凭据）。列表支持名称过滤和状态筛选。
 
@@ -63,14 +75,29 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 
 | 配置在哪里 | 入口 | 保存和启用范围 |
 | --- | --- | --- |
-| 运行 dsh 的宿主 | MCP 服务器页或添加服务器页 → **从 Codex / Claude Code 导入…** | 多选并确认后一次写入，**在当前所有已注册工作区启用**，包含还没有会话的工作区 |
+| 运行 dsh 的宿主 | MCP 服务器页或添加服务器页 → **从 Codex 等应用导入…** | 多选并确认后一次写入。默认在全部现有工作区启用，包括还没有会话的工作区 |
 | 浏览器所在的设备 | 添加服务器 → **导入 JSON 或 TOML…** → **选择本地文件…** | 选一台填入表单，核对后保存。工作区默认全部关闭 |
 
-**宿主扫描**只读 Codex 的 `${CODEX_HOME:-~/.codex}/config.toml` 和 Claude Code 的 `${CLAUDE_CONFIG_DIR:-~}/.claude.json`。空环境变量视为未设置，相对路径按宿主工作目录解析。扫描不会读取仓库配置、启动服务器或写入设置。预览可核对命令、参数、工作目录或远端地址。Claude Code 的项目路径用于分组和本地命令的工作目录，不决定工作区范围。
+**宿主扫描**仅检查下列用户级配置。空环境变量视为未设置。
 
-来源停用或项目级条目默认不选，主动勾选后会启用。同名条目只能选一个，已有服务器不会被覆盖。本地命令需额外确认执行风险。写入前会重新扫描，跳过已变化、消失、受阻或出现新同名条目的选择。结果页列出导入和跳过的条目。没有工作区时只保存定义，之后新建的工作区仍需手动开启。工作区外的会话看不到工具。
+| 应用 | 宿主配置文件 |
+| --- | --- |
+| Codex | `${CODEX_HOME:-~/.codex}/config.toml` |
+| Claude Code | `${CLAUDE_CONFIG_DIR:-~}/.claude.json` |
+| Kimi Code | `${KIMI_CODE_HOME:-~/.kimi-code}/mcp.json` |
+| ZCode | `~/.zcode/cli/config.json` |
+| Antigravity | `~/.gemini/config/mcp_config.json` |
+| Cursor | `~/.cursor/mcp.json` |
+| VS Code | Linux 下为 `${XDG_CONFIG_HOME:-~/.config}/Code/User/mcp.json`，macOS 和 Windows 分别从 `~/Library/Application Support` 和 `%APPDATA%` 下查找 `Code/User/mcp.json` |
+| OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc`，文件不存在时再查同目录的 `opencode.json` |
 
-**本地文件**仅在浏览器解析，支持 Codex TOML、Claude Code 项目配置、Cursor 的 `mcpServers`、VS Code 的 `servers` 和 OpenCode 的 `mcp`，JSON 可带注释。每个文件最多 4 MiB，可选条目最多 256 个。文件中的停用状态保留。原有粘贴入口仍可解析配置片段。
+**启用范围**可选全部现有工作区、指定工作区或仅保存。会话能唯一对应到一个工作区时，还可选当前工作区。仅保存会关闭服务器的“允许运行”，之后需手动开启并选择工作区。同名且连接地址相同，或命令、参数和工作目录均相同的已有配置折叠在“已导入”中。认证、请求头和环境变量不参与比较。
+
+扫描不会读取仓库配置、启动服务器或写入设置。预览可核对命令、参数、工作目录或远端地址。Claude Code 的项目路径用于分组和本地命令的工作目录，不决定工作区范围。
+
+来源停用或项目级条目默认不选，主动勾选后按所选范围导入。同名条目只能选一个，已有服务器不会被覆盖。本地命令需额外确认执行风险。写入前会重新扫描，跳过已变化、消失、受阻或出现新同名条目的选择。结果页列出导入和跳过的条目。没有工作区时仍可选择允许运行或仅保存，之后新建的工作区仍需手动开启。工作区外的会话看不到工具。
+
+**本地文件**仅在浏览器解析，支持 Codex TOML、Claude Code 项目配置、Kimi Code、ZCode、Antigravity、Cursor 的 `mcpServers`、VS Code 的 `servers` 和 OpenCode 的 `mcp`，JSON 可带注释。每个文件最多 4 MiB，可选条目最多 256 个。文件中的停用状态保留。原有粘贴入口仍可解析配置片段。
 
 宿主扫描和本地文件导入都不复制环境变量、请求头、OAuth 凭据或工具策略。请单独配置认证，并检查命令、参数和网址中是否含有密钥。
 
@@ -81,7 +108,7 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 | 工作区根会话，且该工作区对这台的开关为开 | 是——`mcp__<serverName>__<rawName>` |
 | 服务器设为按需（on-demand） | 模型工具表里只有 `mcp__<serverName>__load_tools`；工具在模型加载后才进入该 agent 的 scope |
 | 工作区根会话，但开关是关 | 否——定义被从该 agent 的 scope 撤销 |
-| cwd 不在任何已注册工作区的会话 | 否 |
+| 无工作区归属的普通会话 | 否 |
 | 子代理 / 委派子会话 | 继承父会话的工作区（`continuable` 再受 `toolFilter` 收窄） |
 
 - **工具就是请求里的普通 tool schema**：计入输入框旁上下文环的 **工具定义** 一项（上下文环只在模型报告过用量后显示）；服务器发布 `instructions` 时另加一段 `### MCP server: <name>` 提示段。
@@ -119,9 +146,9 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 
 | | 版本 |
 | --- | --- |
-| 编译期锚点 / dev 固定 | dsh **0.3.0-alpha.1**（cordis **4.2.0-alpha.4**、`cordis-plugin-loader` **1.2.0-alpha.4**、schemastery **~3.20.0-alpha.4**） |
-| 唯一声明线（peer 范围） | `^0.3.0-alpha.1`；cordis `~4.2.0-alpha.4`（`dsh-mcp-client` 是必需 peer） |
-| 实机验证锚点 | 只有这条线：`DSH_ANCHOR_CLI` / CI 的 `DSH_SMOKE_ANCHORS` 必须指向 **0.3.0-alpha.1** 的 CLI（每条声明线一次 M0/M1） |
+| 编译期锚点 / dev 固定 | dsh **0.4.0-alpha.1**（cordis **4.2.2-alpha.4**、`cordis-plugin-loader` **1.2.2-alpha.4**、schemastery **~3.20.2-alpha.4**） |
+| 唯一声明线（peer 范围） | `^0.4.0-alpha.1`；cordis `~4.2.2-alpha.4`（`dsh-mcp-client` 是必需 peer） |
+| 实机验证锚点 | 只有这条线：`DSH_ANCHOR_CLI` / CI 的 `DSH_SMOKE_ANCHORS` 必须指向 **0.4.0-alpha.1** 的 CLI（每条声明线一次 M0/M1） |
 
 当前源码只验证这一条 dsh 版本线。M0 检查安装、设置和重启后的工具同步。M1 在两个工作区发起会话，直接检查发给本地模拟模型的工具清单。缺少任一请求或工具隔离失败都会中止验证。旧版的验证记录见[验收矩阵](docs/acceptance.md)，逐版变更见[更新日志](CHANGELOG.md)。
 
@@ -149,7 +176,7 @@ dsh plugin --profile web add https://github.com/panzeyu2013/dsh-chamber-mcp/rele
 | --- | --- |
 | 设置里没有 *MCP 服务器* 分区 | 装完的客户端模块扫描竞态——重启一次实例 |
 | 分区在，但提示设置不可用 | 宿主半边没加载（profile 补丁里的 `mcp-scope` 行）或连接只读；检查该行后重启 profile |
-| 工具一直不出现 | 依次确认：会话 cwd 是**已注册工作区**；这台服务器对该工作区是**开**；服务器已连接且列出过工具（连接层日志来自挂载的官方实例 `mcp-client(<server>):`；本插件自己的行仍是 `mcp-scope(...)`） |
+| 工具一直不出现 | 依次确认：会话归属于**已注册工作区**；这台服务器对该工作区是**开**；服务器已连接且列出过工具（连接层日志来自挂载的官方实例 `mcp-client(<server>):`；本插件自己的行仍是 `mcp-scope(...)`） |
 | 手改补丁没生效 | schema 非法会让整个 entry 不激活（分区不可用 + 日志点名）；改用 UI，或修好那一行 |
 | 崩过一次后服务器不工作 | 挂载的官方实例按 500ms→30s、每次中断 10 次退避重连；放弃后重载插件或重启实例 |
 | 服务器显示「名称冲突」 | 同一个 `serverName` 也配在官方 manager 平面：两层只能留一处，本插件报 `failed{conflict}` 且不启动 |
@@ -173,7 +200,7 @@ dsh plugin --profile web remove @dsh-chamber/mcp   # 之后重启实例
 | --- | --- |
 | [`docs/README.en.md`](docs/README.en.md) | 本 README 的英文版 |
 | [`docs/design.md`](docs/design.md) | 架构：宿主/浏览器两半、官方实例挂载 + 按工作区注入模型、设置文档、启动时序、OAuth O2、wire 词汇、行为变化账本、UI 布局参考 |
-| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E16 / C1–C6）、已知限制和 0.2.7–0.3.2 验证记录 |
+| [`docs/acceptance.md`](docs/acceptance.md) | 需求与裁剪矩阵（R1–R4 / E1–E16 / C1–C6）、已知限制和 0.2.7–0.4.0 验证记录 |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 发布与 CI 运行手册 |
 
 ## License

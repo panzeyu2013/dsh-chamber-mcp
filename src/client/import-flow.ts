@@ -27,6 +27,15 @@ type ImportRiskState =
   | { phase: 'confirming'; acknowledged: boolean }
 
 /** Frozen state of the host-file import dialog. */
+export type ImportScope = { mode: 'all' | 'none' } | { mode: 'current' | 'custom'; ids: readonly string[] }
+
+export function importTargets(scope: ImportScope, registered: readonly string[]): readonly string[] {
+  if (scope.mode === 'all') return registered
+  if (!('ids' in scope)) return []
+  const selected = new Set(scope.ids)
+  return registered.filter(id => selected.has(id))
+}
+
 export type ImportDialogState =
   | { phase: 'closed' }
   | { phase: 'scanning' }
@@ -75,7 +84,7 @@ export function isImportable(item: ImportItemView): boolean {
   return item.blocked === undefined && item.definition !== undefined
 }
 
-/** Flatten every item in source order (Codex then Claude Code). */
+/** Flatten every item in source order. */
 export function importItemsOf(sources: readonly ImportSourceView[]): ImportItemView[] {
   const items: ImportItemView[] = []
   for (const source of sources) {
@@ -192,7 +201,7 @@ export function recheckImports(
     const item = byId.get(id)
     let code: ImportSkipCode
     if (!item) code = 'gone'
-    else if (newNames.has(name) || item.blocked?.kind === 'name-taken') code = 'name-taken'
+    else if (newNames.has(name) || item.blocked?.kind === 'name-taken' || item.blocked?.kind === 'already-imported') code = 'name-taken'
     else if (item.blocked) code = 'blocked'
     else if (item.digest !== digest || item.name !== name || !item.definition) code = 'changed'
     else {
@@ -222,6 +231,12 @@ export function workspaceCountOf(workspaceIds: readonly string[]): number {
 const SOURCE_LABEL: Record<ImportSourceKind, SettingsKey> = {
   codex: 'importScan.source.codex',
   'claude-code': 'importScan.source.claudeCode',
+  'kimi-code': 'importScan.source.kimi',
+  zcode: 'importScan.source.zcode',
+  antigravity: 'importScan.source.antigravity',
+  cursor: 'importScan.source.cursor',
+  vscode: 'importScan.source.vscode',
+  opencode: 'importScan.source.opencode',
 }
 
 /** Locale key of one source's display label. */
@@ -230,6 +245,7 @@ export function sourceLabelKey(kind: ImportSourceKind): SettingsKey {
 }
 
 const BLOCK_KEYS: Record<ImportBlockKind, { plain: SettingsKey; detail: SettingsKey }> = {
+  'already-imported': { plain: 'importScan.held', detail: 'importScan.held' },
   'app-entry': { plain: 'importScan.blocked.app-entry', detail: 'importScan.blocked.app-entry.detail' },
   template: { plain: 'importScan.blocked.template', detail: 'importScan.blocked.template.detail' },
   directory: { plain: 'importScan.blocked.directory', detail: 'importScan.blocked.directory.detail' },

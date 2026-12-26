@@ -241,7 +241,7 @@ describe('server detail', () => {
     expect(document.activeElement).toBe(serverRow(mounted, 'alpha').querySelector('button'))
   })
 
-  it('toggles a workspace optimistically, reports the write, and offers Undo', async () => {
+  it('toggles only the selected workspace in a shared directory and offers Undo', async () => {
     const calls: unknown[][] = []
     const mounted = mountSection(
       { servers: [stdioServer('alpha')], overrides: {} },
@@ -251,11 +251,12 @@ describe('server detail', () => {
           return { ok: true }
         },
       },
-      { wsItems: WS, runtime: runtimeWith('alpha') },
+      { wsItems: WS.map(ws => ({ ...ws, path: '/shared' })), runtime: runtimeWith('alpha') },
     )
     await flush()
     const detail = await openServer(mounted, 'alpha')
     const switchInput = detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.workspacesTitle') + ': beta"]')!
+    const sibling = detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.workspacesTitle') + ': alpha"]')!
     expect(switchInput.checked).toBe(false)
     switchInput.click()
     await waitFor(
@@ -264,6 +265,7 @@ describe('server detail', () => {
         && mounted.text().includes(t('toast.scopeOn', { server: 'alpha', workspace: 'beta' })),
       'workspace toggle reported',
     )
+    expect(sibling.checked).toBe(false)
     expect(calls).toEqual([['ws-b', 'alpha', true]])
     expect(detail.querySelector<HTMLInputElement>('input[aria-label="' + t('server.workspacesTitle') + ': beta"]')!.checked).toBe(true)
     expect(mounted.text()).toContain(t('toast.scopeOn', { server: 'alpha', workspace: 'beta' }))

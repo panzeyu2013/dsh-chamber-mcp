@@ -15,7 +15,7 @@ import {
   validateImportServerInput,
   validateWorkspaceIds,
 } from '../../src/shared/import-rules.js'
-import type { ImportScanView } from '../../src/shared/wire.js'
+import { IMPORT_SOURCE_KINDS, type ImportScanView } from '../../src/shared/wire.js'
 
 const ID = 'imp_' + 'a'.repeat(32)
 const DIGEST = 'b'.repeat(64)
@@ -174,4 +174,16 @@ describe('shared import rules', () => {
     badDetail.sources[0]!.servers[0] = { ...badDetail.sources[0]!.servers[0], blocked: { kind: 'template', detail: 'url' }, definition: undefined }
     expect(isImportScanView(badDetail)).toBe(false)
   })
+})
+
+it('accepts only the ordered expanded sources and refuses definitions on held items', () => {
+  const view = validScan()
+  const sources = IMPORT_SOURCE_KINDS.map(kind => ({ kind, path: '', state: 'missing' as const }))
+  const held = { id: ID, digest: DIGEST, name: 'test', disabled: false, blocked: { kind: 'already-imported' } }
+  const scan = (item: unknown) => ({ ...view, sources: [
+    ...sources.slice(0, -1), { kind: 'opencode', path: '', state: 'read', servers: [item] },
+  ] })
+  expect(isImportScanView(scan(held))).toBe(true)
+  expect(isImportScanView(scan({ ...held, definition: { transport: 'stdio', command: 'node' } }))).toBe(false)
+  expect(isImportScanView({ ...view, sources: sources.reverse() })).toBe(false)
 })

@@ -223,6 +223,15 @@ export function apply(ctx: Context): void {
               signOutServer: (serverName: string) => runtime.signOut(serverName),
               loadTools: (serverName: string) => runtime.tools(serverName),
               scanServerImports: () => runtime.scanImports(),
+              currentSessionId: () => {
+                try {
+                  const rows = (ctx as unknown as { sessions?: SessionsLike }).sessions?.list.getSnapshot().byId
+                  const visible = Object.entries(rows ?? {}).filter(([, row]) => (row?.retainedBy?.mainView ?? 0) > 0)
+                  return visible.length === 1 ? visible[0]?.[0] : undefined
+                } catch {
+                  return undefined
+                }
+              },
             }),
           },
           McpScopeSection,

@@ -44,6 +44,13 @@ try {
   if (!onId || !offId || onId === offId) throw new Error('Expected two distinct workspaces')
   say(`on-workspace=${onId} off-workspace=${offId}`)
 
+  // A shared main directory must never grant access to a sibling workspace.
+  const moved = await inst.rpc('workspace/updateEnvironment', { request: {
+    environmentId: off.workspace.defaultEnvironmentId, resources: [{ kind: 'dir', path: ON_DIR }],
+  } })
+  if (moved.environment?.resources[0]?.path !== on.workspace.path) throw new Error('Workspaces must share a directory')
+  say('same directory, distinct workspace IDs')
+
   // define the fixture server (stdio) with env key
   const servers = [{
     serverName: 'fixture', transport: 'stdio',
@@ -67,6 +74,7 @@ try {
   // sessions
   const sOn = await inst.rpc('session/create', { request: { workspaceId: onId } })
   const sOff = await inst.rpc('session/create', { request: { workspaceId: offId } })
+  const unassigned = await inst.rpc('session/create', { request: { cwd: ON_DIR } })
   say(`session-on=${sOn.sessionId} session-off=${sOff.sessionId}`)
 
   // A session is active once its follow stream delivers the initial snapshot.
@@ -96,7 +104,7 @@ try {
       }
     })
   }
-  await Promise.all([openFollow(sOn.sessionId, 'on'), openFollow(sOff.sessionId, 'off')])
+  await Promise.all([openFollow(sOn.sessionId, 'on'), openFollow(sOff.sessionId, 'off'), openFollow(unassigned.sessionId, 'unassigned')])
 
   async function capture(sessionId, workspace) {
     await inst.rpc('session/prompt', {
@@ -108,10 +116,21 @@ try {
   }
   const enabled = await capture(sOn.sessionId, 'on')
   const disabled = await capture(sOff.sessionId, 'off')
+  const outside = await capture(unassigned.sessionId, 'unassigned')
   const ok = FIXTURE_TOOLS.every((name) => enabled.includes(name)) &&
-    !disabled.some((name) => name.startsWith('mcp__fixture__'))
-  say(`R3-live-capture: ${ok ? 'PASS' : 'FAIL'}`)
+    ![...disabled, ...outside].some((name) => name.startsWith('mcp__fixture__'))
   if (!ok) throw new Error('Expected both fixture tools exclusively in the enabled workspace')
+
+  // Verify live revocation and enablement on the very same two sessions.
+  await inst.rpc('settings/mutate', { ns: 'mcp-scope', ops: [
+    { op: 'unset', path: ['overrides', onId, 'fixture'] },
+    { op: 'set', path: ['overrides', offId, 'fixture'], value: true },
+  ] })
+  const revoked = await capture(sOn.sessionId, 'revoked')
+  const granted = await capture(sOff.sessionId, 'granted')
+  if (revoked.some(name => name.startsWith('mcp__fixture__')) ||
+      !FIXTURE_TOOLS.every(name => granted.includes(name))) throw new Error('Live workspace switch failed')
+  say('R3-live-capture: PASS')
 } finally {
   for (const ws of follows) ws.close()
   await inst.stop()

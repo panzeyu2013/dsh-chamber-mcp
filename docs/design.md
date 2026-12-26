@@ -2,7 +2,7 @@
 
 Architecture, contracts and deliberate deviations for the plugin. Compile and
 verification target: the pinned `@deepseek-ai/*` devDependency generation, dsh
-**0.3.0-alpha.1** (the compile-time API surface and the CI guard); the peer
+**0.4.0-alpha.1** (the compile-time API surface and the CI guard); the peer
 range declares the ONE line the plugin supports and is verified against, and
 the live smoke installs and boots through an anchor CLI of that line
 (`DSH_ANCHOR_CLI`, read at run time; the CI smoke job requires
@@ -35,9 +35,9 @@ src/{manager,server-fiber,facade,host-config,upstream,oauth-authorization}.ts
                        definition seat fibers + private upstream hosts, capture
                        façades, document adapter and OAuth registry
 src/{agents,delegation,workspace,routes,schema}.ts  per-agent applier, delegation
-                       narrowing, workspace cwd matching, runtime routes, Config
-src/import-host.ts     HOST-ONLY read-only Codex/Claude user-config importer:
-                       two user-level files, allowlisted fields, blocked/digest
+                       narrowing, session ownership, runtime routes, Config
+src/import-host.ts     HOST-ONLY read-only multi-source user-config importer:
+                       eight user-level sources, allowlisted fields, blocked/digest
                        rules, singleton HMAC importer, injectable ports
 src/client/…           BROWSER half: settings section UI, its official sidebar-icon
                        seat and the MCP transcript lane (src/client/tool-card/),
@@ -149,8 +149,8 @@ brace-delimited dollar expression in command/args/cwd/url is a configuration
 error — `validateDoc` reports it before the write and `host.validate` refuses it
 at mount (the mounted host's own schema is the mount-time authority).
 
-**Read-only Codex / Claude import (additive).** The host scanner (§4, §5(d))
-reads only the two user-level files described there and never reads or writes
+**Read-only MCP import (additive).** The host scanner (§4, §5(d))
+reads only the eight user-level sources described there and never reads or writes
 env/headers/tokens/OAuth/tool-policy fields; its allowlist and blocked rules are
 separate from the paste editor's tolerant parser (§6). Imported rows are written
 by the browser controller through the same settings write pipeline as Add/Edit,
@@ -231,23 +231,23 @@ recover the skipped data.
   `definitions|catalog`, and seven actions. Upstream diagnostic text and
   credential material never cross the wire.
 - **Read-only import scan.** `GET /api/mcp-scope.imports` (same carrier and
-  read-only semantics) scans exactly two user-level files — Codex
+  read-only semantics) scans eight user-level sources (see README.md). Codex uses
   `${CODEX_HOME:-~/.codex}/config.toml` (blank env var = unset; relative paths
-  resolved from the host cwd) and Claude Code
+  resolved from the host cwd) and Claude Code uses
   `${CLAUDE_CONFIG_DIR:-~}/.claude.json` (user scope + each
-  `projects.<dir>.mcpServers` + `disabledMcpServers`). It never reads repo
+  `projects.<dir>.mcpServers` + `disabledMcpServers`). Kimi Code, ZCode, Antigravity, Cursor, VS Code and OpenCode use the shared JSON adapters. It never reads repo
   `.mcp.json`/`.codex/config.toml`, no other source; environment comes from
   the launcher's process layer when present (only service absence/throw falls
   back to `process.env`; never `.env`). Missing files are `missing`; I/O
   errors are `unreadable/access`; parse errors are `unreadable/syntax` (parser
   text discarded because it can quote the file); >4 MiB files are
-  `unreadable/limit`. It returns fixed source kinds/order (Codex then Claude),
+  `unreadable/limit`. It returns fixed source kinds/order (`IMPORT_SOURCE_KINDS`),
   sanitized bounded `path`, and per-item `id` (36-char `imp_` + 128-bit hash),
   HMAC-SHA256 `digest` (one importer/key per plugin `apply` lifetime), bounded
   display `name`/`project`, `disabled`, optional `blocked`, and optional
   allowlisted final-write `definition` (stdio command/args/cwd or http(s) URL).
-  It reads only name/type/environment_id/command/args/cwd/url plus source
-  disable markers (Codex `enabled`, Claude `disabledMcpServers`) and Claude
+  It reads only name/type/transport/executor/environment_id/command/args/cwd/url/serverUrl plus source
+  disable markers (`enabled`, `enable`, `disabled`, Claude `disabledMcpServers`) and Claude
   project scope markers (`projects.<dir>`) and never imports
   env/headers/tokens/OAuth/tool policies; no warnings/draft codes. It never
   writes documents/credentials, never calls manager actions or starts a server.
@@ -267,22 +267,21 @@ recover the skipped data.
   (SEC-02). A missing ref surfaces as `waiting-credentials`; the mounted
   instance retries on `credentials/record-updated` (the OAuth grant commit).
 - **Registration is per-agent-scope, never global** (the injection gate): every live
-  agent whose session cwd canonicalizes to a registered workspace is adopted — workspace
-  roots AND delegation children (`header.origin === 'subagent'`), which inherit the
-  parent's cwd and therefore its workspace. A child's scope does NOT chain through its
+  agent is tracked. The registry's `resolveBySession(agent.id)` decides ownership.
+  Workspaces may share a directory or change environments independently. Only
+  an unassigned subagent can follow `header.parentSession` to an owner. A missing
+  link, cycle or registry error denies access. A child's scope does NOT chain through its
   parent's agent scope (the harness joins it to the parent's PRESET mount,
   `dsh-agent-presets` `composeFrom` → `bindScopeParent(agentKey, standing.key)`), so
   injecting into the child itself is what makes the workspace's MCP capability reach
   it; the delegation's own narrowing is mirrored per name (`src/delegation.ts`, see
   the policy paragraph below). Workspace membership is re-derived on every
-  push/reconcile, and a
-  durable `domain/changed` write for the workspace domain (`src/manager.ts`
-  `mcp-scope.workspace-domain()`) triggers an applier reconcile, so a deleted
-  workspace — or its directory — revokes its sessions' tools promptly.
-  - `agent/created` (root listener) → `workspaceIdOf(session cwd, workspaceRegistry.list())` = canonical-cwd match against
-    `workspaceRegistry.list()`; if a workspace W exists and `enabled(W, s)` → apply server's
-    defs into `agent.ctx.tools` (each `register()` returns disposer; tracked per agent/server).
-    Workspace-less sessions (or cwd outside registered workspaces): no MCP tools.
+  push, reconciliation and `agent/pre-step`. The first step can follow creation
+  before a deferred workspace update runs. Workspace writes emit `domain/changed`
+  before in-memory records refresh, so the manager coalesces them into one
+  reconciliation on the next event loop turn. Removing membership revokes tools.
+  - `agent/created` applies each enabled server to `agent.ctx.tools` with a
+    disposer per registration. Sessions without an owner receive no tools.
   - Settings commit / server re-sync / credential change → a capture re-publish:
     the applier revokes stale defs and registers the current generation for
     enabled servers only.
@@ -376,8 +375,8 @@ breaking a child's creation.
 | `src/log.ts` | the one host logger surface (`HostLogger`) and control-character sanitizer used by the manager, seat, applier, OAuth registry and entry |
 | `src/agents.ts` | the ONLY per-agent fan-out owner: tool registrations, per-epoch section/resource replay, loaded-tool bookkeeping/admission, delegation narrowing, revoke-on-gate-flip |
 | `src/delegation.ts` | subagent `toolFilter` descriptor narrowing (folded from the child's OWN event window) |
-| `src/workspace.ts` | canonical-cwd → workspace-id helper |
-| `src/import-host.ts` | host-only read-only Codex/Claude scanner + singleton HMAC importer: two user-level files, agent-agnostic ports (fs/env/home/workspace/name reads), blocked/digest rules, no writes/connections; shared browser-safe predicates come from `src/shared/import-rules.ts` |
+| `src/workspace.ts` | session membership and delegation ancestry |
+| `src/import-host.ts` | host-only read-only multi-source scanner + singleton HMAC importer: eight user-level sources, agent-agnostic ports (fs/env/home/workspace/name reads), blocked/digest rules, no writes/connections; shared browser-safe predicates come from `src/shared/import-rules.ts` |
 | `src/schema.ts` | the entry's `Config` (schemastery, every field `.volatile()`; upstream-named knobs, the OAuth block, legacy read-compat fields) + `readDocument` |
 | `src/routes.ts` | four runtime routes on the Connection carrier: `status` / `action` / `tools` / read-only import `imports` (fixed host codes only; §(d)) |
 | `src/shared/{model,defaults,wire,import-rules,oauth}.ts` | pure shared model: canonical document + `validateDoc`, the ONE defaults table / field vocabulary / normalizer, the frozen host↔browser wire contract (zero imports), the browser-safe import predicate/validation layer (zero Node/third-party runtime imports; host scan + controller + runtime consumers, paste excluded), and the browser-safe OAuth vocabulary |
@@ -393,7 +392,7 @@ live CLI checks are described in [the runbook](RELEASE.md).
 
 ### (a) API signatures and runtime assumptions
 
-1. **Cordis fiber/inject semantics are load-bearing** (measured on cordis 4.0.2; the pinned **4.2.0-alpha.4** keeps this recipe green):
+1. **Cordis fiber/inject semantics are load-bearing** (measured on cordis 4.0.2; the pinned **4.2.2-alpha.4** keeps this recipe green):
    a plugin function body does NOT run until every `inject` entry resolves
    (`ctx.plugin` stays pending), and service property reads are resolved per
    context through the context's *fiber parent chain*: a read of
@@ -436,11 +435,11 @@ live CLI checks are described in [the runbook](RELEASE.md).
    agent scope ctx). `get(name, scopeKey?)` takes the scope key object
    (identity-compared) — the live Agent is its own key; omitted = global view.
 5. **Dev-tree consistency**: every `@deepseek-ai/*` devDependency is pinned to
-   the one resolved generation — `0.3.0-alpha.1` at HEAD, with cordis
-   `4.2.0-alpha.4` (the peer range is `~4.2.0-alpha.4`),
-   `@deepseek-ai/cordis-plugin-loader` `1.2.0-alpha.4` (the
+   the one resolved generation — `0.4.0-alpha.1` at HEAD, with cordis
+   `4.2.2-alpha.4` (the peer range is `~4.2.2-alpha.4`),
+   `@deepseek-ai/cordis-plugin-loader` `1.2.2-alpha.4` (the
    `loader/volatile-update` Events merge) and schemastery
-   `~3.20.0-alpha.4` — so a plain `npm install`/`npm ci` resolves the tree with
+   `~3.20.2-alpha.4` — so a plain `npm install`/`npm ci` resolves the tree with
    no peer relaxation and no union range (the 0.2.2-line
    `^3.18.4 || ~3.18.6-alpha.2` union existed only to bridge the old lines and
    is gone with the single-line window). Pinning the umbrella's own version
@@ -537,7 +536,7 @@ ctx.tools.get('mcp__files__read_file')         // ALWAYS undefined (global never
   are live references, malformed input is refused, the entry id is pinned, and
   the entry-wiring cases (volatile-update reconcile, auto-page suppression,
   route mount) hold. The full profile-patch → volatile-commit → reconcile path
-  is exercised by the M0 smoke on a real 0.3.0-alpha.1 anchor.
+  is exercised by the M0 smoke on a real 0.4.0-alpha.1 anchor.
 
 Typecheck note: `tsc -p tsconfig.json` compiles the whole `src/` tree — the
 browser half under `src/client/` must stay error-free for the shared gate, and
@@ -595,9 +594,8 @@ behaviour-change ledger and the deferred register.
    degrades to a fixed wire code instead.
 6. **Enablement is read LIVE per push/reconcile** (never cached in the
    applier): workspace membership and the enable/off-switch maps are re-read
-   per event (one `workspaceRegistry.list()` snapshot per push/reconcile; the
-   canonical cwd is `realpathSync`-resolved once per session and memoized until
-   agent disposal or a registry change); `reconcile()` is a plain diffed pass and
+   per event. An ownership change refreshes all servers for that agent, even
+   during a single-server push. Reconciliation is a diffed pass and
    the applier's idempotence is `(epoch, capture.version)` with a monotonic
    floor, where the manager-owned epoch bumps on every mount, so a restarted
    instance's first publish is never absorbed by the previous instance's last.
@@ -611,13 +609,13 @@ behaviour-change ledger and the deferred register.
    while the agent is still live (`agents.get(id) === agent`); capture
    notifications are contained and never throw into an upstream registration
    path.
-9. **One verified generation.** The dev tree pins dsh `0.3.0-alpha.1`,
-   Cordis `4.2.0-alpha.4`, `cordis-plugin-loader` `1.2.0-alpha.4` and
-   schemastery `~3.20.0-alpha.4`. The dsh peer range is `^0.3.0-alpha.1`.
+9. **One verified generation.** The dev tree pins dsh `0.4.0-alpha.1`,
+   Cordis `4.2.2-alpha.4`, `cordis-plugin-loader` `1.2.2-alpha.4` and
+   schemastery `~3.20.2-alpha.4`. The dsh peer range is `^0.4.0-alpha.1`.
    `verify:package` compares all dsh peers, direct pins and lockfile entries
    against the MCP client pin. CI checks the same exact CLI version for smoke.
 
-   - The [upstream MCP packages](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-alpha.1/packages/mcp)
+   - The [upstream MCP packages](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.4.0-alpha.1/packages/mcp)
      kept their runtime contract across this upgrade. The official instance
      owns transport, SDK, OAuth and tool definitions. The plugin replays
      definitions as supplied, including the new `host` execution context.
@@ -628,10 +626,12 @@ behaviour-change ledger and the deferred register.
      for those client formats (§6), preserving workspace isolation and the
      read-only Host tab.
    - M0 verifies installation, settings and tool sync across a restart.
-     M1 waits for session snapshots over the remote mux and checks two
+     M1 waits for session snapshots over the remote mux and checks five
      model turns on the loopback `/v1/messages` endpoint. The enabled
      workspace must advertise both fixture tools. The disabled one must
-     advertise neither. Missing requests fail the run.
+     advertise neither. An unassigned session in the same directory
+     must also advertise neither. The last two turns
+     reverse the switches in the original sessions. Missing requests fail the run.
 
    `@deepseek-ai/dsh-mcp-resources` remains an optional peer: its absence only
    removes the shared resource tools (the capture/replay path degrades to no
@@ -675,13 +675,13 @@ behaviour-change ledger and the deferred register.
   its pieces are (settings spec resolves the Config schema and the live-field
   contract; `upstream-mount-gate` drives production modules end to end over the
   stdio fixture; the agents/applier specs drive the real gate). The M0/M1 smoke
-  (a real 0.3.0-alpha.1 anchor instance) remains the true end-to-end gate, and
+  (a real 0.4.0-alpha.1 anchor instance) remains the true end-to-end gate, and
   M0 exercises the settings write → volatile commit → reconcile → connect path
   through the real settings RPC.
 - `dsh-system-prompt` is a devDependency because the host suites mount the
   real service; the old cross-line matrix once added `dsh-atomic-write` /
   `dsh-home-paths` and required `--legacy-peer-deps`. The tree now pins the
-  whole `@deepseek-ai/dsh-*` set to `0.3.0-alpha.1` and the flag is gone.
+  whole `@deepseek-ai/dsh-*` set to `0.4.0-alpha.1` and the flag is gone.
   `dsh-settings-file` was dropped with the 0.1.7 move.
 - `tests/fixture/{mcp-fixture-server,oauth-auth-server}.mjs` child processes
   rely on repo `node_modules` resolution (spawned with `process.execPath` from
@@ -740,8 +740,10 @@ behaviour-change ledger and the deferred register.
   mounted; no-store; fixed envelope; never throws). Query/path/body inputs are
   rejected with `bad-request` 400; no client-controlled paths or env names are
   accepted. Success payload is
-  `{ ok:true, value:{ v:1, workspaceIds, sources } }` with sources in Codex →
-  Claude order. `workspaceIds` is the complete deduplicated
+  `{ ok:true, value:{ v:1, workspaceIds, sources } }` in `IMPORT_SOURCE_KINDS` order.
+  The host returns Codex, Claude Code, Kimi Code, ZCode, Antigravity, Cursor,
+  VS Code and OpenCode. The browser also accepts the original two-source
+  response during a staggered plugin update. `workspaceIds` is the complete deduplicated
   `workspaceRegistry.list()` snapshot (including 0-session workspaces); a
   registry/getDoc/reservedRuntimeNames read failure is `unavailable` 503, while
   a legitimate empty array is `[]`. Response shape/size caps are `too-many`
@@ -771,7 +773,7 @@ behaviour-change ledger and the deferred register.
   definitions are blocked `limit`, never truncated; source path is display-only
   bounded/truncated. `ImportErrorCode` is `bad-request|unavailable|too-many|internal`;
   `ImportSkipCode` is `gone|changed|blocked|name-taken|invalid|duplicate`;
-  `ImportBlockKind` is `app-entry|template|directory|credential|transport|environment|entry|name-invalid|reserved|name-taken|limit`;
+  `ImportBlockKind` is `already-imported|app-entry|template|directory|credential|transport|environment|entry|name-invalid|reserved|name-taken|limit`;
   `detail` is a closed bounded vocabulary (fixed field names including
   command/url/args/arg/cwd/type/environment_id/enabled/project/definition/item,
   safe environment id ≤64 B, or bounded holder display) and never contains raw
@@ -943,7 +945,7 @@ written — through the platform's own seams rather than a new channel:
   the build-generated `KNOWN_SESSION_EVENT_TYPES` set by construction), which is
   why the earlier `mcp-scope/injected` revision made the session unreadable to
   every reader. Upstream DOES expose a writer — `appendPluginRecord` (present
-  on the 0.2.2 line and the current 0.3.0-alpha.1 line; absent from 0.2.0-rc.1)
+  on the 0.2.2 line and the current 0.4.0-alpha.1 line; absent from 0.2.0-rc.1)
   — but this notice deliberately does not persist: it is a derived hint that
   needs no log entry, plugin records are best-effort across format migrations
   (the owner validates restored data, and a V3→V4 migration can re-home an
@@ -1310,7 +1312,7 @@ Non-functional divergences are sync work, not positioning cuts.
 `docs/acceptance.md` §Known limitations): the same-name hard conflict; OAuth's
 callback must be directly reachable by the browser (`webServer.getOrigin()`),
 OAuth exists only
-on the declared `0.3.0-alpha.1` line and only in compositions that mount
+on the declared `0.4.0-alpha.1` line and only in compositions that mount
 `authorization`+`webServer`; on-demand catalog text may name tools a
 subagent's `toolFilter` excludes (eager fan-out is filtered and `admit()`
 refuses the load, but the catalog is upstream-formatted); the template support
@@ -1654,9 +1656,9 @@ when it settles.
   or explicit JSON/JSONC server maps, omits authentication and checks definitions
   with the shared predicates. Only the chosen entry populates the draft. Typing,
   closing or starting another read invalidates a pending file or clipboard read.
-  **Import from Codex / Claude Code** in the header, empty state or Add editor
+  **Import from Codex and other apps** in the header, empty state or Add editor
   opens the same host scan dialog (§10). An unfinished Add draft remains mounted.
-  `GET /api/mcp-scope.imports` reads only the two user-level files. The dialog
+  `GET /api/mcp-scope.imports` reads only the eight user-level sources. The dialog
   previews commands or endpoints grouped by source and project, allows
   multi-select with exact-name mutual exclusion, labels
   blocked/disabled/same-name items, and asks for an acknowledged confirmation
@@ -1664,14 +1666,13 @@ when it settles.
   (importing lock + fresh workspaceIds/definitions), matches the picked
   id+digest, skips changed/gone/blocked/name-taken entries, and calls
   `controller.importServers` once: one revision-fenced mutate appends the new
-  rows, writes `overrides[workspaceId][name]=true` for every fresh workspace
-  (including 0-session workspaces), and clears the imported names' stale
-  `disabled` keys while preserving all other rows/overrides/disabled. Source-
-  disabled entries are default-unpicked but import enabled when picked; future
+  rows, writes `overrides[workspaceId][name]=true` for selected fresh workspaces
+  (default all, including 0-session workspaces), removes stale overrides for
+  imported names and sets their disabled flags only for save-only mode while preserving all other rows/overrides/disabled. Source-
+  disabled entries are default-unpicked and follow the chosen scope when picked; future
   workspaces remain OFF and sessions outside every workspace stay invisible.
   After a successful write a result page is always shown (even when every pick
-  imported) with imported/skipped counts, fixed codes and `Enabled in all
-  current workspaces (N)`; all-skipped returns to the preview with a stale notice;
+  imported) with imported/skipped counts, fixed codes and `Enabled in N workspaces`; all-skipped returns to the preview with a stale notice;
   top-level failure stays in the preview (no per-item failed state). The dialog never writes
   official settings/credentials and never enables a workspace from a project
   path.
@@ -1693,10 +1694,10 @@ when it settles.
 | `src/client/hooks/use-write-queue.ts` | section-level serial UI write queue (ordering/pending state; the controller tail survives mounts) |
 | `src/client/draft.ts` | pure staged-draft model (validation, import prefill, wire materialization); stages the stable credential key (mint/derive/migration marker) and writes NO `oauth` block when OAuth is off |
 | `src/client/import-flow.ts` | pure import-flow helpers: default picks (importable, no project, not disabled, first exact name), exact-name mutual exclusion, project grouping, blocked/disabled/same-name labels, complete risk-command extraction, fixed code→locale mapping, result summary and workspace counts |
-| `src/client/views/import-dialog.tsx` | host-scan import dialog: states closed / scanning / failed / preview{scan,sources,workspaceIds,picks,stale,risk,importing,failureKey} / done{sources,results,enabledWorkspaces}; two source panels, project groups, checkbox rows/tags/blocked reasons, full-command risk step with acknowledgement, forced-rescan importing lock, successful-write result page with N workspaces/N=0 copy, focus/ARIA |
+| `src/client/views/import-dialog.tsx` | host-scan import dialog: states closed / scanning / failed / preview{scan,sources,workspaceIds,picks,stale,risk,importing,failureKey} / done{sources,results,enabledWorkspaces}; eight source panels, project groups, checkbox rows/tags/blocked reasons, full-command risk step with acknowledgement, forced-rescan importing lock, successful-write result page with N workspaces/N=0 copy, focus/ARIA |
 | `src/client/credential-key.ts` | stable OAuth record keys: mint a new key, derive the legacy key from the row's persisted server name (same `mcp-client/mcp-scope-*` namespace/grammar as the host; WebCrypto-unavailable degrades) |
 | `src/client/view-model.ts` | pure runtime-status, credential-sharing, scope and time helpers |
-| `src/client/import-sources.ts` | Browser adapters for Codex TOML and Claude Code project configurations. Selected files also support Cursor, VS Code and OpenCode JSON maps. The browser bundles `smol-toml`. |
+| `src/client/import-sources.ts` | Browser adapters for Codex TOML and Claude Code project configurations. Selected files also support Kimi Code, ZCode, Antigravity, Cursor, VS Code and OpenCode JSON maps. The browser bundles `smol-toml`. |
 | `src/client/import.ts` | tolerant JSON import with multi-server candidate selection and one shared scanner (`parseMcpSnippet` is the single-server derivation) (`mcpServers` / VS Code `servers` / opencode `mcp`, flat and array shapes → draft; tolerant of a brace-less or torn section (with or without the `mcp` wrapper, dangling separators/closers included), comments, trailing commas, fences and prose; candidates are tried until one resolves a server, so an example snippet above the real config cannot shadow it; discovery is iterative and bounded, so a deeply nested paste cannot throw; `env` takes a map or a `{name,value}` list; secrets land write-only) |
 | `src/client/runtime.ts` | wire-v1 runtime store over the four host routes: status/action/tool-list reads (`refresh`/`act`/`test`/`tools`), `scanImports(): Promise<ScanResult>` (full DTO validation with shared browser-safe predicates, 15 s budget, never throws raw host text; an envelope-less old-host 404 maps to fixed `unavailable` without marking the base dead or adding `routeMissing`), `authorize`/`cancelAuthorization`/`signOut`, the catalog marker and the silent `credentials/record-updated` refresh; a visible Retry/Refresh and a `tools` read re-arm the dead-base cache (`retryBases`), background polling does not; pending-action state lives in the detail view (§6) |
 | `src/client/styles.ts` | style seat: the plugin's stylesheet, its class-name map, and the `data-plugin-css` tag mount (§9) |
@@ -2051,7 +2052,7 @@ tag exist?" check has two failure modes that matter here:
 
 Mirroring the primitive CSS rather than importing it also keeps the plugin
 working on the single declared peer line
-(`^0.3.0-alpha.1`; cordis `~4.2.0-alpha.4`) without a
+(`^0.4.0-alpha.1`; cordis `~4.2.2-alpha.4`) without a
 compile-time dependency on the primitives' JS API — the geometry is copied from
 the pinned generation, which §9.3 pins property by property.
 
@@ -2135,7 +2136,7 @@ Two constraints are load-bearing: an `<img>`-loaded SVG has no CSS context,
 so the file carries a fixed ink gradient instead of `currentColor`; and it
 must keep `xmlns` (with `gradientUnits="userSpaceOnUse"`), or the browser's
 error handler silently falls back to the default artwork — the very state
-the icon exists to end. Consumers are the bundle card (36 px), its plugin row
+the icon exists to end. Consumers are the installed plugin list (22 px), its plugin row
 (30 px) and the detail header (36 px). `tests/host/icon-check.spec.ts`
 renders `McpPlugIcon` and asserts its four paths equal the shipped file's, so
 the two copies cannot drift; a declared-but-unreadable icon surfaces as a
@@ -2256,11 +2257,11 @@ The bulk pair writes ONE revision-fenced mutation through
 workspaces batch. Globally disabled servers stay visible but cannot be enabled
 here.
 
-### Import from Codex / Claude Code (scan)
+### Import from Codex and other apps (scan)
 
 ```
 导入 MCP 服务器                         [×]
-[ Codex 面板 ] [ Claude Code 面板 ]
+[ 启用范围 ] [ 八种来源，按来源分组 ]
 Codex · /root/.codex/config.toml
 [ ] server-a                （来源已停用：默认不选，勾选后导入即启用）
 [ ] project 条目 /root/work ← Project work
@@ -2271,9 +2272,15 @@ Codex · /root/.codex/config.toml
 [取消]   [导入 N]
 
 结果页（成功写入后始终显示，即使全部 imported；全 skipped 回 preview+stale）：
-imported N / skipped M；逐项固定原因；Enabled in all current workspaces ({N})
+imported N / skipped M；逐项固定原因；Enabled in {N} workspaces
 N=0 提示；未来 workspace 仍 OFF、无 workspace 的 session 不可见
 ```
+
+Scope lives across rescans. Current and custom selections intersect with the
+fresh registry. Losing every selected workspace requires a new confirmation.
+Save-only disables the server in the same write. Exact names with matching
+URLs or matching command, arguments and cwd are collapsed as `already-imported`
+without a definition. Other occupied names remain blocked.
 
 States are frozen as `closed | scanning | failed | preview{scan,sources,
 workspaceIds,picks,stale,risk,importing,failureKey?} | done{sources,results,
@@ -2293,7 +2300,7 @@ and draft-prefill behavior.
 ```
 ← 所有服务器
 添加 MCP 服务器
-[ 从 Codex / Claude Code 导入… ] [ 导入 JSON 或 TOML… ] [ 粘贴命令 ]
+[ 从 Codex 等应用导入… ] [ 导入 JSON 或 TOML… ] [ 粘贴命令 ]
 名称 [github]          传输方式 [stdio] [HTTP]
 命令 / URL
 Workspaces 范围在这里不编辑：保存后进入详情开启。

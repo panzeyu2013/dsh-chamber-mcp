@@ -25,6 +25,7 @@ interface Actions {
   restoreScopeValues?(entries: readonly { workspaceId: string; serverName: string; enabled: boolean }[]): Promise<SaveOutcome>
   setServerEnabled?(serverName: string, enabled: boolean): Promise<SaveOutcome>
   unsetCredential?(ref: string): Promise<SaveOutcome>
+  currentSessionId?: () => string | undefined
   scanServerImports?(): Promise<ScanResult>
   importServers?(input: unknown): Promise<ImportSaveOutcome>
   connectServer?(serverName: string): Promise<unknown>

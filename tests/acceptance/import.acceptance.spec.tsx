@@ -210,8 +210,8 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
     const view = await scanOk(route)
     expect(view.v).toBe(1)
     expect(view.workspaceIds).toEqual([...WORKSPACES])
-    expect(view.sources.map((source) => source.kind)).toEqual(['codex', 'claude-code'])
-    expect(view.sources.every((source) => source.state === 'read')).toBe(true)
+    expect(view.sources.map((source) => source.kind)).toEqual(['codex', 'claude-code', 'kimi-code', 'zcode', 'antigravity', 'cursor', 'vscode', 'opencode'])
+    expect(view.sources.slice(0, 2).every((source) => source.state === 'read')).toBe(true)
     expect(view.sources[0]).toMatchObject({ path: CODEX_PATH, state: 'read' })
     expect(view.sources[1]).toMatchObject({ path: CLAUDE_PATH, state: 'read' })
 
@@ -271,7 +271,7 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
     })
     const syntaxRoute = await mountImportRoute(malformed)
     const syntaxView = await scanOk(syntaxRoute.route)
-    expect(syntaxView.sources.map((source) => source.state)).toEqual(['unreadable', 'missing'])
+    expect(syntaxView.sources.map((source) => source.state)).toEqual(['unreadable', ...Array(7).fill('missing')])
     expect(syntaxView.sources[0]).toMatchObject({ kind: 'codex', state: 'unreadable', reason: 'syntax' })
     expect(JSON.stringify(syntaxView)).not.toMatch(CANARY)
     expect(syntaxRoute.logger.lines.map((line) => line.message).join(String.fromCharCode(10))).not.toMatch(CANARY)
@@ -352,9 +352,9 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       const wsA = await h.addWorkspace('a')
       const wsB = await h.addWorkspace('b')
       const wsC = await h.addWorkspace('c')
-      const existingA = h.spawnAgent('agent-a', wsA.path)
-      const existingB = h.spawnAgent('agent-b', wsB.path)
-      const outside = h.spawnAgent('agent-out', h.makeOutsideDir())
+      const existingA = h.spawnAgent('agent-a', wsA)
+      const existingB = h.spawnAgent('agent-b', wsB)
+      const outside = h.spawnAgent('agent-out', undefined, undefined, { cwd: wsA.path })
       const noWorkspace = h.spawnAgent('agent-none', undefined)
       for (const agent of [existingA, existingB, outside, noWorkspace]) h.createAgent(agent)
       await nextTask()
@@ -381,7 +381,7 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       expect(h.ctx.tools.getAll().some((entry) => entry.name === TOOL)).toBe(false)
 
       // ws-c had no session at import time; a session started there later sees the imported server.
-      const laterC = h.spawnAgent('agent-c', wsC.path)
+      const laterC = h.spawnAgent('agent-c', wsC)
       h.createAgent(laterC)
       await nextTask()
       expect(h.ctx.tools.get(TOOL, laterC)).toBeDefined()
@@ -389,12 +389,12 @@ describe('E16 acceptance: Codex / Claude Code scan import', () => {
       // A workspace created after the import stays OFF (default OFF).
       const wsFuture = await h.addWorkspace('future')
       expect(h.overrides['ws-future']).toBeUndefined()
-      const future = h.spawnAgent('agent-future', wsFuture.path)
+      const future = h.spawnAgent('agent-future', wsFuture)
       h.createAgent(future)
       await nextTask()
       expect(h.ctx.tools.get(TOOL, future)).toBeUndefined()
 
-      // A removed/deleted workspace root revokes its tools fail-closed.
+      // A removed workspace revokes its tools fail-closed.
       h.workspaces = h.workspaces.filter((workspace) => workspace.id !== wsA.id)
       h.applier.reconcile()
       await nextTask()

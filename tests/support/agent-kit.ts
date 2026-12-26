@@ -20,7 +20,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { createAgentApplier, type AgentApplier } from '../../src/agents.js'
 import type { CaptureSnapshot } from '../../src/facade.js'
-import type { WorkspaceLike } from '../../src/workspace.js'
+import type { WorkspaceRegistryLike } from '../../src/workspace.js'
 import type { WorkspaceOverrides } from '../../src/shared/model.js'
 import { mountReal } from './mount-real.js'
 import { captureOf, type LoggedLine } from './fixture-kit.js'
@@ -56,6 +56,8 @@ export function descriptorEvent(toolFilter?: unknown): unknown {
 
 /** Spawn options of one fake agent. */
 interface SpawnOptions {
+  parentSession?: string
+  cwd?: string
   /** The agent's OWN event window. */
   events?: readonly unknown[]
   /** The fork-inherited prefix the session serves before the own window. */
@@ -77,7 +79,11 @@ export class AgentHarness {
   /** The applier's own fiber ctx (listeners/effects live here). */
   hostCtx!: Context
   readonly live = new Map<string, Agent>()
-  workspaces: WorkspaceLike[] = []
+  workspaces: { id: string; path: string }[] = []
+  readonly memberships = new Map<string, string>()
+  readonly workspaceRegistry: WorkspaceRegistryLike = {
+    resolveBySession: id => this.workspaces.find(row => row.id === this.memberships.get(id)),
+  }
   /** Per-workspace explicit enables: a row exists iff the server is on there. */
   overrides: WorkspaceOverrides = {}
   /** serverNames the harness reports as globally disabled. */
@@ -111,7 +117,7 @@ export class AgentHarness {
         error: (message) => void this.lines.push({ level: 'error', message }),
       },
       agents: this.registry(),
-      workspaceRegistry: { list: () => [...this.workspaces] },
+      workspaceRegistry: this.workspaceRegistry,
       overrides: () => this.overrides,
       disabled: () => {
         const rows: Record<string, true> = {}
@@ -138,14 +144,17 @@ export class AgentHarness {
     return realpathSync(dir)
   }
 
-  /** Spawn a fake agent whose session cwd is cwd. */
-  spawnAgent(id: string, cwd: string | undefined, origin?: 'subagent', options: SpawnOptions = {}): Agent {
+  /** Record the explicit assignment independently of the session directory. */
+  spawnAgent(id: string, workspace: { id: string; path: string } | undefined, origin?: 'subagent', options: SpawnOptions = {}): Agent {
+    if (workspace) this.memberships.set(id, workspace.id)
+    else this.memberships.delete(id)
     const inheritedEvents = options.inheritedEvents ?? []
     const ownEvents = options.events ?? []
     const log = [...inheritedEvents, ...ownEvents]
     // Spy for the session-write contract: the applier must NEVER append.
     const session: Record<string, unknown> = {
-      header: { cwd, origin: origin ?? undefined },
+      id,
+      header: { id, cwd: options.cwd ?? workspace?.path, origin, parentSession: options.parentSession },
       append(type: string, data: unknown): void {
         writes.push({ type, data })
       },

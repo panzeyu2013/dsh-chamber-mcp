@@ -453,17 +453,21 @@ export const RUNTIME_CHAIN_JOB_KINDS = {
   reconcile: true,
 } satisfies Record<RuntimeChainJobView['kind'], true>
 
-/** Exact Fetch path of the additive read-only Codex/Claude MCP config scan route. */
+/** Exact Fetch path of the additive read-only MCP config scan route. */
 export const MCP_SCOPE_IMPORTS_PATH = '/api/mcp-scope.imports'
 
-/** The two client-tool configuration sources the host scans. */
-export type ImportSourceKind = 'codex' | 'claude-code'
+/** Ordered user-level configuration sources for host scans. */
+export const IMPORT_SOURCE_KINDS = [
+  'codex', 'claude-code', 'kimi-code', 'zcode', 'antigravity', 'cursor', 'vscode', 'opencode',
+] as const
+export type ImportSourceKind = typeof IMPORT_SOURCE_KINDS[number]
 
 /** Closed skip reasons reported for an import item that was not written. */
 export type ImportSkipCode = 'gone' | 'changed' | 'blocked' | 'name-taken' | 'invalid' | 'duplicate'
 
 /** Closed reasons a found source entry cannot be imported. */
 export type ImportBlockKind =
+  | 'already-imported'
   | 'app-entry'
   | 'template'
   | 'directory'
@@ -522,7 +526,7 @@ export type ImportSourceView =
       readonly servers: readonly ImportItemView[]
     }
 
-/** Successful scan response payload: sources in Codex → Claude Code order. */
+/** Successful scan response payload: sources in IMPORT_SOURCE_KINDS order. */
 export interface ImportScanView {
   readonly v: 1
   readonly workspaceIds: readonly string[]
@@ -563,6 +567,7 @@ export type ImportSaveOutcome =
 
 /** Closed tables used by the browser runtime's DTO validation. */
 export const IMPORT_BLOCK_KINDS = {
+  'already-imported': true,
   'app-entry': true,
   template: true,
   directory: true,

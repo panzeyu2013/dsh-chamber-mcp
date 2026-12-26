@@ -3,11 +3,10 @@
  * MCP façades. A mounted MCP client instance registers its tools, prompt
  * sections and resource provider through the façade services of its own seat
  * context; this module publishes the resulting CaptureSnapshot into the tool
- * scopes and prompt/resource consumers of the live agents whose session cwd
- * canonicalizes to a registered workspace that explicitly enables the server
+ * scopes and prompt/resource consumers of agents whose owning workspace
+ * explicitly enables the server
  * (isEnabled on the document overrides — default off, so a session is exposed
- * to nothing until the pair is turned on). Workspace-less sessions and cwd
- * outside every registered workspace never receive MCP tools.
+ * to nothing until the pair is turned on). Sessions without an owner receive no MCP tools.
  *
  * GATE (A2): enablement is decided by WORKSPACE MEMBERSHIP + ENABLE RECORD +
  * GLOBAL OFF-SWITCH only — never by tool count. A server with zero tools still
@@ -63,7 +62,7 @@ import {
   type DelegationNarrowing,
 } from './delegation.js'
 import { isEnabled, MCP_TOOL_PREFIX, type DisabledServers, type WorkspaceOverrides } from './shared/model.js'
-import { createWorkspaceResolver, type WorkspaceLike } from './workspace.js'
+import { workspaceIdOf, type WorkspaceRegistryLike } from './workspace.js'
 import { safeErrorText, type HostLogger } from './log.js'
 // Side-effect type imports: declaration-merge ctx.tools / ctx.agents / events.
 import type {} from '@deepseek-ai/dsh-tools'
@@ -71,15 +70,10 @@ import type {} from '@deepseek-ai/dsh-agent'
 
 /** The registry of live agents our scan + liveness checks use. */
 export interface AgentRegistryLike {
-  /** Every live agent, the only registry projection 0.2.x exposes (roots() is gone). */
+  /** Every live agent, including delegation children. */
   list(): readonly Agent[]
   /** Look up a live agent (liveness check: get(agent.id) === agent). */
   get(id: SessionId): Agent | undefined
-}
-
-/** The workspace registry projection used for canonical-cwd matching. */
-export interface WorkspaceRegistryLike {
-  list(): readonly WorkspaceLike[]
 }
 
 /**
@@ -165,12 +159,7 @@ interface LoadedTool {
 /** Per-agent bookkeeping; dropped (never disposed) on agent/disposed. */
 interface AgentEntry {
   agent: Agent
-  /**
-   * Live workspace membership (canonical-cwd match). Resolved at adopt, then
-   * re-resolved at the start of every sync/reconcile/admission from one fresh
-   * registry snapshot through the memoized resolver — never treated as
-   * immutable.
-   */
+  /** Last evaluated session ownership. Never inferred from a directory. */
   workspaceId: string | undefined
   /** serverName -> applied generation (absent = nothing published). */
   applied: Map<string, AppliedServer>
@@ -232,33 +221,23 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
   const overrides = options.overrides
   const disabled = options.disabled
 
-  /**
-   * Memoized canonical-workspace resolver (H4): a session cwd is immutable, so
-   * the realpath + membership result is cached by session id; the membership is
-   * re-decided only when the effective workspace registry snapshot changes (a
-   * registry change or a workspace root vanishing from disk, R2I-7). One
-   * `list()` + one existence check per workspace per pass replaces one realpath
-   * syscall per (agent, pass).
-   */
-  const workspaceResolver = createWorkspaceResolver()
+  const resolveWorkspace = (agent: Agent): string | undefined =>
+    workspaceIdOf(agent, workspaceRegistry, id => agents.get(id))
 
-  /** Re-resolve one agent's workspace from a fresh registry snapshot (adopt/admit). */
-  const resolveWorkspace = (agent: Agent): string | undefined => {
-    workspaceResolver.refresh(workspaceRegistry.list())
-    return workspaceResolver.workspaceOf(agent.id, agent.session.header.cwd)
-  }
-
-  /**
-   * Re-resolve every live entry's workspace from ONE fresh registry snapshot.
-   * Runs at the start of each sync/reconcile so membership is never judged off a
-   * stale adopt-time id; only a changed registry list re-runs the membership
-   * (the canonical cwd itself stays memoized per session).
-   */
-  function refreshEntryWorkspaces(): void {
-    workspaceResolver.refresh(workspaceRegistry.list())
-    for (const entry of entries.values()) {
-      entry.workspaceId = workspaceResolver.workspaceOf(entry.agent.id, entry.agent.session.header.cwd)
+  /** A change in ownership affects every server, even on a single-server push. */
+  function refreshEntry(
+    entry: AgentEntry,
+    docOverrides: WorkspaceOverrides,
+    docDisabled: DisabledServers,
+    owner: string | undefined,
+    changedServer?: string,
+  ): void {
+    if (changedServer !== undefined && entry.workspaceId === owner) {
+      applyToEntryContained(entry, changedServer, docOverrides, docDisabled)
+      return
     }
+    entry.workspaceId = owner
+    for (const name of captures.keys()) applyToEntryContained(entry, name, docOverrides, docDisabled)
   }
 
   /**
@@ -350,9 +329,8 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
       applied: new Map(),
       loaded: new Map(),
     }
-    // A child inherits its parent's cwd, so the workspace's own enablement
-    // decides for it too; what it does NOT inherit is the parent's agent scope,
-    // so mirror the narrowing its delegator declared for it.
+    // Even when a child follows its parent's workspace, its own scope
+    // must still honor the delegator's narrowing.
     if (agent.session.header.origin === 'subagent') {
       const narrowing = readChildNarrowing(agent)
       if (narrowing.kind === 'narrowed') {
@@ -714,8 +692,11 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
       }
       // Live gate: workspace membership is re-resolved here (workspaces can be
       // removed while an agent lives) and the doc is read fresh.
-      entry.workspaceId = resolveWorkspace(agent)
-      const enablement = enablementOf(entry, serverName, state.capture, overrides(), disabled())
+      const docOverrides = overrides()
+      const docDisabled = disabled()
+      const owner = resolveWorkspace(agent)
+      if (entry.workspaceId !== owner) refreshEntry(entry, docOverrides, docDisabled, owner)
+      const enablement = enablementOf(entry, serverName, state.capture, docOverrides, docDisabled)
       if (!enablement.enabled) {
         throw new AdmissionRefusal('MCP server "' + serverName + '" is not enabled for this agent')
       }
@@ -792,12 +773,13 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
         removed.delete(serverName)
         floors.set(serverName, { epoch: state.epoch, version: state.capture.version })
         captures.set(serverName, state)
-        refreshEntryWorkspaces()
         // ONE doc snapshot per pass (settings reads are per-op; reconcile loops
         // must never re-read per entry x server pair).
         const docOverrides = overrides()
         const docDisabled = disabled()
-        for (const entry of entries.values()) applyToEntryContained(entry, serverName, docOverrides, docDisabled)
+        for (const entry of entries.values()) {
+          refreshEntry(entry, docOverrides, docDisabled, resolveWorkspace(entry.agent), serverName)
+        }
       } catch (error) {
         logger.error(label + ': could not publish server "' + serverName + '" to live agents: ' + fmtError(error))
       }
@@ -823,7 +805,9 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
 
     isApplied(agent: Agent, serverName: string): boolean {
       try {
-        return entries.get(agent)?.applied.get(serverName)?.visible === true
+        const entry = entries.get(agent)
+        return entry?.applied.get(serverName)?.visible === true && isAlive(agent)
+          && entry.workspaceId !== undefined && entry.workspaceId === resolveWorkspace(agent)
       } catch {
         return false
       }
@@ -832,11 +816,10 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
     reconcile(): void {
       if (disposed) return
       try {
-        refreshEntryWorkspaces()
         const docOverrides = overrides()
         const docDisabled = disabled()
         for (const entry of entries.values()) {
-          for (const serverName of captures.keys()) applyToEntryContained(entry, serverName, docOverrides, docDisabled)
+          refreshEntry(entry, docOverrides, docDisabled, resolveWorkspace(entry.agent))
         }
       } catch (error) {
         logger.error(label + ': reconcile failed: ' + fmtError(error))
@@ -892,12 +875,21 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
       return undefined
     })
     const offDisposed = ctx.on('agent/disposed', ({ agent }: { agent: Agent }) => {
-      // Scope-layer registrations made through agent.ctx are owned by that ctx's
-      // lifecycle — drop bookkeeping only, never call disposers. The workspace
-      // memo is per SESSION and must not outlive the agent (H4: sessions are
-      // unbounded over a long-lived Host).
+      // Agent scope disposal owns the actual registrations.
       entries.delete(agent)
-      workspaceResolver.forget(agent.id)
+    })
+    // API create publishes the agent before attachSession. Its first step
+    // can race the deferred refresh. Recheck before tools are assembled.
+    const offStep = ctx.on('agent/pre-step', ({ agent }, next) => {
+      const entry = entries.get(agent)
+      if (!disposed && entry && captures.size > 0) {
+        try {
+          refreshEntry(entry, overrides(), disabled(), resolveWorkspace(agent))
+        } catch (error) {
+          logger.error(label + ': pre-step refresh failed: ' + fmtError(error))
+        }
+      }
+      return next()
     })
     // Every live agent (a reload must not drop a delegation child that is
     // already running). A registry that throws must not take the pre-existing
@@ -910,6 +902,7 @@ export function createAgentApplier(options: AgentApplierOptions): AgentApplier {
     return () => {
       offCreated()
       offDisposed()
+      offStep()
       applier.dispose()
     }
   }, 'mcp-scope.agents()')

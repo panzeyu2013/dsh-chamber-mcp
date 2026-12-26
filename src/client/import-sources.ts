@@ -1,9 +1,10 @@
 /** Browser-local adapters. Never walk unrelated tables in a full client config. */
+import { adaptJsonServer, type JsonSource } from '../shared/import-adapters.js'
 import { parse as parseToml } from 'smol-toml'
 import type { ImportCandidate, ImportCandidatesOutcome, ImportWarning } from './import.js'
 
 type Table = Record<string, unknown>
-type Source = 'codex' | 'claude' | 'json' | 'opencode'
+type Source = 'codex' | 'claude' | JsonSource
 
 function table(value: unknown): value is Table {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -57,15 +58,15 @@ function candidateOf(
     warnings.push({ code: 'dropped-field', field: 'environment' })
   }
   const base = { name, enabled: !disabled && row.enabled !== false && row.disabled !== true, env: [], headers: [], warnings }
-  if (source === 'opencode') {
-    // OpenCode already separates the executable and arguments. Preserve paths
-    // with spaces and reject ambiguous commands with a second argument list.
-    if (row.type === 'local' && Array.isArray(row.command) && row.args === undefined) {
-      const [command, ...args] = row.command
-      row = { ...row, type: 'stdio', command, args }
-    } else if (row.type === 'remote') {
-      row = { ...row, type: 'http' }
-    } else return
+  if (source !== 'codex' && source !== 'claude') {
+    // A standalone mcpServers map has no source label. Recognize the
+    // distinctive fields before applying the generic command/URL rules.
+    const kind = source !== 'cursor' ? source : row.serverUrl !== undefined ? 'antigravity'
+      : row.transport !== undefined || row.executor !== undefined ? 'kimi-code' : 'cursor'
+    const adapted = adaptJsonServer(kind, row)
+    if (adapted.blocked) return
+    base.enabled = base.enabled && !adapted.disabled
+    row = adapted.entry
   }
   if (row.command !== undefined) {
     if (row.type !== undefined && row.type !== 'stdio') return
@@ -86,7 +87,7 @@ function candidateOf(
   return { name, project, server: { ...base, transport: 'streamable-http', url: row.url } }
 }
 
-function readTables(source: Source, servers: unknown, projects?: Table): ImportCandidatesOutcome {
+function readTables(source: Source, servers: unknown, projects?: Table, userDisabled?: unknown): ImportCandidatesOutcome {
   const candidates: ImportCandidate[] = []
   let skipped = 0
   function add(entries: unknown, project?: string, disabled?: unknown): void {
@@ -98,7 +99,7 @@ function readTables(source: Source, servers: unknown, projects?: Table): ImportC
       else skipped++
     }
   }
-  add(servers)
+  add(servers, undefined, userDisabled)
   // A project-local name can also occur in another project or at user level.
   // Keep those choices separate and never infer a workspace enable from a path.
   for (const [project, settings] of Object.entries(projects ?? {})) {
@@ -122,7 +123,7 @@ export function readCodex(text: string): ImportCandidatesOutcome | undefined {
 export function readClaudeProjects(value: unknown): ImportCandidatesOutcome | undefined {
   if (!table(value) || !table(value.projects)) return
   if (!Object.hasOwn(value, 'mcpServers') && (Object.hasOwn(value, 'servers') || Object.hasOwn(value, 'mcp'))) return
-  return readTables('claude', value.mcpServers, value.projects)
+  return readTables('claude', value.mcpServers, value.projects, value.disabledMcpServers)
 }
 
 /** Files use explicit MCP maps only. */
@@ -130,7 +131,10 @@ export function readJsonConfig(value: unknown): ImportCandidatesOutcome {
   const claude = readClaudeProjects(value)
   if (claude) return claude
   if (!table(value)) return { ok: false, reason: 'unsupported' }
-  if (value.mcpServers !== undefined) return readTables('json', value.mcpServers)
-  if (value.servers !== undefined) return readTables('json', value.servers)
+  if (value.mcpServers !== undefined) return readTables('cursor', value.mcpServers, undefined, value.disabledMcpServers)
+  if (value.servers !== undefined) return readTables('vscode', value.servers)
+  if (table(value.mcp) && table(value.mcp.servers) && !Object.hasOwn(value.mcp.servers, 'type')) {
+    return readTables('zcode', value.mcp.servers)
+  }
   return readTables('opencode', value.mcp)
 }

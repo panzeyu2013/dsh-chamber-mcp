@@ -507,6 +507,7 @@ export interface ServerSaveInput {
 
 /** Input of one atomic host-file import write (the controller validates it). */
 export interface ImportServersInput {
+  saveOnly?: boolean
   servers: readonly ImportServerInput[]
   workspaceIds: readonly string[]
 }
@@ -818,7 +819,8 @@ export class McpScopeController {
       return { ok: false, reason: 'invalid' }
     }
     const workspaceIds = validateWorkspaceIds((input as { workspaceIds?: unknown }).workspaceIds)
-    if (!workspaceIds.ok) return { ok: false, reason: 'invalid' }
+    if (!workspaceIds.ok || (input.saveOnly !== undefined && typeof input.saveOnly !== 'boolean')
+        || (input.saveOnly && workspaceIds.ids.length > 0)) return { ok: false, reason: 'invalid' }
     const rawServers = (input as { servers?: unknown }).servers
     if (!Array.isArray(rawServers) || rawServers.length > IMPORT_LIMITS.totalItems) {
       return { ok: false, reason: 'invalid' }
@@ -861,7 +863,10 @@ export class McpScopeController {
     const importedNames = accepted.map((entry) => entry.name)
     const rows = new Map<string, Map<string, true>>()
     for (const [workspaceId, row] of Object.entries(base.doc.overrides)) {
-      rows.set(workspaceId, new Map(Object.entries(row)))
+      // An orphan override must never activate a re-import outside the selected scope.
+      const kept = new Map(Object.entries(row))
+      for (const name of importedNames) kept.delete(name)
+      if (kept.size || !Object.keys(row).length) rows.set(workspaceId, kept)
     }
     for (const workspaceId of workspaceIds.ids) {
       const row = rows.get(workspaceId) ?? new Map<string, true>()
@@ -872,7 +877,7 @@ export class McpScopeController {
       [...rows].map(([workspaceId, row]) => [workspaceId, Object.fromEntries(row)]),
     ) as WorkspaceOverrides
     let disabled = base.doc.disabled
-    for (const name of importedNames) disabled = setDisabledKey(disabled, name, false)
+    for (const name of importedNames) disabled = setDisabledKey(disabled, name, input.saveOnly === true)
     const next: McpScopeDoc = {
       servers: [...base.doc.servers, ...accepted.map((entry) => entry.server)],
       overrides,

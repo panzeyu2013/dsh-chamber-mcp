@@ -105,6 +105,7 @@ interface Actions {
   ) => Promise<{ ok: boolean }>
   setServerEnabled?: (serverName: string, enabled: boolean) => Promise<{ ok: boolean }>
   unsetCredential?: (ref: string) => Promise<{ ok: boolean }>
+  currentSessionId?: () => string | undefined
   scanServerImports?: () => Promise<ScanResult>
   importServers?: (input: unknown) => Promise<ImportSaveOutcome>
   connectServer?: (name: string) => Promise<unknown>
@@ -411,6 +412,7 @@ export function mountSection(options: MountOptions): Harness {
     restoreScopeValues: restoreScopeValues as unknown as McpScopeSectionProps['restoreScopeValues'],
     setServerEnabled: setServerEnabled as unknown as McpScopeSectionProps['setServerEnabled'],
     unsetCredential: unsetCredential as unknown as McpScopeSectionProps['unsetCredential'],
+    currentSessionId: actions.currentSessionId,
     scanServerImports,
     importServers: importServers as unknown as McpScopeSectionProps['importServers'],
     useRuntime: runtimeHook,

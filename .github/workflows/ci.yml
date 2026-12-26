@@ -38,7 +38,7 @@ jobs:
 
       - name: Install dependencies
         # No --legacy-peer-deps: every @deepseek-ai devDep is pinned to the
-        # SAME resolved generation (0.3.0-alpha.1), so the peer graph is
+        # SAME resolved generation (0.4.0-alpha.1), so the peer graph is
         # internally consistent and npm resolves it unaided. The plugin
         # declares ONE support line; a pin that reopens a conflict fails here
         # loudly — fix the pins, not the flag.
@@ -81,7 +81,7 @@ jobs:
         if: always()
 
   # Declared support window = ONE line: the dev tree's own generation
-  # (dsh 0.3.0-alpha.1). There is deliberately no cross-line compat matrix:
+  # (dsh 0.4.0-alpha.1). There is deliberately no cross-line compat matrix:
   # the plugin does not maintain legacy-generation compatibility. A future
   # generation move re-pins this single line here and in package.json.
 

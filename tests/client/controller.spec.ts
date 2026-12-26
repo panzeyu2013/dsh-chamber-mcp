@@ -1597,6 +1597,17 @@ describe('controller importServers', () => {
     stop()
   })
 
+  it('does not resurrect stale overrides when saving without workspace access', async () => {
+    const { scope, controller } = importSetup({ servers: [], overrides: { one: { alpha: true }, two: { alpha: true, keep: true } } })
+    const result = await controller.importServers({
+      servers: [{ id: hexId('a'), name: 'alpha', definition: { transport: 'stdio', command: 'node' } }],
+      workspaceIds: [], saveOnly: true,
+    })
+    expect(scope.mirror.disabled).toEqual({ alpha: true })
+    expect(result).toMatchObject({ ok: true, enabledWorkspaces: 0 })
+    expect(scope.mirror.overrides).toEqual({ two: { keep: true } })
+  })
+
   it('writes new rows, enables all fresh workspaces, clears imported disabled keys, and maps per-item results', async () => {
     const { scope, controller } = importSetup(baseDoc())
     const input = [

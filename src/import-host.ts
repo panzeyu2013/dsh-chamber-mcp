@@ -1,5 +1,5 @@
 /**
- * Host half of the Codex / Claude Code MCP import: read-only scan of the two
+ * Host half of the MCP import: read-only scan of supported
  * user-level configuration files plus the singleton HMAC importer.
  *
  * This module never writes documents, credentials or official state and never
@@ -40,7 +40,9 @@ import {
   type ImportScanView,
   type ImportSourceView,
 } from './shared/import-rules.js'
-import type { ImportSourceKind } from './shared/wire.js'
+import { adaptJsonServer, type JsonSource } from './shared/import-adapters.js'
+import { stripJsonComments, stripTrailingCommas } from './shared/jsonc.js'
+import { IMPORT_SOURCE_KINDS, type ImportSourceKind } from './shared/wire.js'
 
 /** Injectable host I/O and environment ports (tests never read the real HOME). */
 export interface HostImportIo {
@@ -49,6 +51,7 @@ export interface HostImportIo {
   /** Optional pre-read size probe; lets a source be refused before allocation. */
   fileSize?(path: string): Promise<number>
   env(name: string): string | undefined
+  platform?: NodeJS.Platform
   home(): string
 }
 
@@ -116,6 +119,7 @@ export const nodeImportIo: HostImportIo = {
   },
   fileSize: async (path: string): Promise<number> => (await fsStat(path)).size,
   env: (name: string): string | undefined => process.env[name],
+  platform: process.platform,
   home: (): string => homedir(),
 }
 
@@ -123,6 +127,7 @@ interface RawEntry {
   readonly name: string
   readonly project: string | undefined
   readonly disabled: boolean
+  readonly blocked?: ImportBlockView
   readonly entry: unknown
 }
 
@@ -133,6 +138,7 @@ type SourceRead =
 
 interface ScanContext {
   readonly key: Buffer
+  readonly existing: ReadonlyMap<string, McpScopeDoc['servers'][number]>
   readonly taken: ReadonlySet<string>
   readonly isDirectory: (path: string) => Promise<boolean>
 }
@@ -232,8 +238,9 @@ function parseClaude(text: string): RawEntry[] {
   if (!isTable(document)) throw new TypeError('document is not an object')
   const entries: RawEntry[] = []
   const user = tableAt(document, 'mcpServers')
+  const userOff = new Set(Array.isArray(document.disabledMcpServers) ? document.disabledMcpServers : [])
   for (const [name, entry] of Object.entries(user)) {
-    entries.push({ name, project: undefined, disabled: false, entry })
+    entries.push({ name, project: undefined, disabled: userOff.has(name), entry })
   }
   const projects = tableAt(document, 'projects')
   for (const project of Object.keys(projects)) {
@@ -250,6 +257,25 @@ function parseClaude(text: string): RawEntry[] {
     }
   }
   return entries
+}
+
+function parseJsonSource(kind: JsonSource, text: string): RawEntry[] {
+  if (kind === 'antigravity' && !text.trim()) return []
+  const jsonc = kind === 'vscode' || kind === 'opencode' || kind === 'cursor'
+  const doc: unknown = JSON.parse(jsonc ? stripTrailingCommas(stripJsonComments(text)) : text)
+  if (!isTable(doc)) throw new TypeError('invalid configuration')
+  const servers = kind === 'zcode' ? tableAt(tableAt(doc, 'mcp'), 'servers')
+    : tableAt(doc, kind === 'vscode' ? 'servers' : kind === 'opencode' ? 'mcp' : 'mcpServers')
+  return Object.entries(servers).map(([name, entry]) => ({
+    name, project: undefined,
+    ...(isTable(entry) ? adaptJsonServer(kind, entry) : { entry, disabled: false }),
+  }))
+}
+
+function sameConnection(row: McpScopeDoc['servers'][number], def: ImportDefinitionView): boolean {
+  if (def.transport === 'streamable-http') return row.transport === def.transport && row.url === def.url
+  return row.transport === def.transport && row.command === def.command && (row.cwd ?? '') === (def.cwd ?? '')
+    && JSON.stringify(row.args ?? []) === JSON.stringify(def.args ?? [])
 }
 
 // Field order determines which error is shown for a malformed entry.
@@ -273,10 +299,11 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
     blocked,
   })
 
+  if (entry.blocked) return finishBlocked(entry.blocked)
   const record = entry.entry
   if (!isTable(record)) return finishBlocked(block('entry'))
 
-  for (const [key, check] of SOURCE_FIELDS[kind]) {
+  for (const [key, check] of SOURCE_FIELDS[kind === 'claude-code' ? kind : 'codex']) {
     const value = record[key]
     if (value !== undefined && !check(value)) return finishBlocked(block('entry', key))
   }
@@ -284,7 +311,7 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
   const rawCommand = typeof record['command'] === 'string' ? record['command'] : undefined
   const rawUrl = typeof record['url'] === 'string' ? record['url'] : undefined
   const rawArgs = Array.isArray(record['args']) ? (record['args'] as string[]) : undefined
-  const rawCwd = kind === 'codex' && typeof record['cwd'] === 'string' ? record['cwd'] : undefined
+  const rawCwd = kind !== 'claude-code' && typeof record['cwd'] === 'string' ? record['cwd'] : undefined
   const rawEnvironmentId =
     kind === 'codex' && typeof record['environment_id'] === 'string' ? record['environment_id'] : undefined
   const rawType = typeof record['type'] === 'string' ? record['type'] : undefined
@@ -304,7 +331,7 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
     if (rawUrl !== undefined) return finishBlocked(block('entry', 'type'))
     const command = rawCommand?.trim()
     if (!command) return finishBlocked(block('entry', 'command'))
-    const cwd = kind === 'codex' ? rawCwd?.trim() : entry.project
+    const cwd = kind === 'claude-code' ? entry.project : rawCwd?.trim()
     definition = {
       transport: 'stdio',
       command,
@@ -345,6 +372,8 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
   const nameBlock = validateImportName(entry.name)
   if (nameBlock !== undefined) return finishBlocked(nameBlock)
   if (ctx.taken.has(entry.name)) {
+    const existing = ctx.existing.get(entry.name)
+    if (existing && sameConnection(existing, definition)) return finishBlocked(block('already-imported'))
     const holder = hasImportForbiddenText(entry.name) || importUtf8Bytes(entry.name) > IMPORT_LIMITS.detailBytes
       ? undefined
       : entry.name
@@ -365,7 +394,7 @@ async function buildItem(kind: ImportSourceKind, entry: RawEntry, ctx: ScanConte
   // order; the final shared predicate below enforces command/cwd/arg/args/
   // definition limits for stdio and URL/definition limits for remote.
   if (definition.transport === 'streamable-http') {
-    if (kind === 'codex' && rawCwd !== undefined && rawCwd.trim() !== '' && importUtf8Bytes(rawCwd.trim()) > IMPORT_LIMITS.commandBytes) {
+    if (rawCwd !== undefined && rawCwd.trim() !== '' && importUtf8Bytes(rawCwd.trim()) > IMPORT_LIMITS.commandBytes) {
       return finishBlocked(block('limit', 'cwd'))
     }
     if (importUtf8Bytes(definition.url) > IMPORT_LIMITS.commandBytes) {
@@ -489,30 +518,38 @@ async function scanOnce(ports: HostImportPorts, key: Buffer): Promise<HostImport
   for (const name of officialNames) taken.add(name)
   for (const name of runtimeNames) taken.add(name)
 
-  let home: string
-  let codexHome: string | undefined
-  let claudeConfigDir: string | undefined
+  const reads: SourceRead[] = []
+  let count = 0
   try {
-    home = ports.home()
-    codexHome = ports.env('CODEX_HOME')
-    claudeConfigDir = ports.env('CLAUDE_CONFIG_DIR')
+    const home = ports.home()
+    const config = ports.env('XDG_CONFIG_HOME')?.trim() || join(home, '.config')
+    const code = ports.platform === 'darwin' ? join(home, 'Library', 'Application Support')
+      : ports.platform === 'win32' ? ports.env('APPDATA')?.trim() || join(home, 'AppData', 'Roaming') : config
+    const paths: Record<ImportSourceKind, string> = {
+      codex: fileIn(ports.env('CODEX_HOME'), join(home, '.codex'), 'config.toml'),
+      'claude-code': fileIn(ports.env('CLAUDE_CONFIG_DIR'), home, '.claude.json'),
+      'kimi-code': fileIn(ports.env('KIMI_CODE_HOME'), join(home, '.kimi-code'), 'mcp.json'),
+      zcode: join(home, '.zcode', 'cli', 'config.json'),
+      antigravity: join(home, '.gemini', 'config', 'mcp_config.json'),
+      cursor: join(home, '.cursor', 'mcp.json'),
+      vscode: join(code, 'Code', 'User', 'mcp.json'),
+      opencode: join(config, 'opencode', 'opencode.jsonc'),
+    }
+    for (const kind of IMPORT_SOURCE_KINDS) {
+      const parse = kind === 'codex' ? parseCodex : kind === 'claude-code' ? parseClaude
+        : (text: string) => parseJsonSource(kind, text)
+      let read = await readSource(kind, paths[kind], parse, ports)
+      if (kind === 'opencode' && read.state === 'missing') {
+        read = await readSource(kind, join(config, 'opencode', 'opencode.json'), parse, ports)
+      }
+      if (read.state === 'read') {
+        count += read.entries.length
+        if (read.entries.length > IMPORT_LIMITS.itemsPerSource || count > IMPORT_LIMITS.totalItems) return fail('too-many')
+      }
+      reads.push(read)
+    }
   } catch {
     return fail('internal')
-  }
-
-  const codexPath = fileIn(codexHome, join(home, '.codex'), 'config.toml')
-  const claudePath = fileIn(claudeConfigDir, home, '.claude.json')
-
-  const codexRead = await readSource('codex', codexPath, parseCodex, ports)
-  const claudeRead = await readSource('claude-code', claudePath, parseClaude, ports)
-  const codexCount = codexRead.state === 'read' ? codexRead.entries.length : 0
-  const claudeCount = claudeRead.state === 'read' ? claudeRead.entries.length : 0
-  if (
-    codexCount > IMPORT_LIMITS.itemsPerSource ||
-    claudeCount > IMPORT_LIMITS.itemsPerSource ||
-    codexCount + claudeCount > IMPORT_LIMITS.totalItems
-  ) {
-    return fail('too-many')
   }
 
   const directoryCache = new Map<string, boolean>()
@@ -529,12 +566,14 @@ async function scanOnce(ports: HostImportPorts, key: Buffer): Promise<HostImport
     directoryCache.set(path, result)
     return result
   }
-  const ctx: ScanContext = { key, taken, isDirectory }
-  const sources = [await toSourceView(codexRead, ctx), await toSourceView(claudeRead, ctx)]
+  const existing = new Map(doc.servers.map(row => [row?.serverName, row]))
+  const ctx: ScanContext = { key, taken, existing, isDirectory }
+  const sources: ImportSourceView[] = []
+  for (const read of reads) sources.push(await toSourceView(read, ctx))
   const view: ImportScanView = { v: 1, workspaceIds, sources }
   if (importUtf8Bytes(JSON.stringify(view)) > IMPORT_LIMITS.responseBytes) return fail('too-many')
   ports.logger?.info(
-    'mcp-scope(import): event=scan result=ok items=' + String(codexCount + claudeCount),
+    'mcp-scope(import): event=scan result=ok items=' + String(count),
   )
   return { ok: true, value: view }
 }

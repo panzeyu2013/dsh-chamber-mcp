@@ -86,7 +86,6 @@ interface Booted {
   readonly lines: CapturingLogger['lines']
   readonly resources: RecordingResources
   readonly workA: string
-  readonly workB: string
   readonly agentA: SeamAgent | undefined
   readonly agentB: SeamAgent | undefined
   readonly allAgents: SeamAgent[]
@@ -117,13 +116,14 @@ async function boot(options: BootOptions = {}): Promise<Booted> {
   const resources = new RecordingResources(ctx)
   const logger = makeLogger()
   const workA = realpathSync(mkdtempSync(join(tmpdir(), 'mcp-scope-gate-a-')))
-  const workB = realpathSync(mkdtempSync(join(tmpdir(), 'mcp-scope-gate-b-')))
   const outside = realpathSync(mkdtempSync(join(tmpdir(), 'mcp-scope-gate-out-')))
   const allAgents: SeamAgent[] = []
   const live = new Map<string, Agent>()
 
+  const owners = new Map<string, { id: string }>()
   const spawnAgent = (id: string, workspace: 'a' | 'b' | 'outside'): SeamAgent => {
-    const cwd = workspace === 'a' ? workA : workspace === 'b' ? workB : outside
+    if (workspace !== 'outside') owners.set(id, { id: 'ws-' + workspace })
+    const cwd = workspace === 'outside' ? outside : workA
     const agent = { id, session: { header: { cwd } } } as unknown as Agent
     const scope = createScope(factoryCtx, agent as never)
     ;(agent as unknown as { ctx: Context }).ctx = scope.ctx
@@ -140,12 +140,8 @@ async function boot(options: BootOptions = {}): Promise<Booted> {
     list: () => [...live.values()],
     get: (id: string) => live.get(id),
   }
-  const workspaces = [
-    { id: 'ws-a', path: workA },
-    { id: 'ws-b', path: workB },
-  ]
   ctx.provide('agents', registry as never)
-  ctx.provide('workspaceRegistry', { list: () => workspaces } as never)
+  ctx.provide('workspaceRegistry', { resolveBySession: (id: string) => owners.get(id) } as never)
   ctx.provide('credentials', {
     resolve: async () => undefined,
     describe: async () => ({ configured: false, writable: false }),
@@ -172,7 +168,6 @@ async function boot(options: BootOptions = {}): Promise<Booted> {
     lines: logger.lines,
     resources,
     workA,
-    workB,
     get agentA() {
       return allAgents.find((entry) => entry.agent.id === 'agent-a')
     },
@@ -188,7 +183,6 @@ async function boot(options: BootOptions = {}): Promise<Booted> {
       await manager.dispose()
       for (const entry of allAgents) await entry.scope.dispose()
       rmSync(workA, { recursive: true, force: true })
-      rmSync(workB, { recursive: true, force: true })
       rmSync(outside, { recursive: true, force: true })
     },
   }

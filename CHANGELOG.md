@@ -13,6 +13,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > only and ignores this one — an entry left here ships in the tree but never
 > appears in the release notes.
 
+## [0.4.0] - 2026-12-26
+
+### Changed
+
+- **Host upgrade required.** This version targets dsh `0.4.0-alpha.1`.
+  Keep plugin `0.3.2` on dsh `0.3.0-alpha.1`. The package name, `mcp-scope`
+  settings entry and workspace ID overrides are unchanged.
+- Tool visibility follows dsh session membership. Workspaces can share a
+  directory without sharing tools. Unassigned sessions receive no tools.
+  An unassigned delegation child can follow its parent session, subject to
+  the child's tool filter. Existing sessions pick up workspace switch changes.
+
+### Added
+
+- Scan user configurations from Kimi Code, ZCode, Antigravity, Cursor,
+  VS Code and OpenCode alongside Codex and Claude Code. Review the selected
+  connections before saving. Credentials and tool policies stay out of imports.
+- Enable a batch in all existing workspaces, the current workspace when
+  identifiable, or selected workspaces. Save only keeps the servers stopped.
+  Future workspaces always start with access off.
+- Group matching saved connections separately and preserve existing settings
+  on name conflicts. A second scan checks for changes before saving.
+
+### Fixed
+
+- Clear stale workspace grants for reimported names outside the selected scope.
+- Respect user-level Claude Code disabled server names separately from project lists.
+- Reject unterminated JSONC block comments when importing configuration files.
+
 ## [0.3.2] - 2026-12-20
 
 **More import entry points, safer settings saves.** This release lets Codex /

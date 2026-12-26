@@ -889,6 +889,15 @@ describe('client configuration imports', () => {
     })
   })
 
+  it('preserves user-level disabled names independently of project names in files', () => {
+    const user = { mcpServers: { local: { command: 'node' } }, disabledMcpServers: ['local'] }
+    for (const projects of [undefined, { '/work': { mcpServers: user.mcpServers } }]) {
+      const parsed = parseMcpConfigFile(JSON.stringify({ ...user, projects }))
+      expect(parsed.ok).toBe(true)
+      if (parsed.ok) expect(parsed.candidates.map(row => row.server.enabled)).toEqual(projects ? [false, true] : [false])
+    }
+  })
+
   it('keeps the user and project choices distinct even when names collide', () => {
     const parsed = parseMcpSnippetCandidates(JSON.stringify({
       mcpServers: { echo: { type: 'stdio', command: 'user', env: { TOKEN: 'secret-user' } } },
@@ -1116,5 +1125,28 @@ describe('import flow model', () => {
     )
     expect(sourceStateMessage(readSource('codex', []))).toEqual({ key: 'importScan.file.empty' })
     expect(sourceStateMessage(sources[0]!)).toBeUndefined()
+  })
+})
+
+describe('additional local file formats', () => {
+  it('recognizes remote aliases and disabled flags without copying credentials', () => {
+    const url = 'https://example.test/mcp'
+    for (const doc of [
+      { mcpServers: { test: { serverUrl: url, disabled: true } } },
+      { mcpServers: { test: { transport: 'http', url, enabled: false } } },
+      { mcp: { servers: { test: { type: 'remote', url, enable: false, headers: { key: 'CANARY' } } } } },
+    ]) {
+      const result = parseMcpConfigFile(JSON.stringify(doc))
+      expect(result).toMatchObject({ candidates: [{ server: { enabled: false, transport: 'streamable-http', url } }] })
+      expect(JSON.stringify(result)).not.toContain('CANARY')
+    }
+  })
+
+  it('refuses ambiguous or nonlocal entries instead of inferring another transport', () => {
+    for (const test of [
+      { command: 'demo', executor: 'remote' }, { command: 'demo', environment_id: 'remote' },
+      { url: 'https://example.test', transport: 'sse' }, { command: 'demo', transport: 'http' },
+      { command: 'demo', serverUrl: 'https://example.test' }, { disabled: 'true', command: 'demo' },
+    ]) expect(parseMcpConfigFile(JSON.stringify({ mcpServers: { test } })).ok).toBe(false)
   })
 })

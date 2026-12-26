@@ -11,7 +11,7 @@
  * capture façades + a private official `McpClientHost` ({@link ./server-fiber.js}),
  * driven by the bridge manager ({@link ./manager.js}). Tool definitions are
  * never registered globally: the applier ({@link ./agents.js}) fans a captured
- * generation into the tool scopes of live agents whose session cwd belongs to
+ * generation into the tool scopes of live agents whose session belongs to
  * an enabled workspace.
  *
  * Namespace plugin shape: named exports `name` / `inject` / `Config` /

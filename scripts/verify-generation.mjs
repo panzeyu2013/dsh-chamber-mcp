@@ -4,7 +4,7 @@
 // single declared line; CI's `check` job only compiles the dev pin, and there
 // is no cross-line compatibility matrix any more.
 //
-//   node scripts/verify-generation.mjs 0.3.0-alpha.1
+//   node scripts/verify-generation.mjs 0.4.0-alpha.1
 //
 // The scratch tree lives outside the checkout so NodeNext cannot fall back to
 // the dev install. It contains src, tests, both tsconfigs and a manifest derived from

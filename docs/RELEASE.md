@@ -71,7 +71,7 @@ The manual **live smoke job** uses a self-hosted runner tagged `dsh-smoke`.
 Set the repository variable `DSH_SMOKE_ANCHORS` to a comma-separated list of
 absolute CLI paths. CI reads the exact version from the
 `@deepseek-ai/dsh-mcp-client` devDependency and rejects missing paths, empty
-lists and version mismatches. The current pin is **dsh 0.3.0-alpha.1**.
+lists and version mismatches. The current pin is **dsh 0.4.0-alpha.1**.
 
 Dependency updates are **manual**: Dependabot is disabled by maintainer choice
 (there is no `.github/dependabot.yml`), so action pins and the pinned
@@ -121,7 +121,7 @@ npm install --package-lock-only --no-audit --no-fund
 #     framework pins. Any other generation means auditing a new line (see
 #     §Auditing a new upstream line, trap 6) and then needs that line's three
 #     framework pins; the install stays exact.
-node scripts/verify-generation.mjs 0.3.0-alpha.1   # must end with PASS
+node scripts/verify-generation.mjs 0.4.0-alpha.1   # must end with PASS
 
 # 2. release mechanics
 node scripts/release-notes.mjs "$(node -p "require('./package.json').version")"   # notes compose
@@ -141,7 +141,7 @@ npm run test:smoke
 #       - the same section is reused from the shell's Plugins page;
 #       - the settings.section.icon seat renders the plug mark in the sidebar;
 #       - Settings -> Plugins renders the package icon on the @dsh-chamber/mcp
-#         card and bundle-detail header (36 px) in light AND dark themes, with no
+#         list entry (22 px) and bundle-detail header (36 px) in light AND dark themes, with no
 #         [data-package-meta-error] diagnostic (the plugin-row variant draws the
 #         same component at 30 px);
 #       - an OAuth round-trip (Authorize opens the popup, the callback completes,
@@ -151,7 +151,8 @@ npm run test:smoke
 #       - Codex / Claude Code scan-import: both sources preview (project groups,
 #         blocked/source-disabled tags), local-command risk confirmation shows
 #         the complete command, forced second scan, result page, and one
-#         revision-fenced write enabling the current workspace;
+#         revision-fenced write enabling only the selected workspace. Check save-only
+#         import and independent switches for workspaces sharing a directory.
 #       - Host MCP tab (introduced in 0.2.7): Settings → MCP with an EMPTY plugin
 #         document shows the read-only
 #         `Host MCP` tab, its official-plane rows have no action controls, and the
@@ -333,13 +334,13 @@ Compatibility notes for consumers:
   only), and `@modelcontextprotocol/client` is not declared by the plugin at
   all: the mounted official instance brings its own SDK copy, so none of it is
   part of a consumer install.
-- **Support window.** The source targets dsh **0.3.0-alpha.1**, with peers
-  `^0.3.0-alpha.1` and Cordis `~4.2.0-alpha.4`. Use Cordis `4.2.0-alpha.4`,
-  `cordis-plugin-loader` `1.2.0-alpha.4` and schemastery `~3.20.0-alpha.4`.
+- **Support window.** The source targets dsh **0.4.0-alpha.1**, with peers
+  `^0.4.0-alpha.1` and Cordis `~4.2.2-alpha.4`. Use Cordis `4.2.2-alpha.4`,
+  `cordis-plugin-loader` `1.2.2-alpha.4` and schemastery `~3.20.2-alpha.4`.
   Match upstream's Node engine `^24.22.3 || >=26.13.1`. The runtime preflight
   refuses out-of-range hosts. Keep one generation across direct and transitive
   dsh packages. `verify:package` checks the manifest and lockfile, and
-  `node scripts/verify-generation.mjs 0.3.0-alpha.1` checks a fresh resolution.
+  `node scripts/verify-generation.mjs 0.4.0-alpha.1` checks a fresh resolution.
 - **What the generation publishes.** The mounted instance contributes a
   literal `mcp:<server>` system-prompt section (the server's `initialize`
   instructions, `interpolate:false`) and an `mcpResources` provider; the
@@ -426,10 +427,12 @@ same new tarball in a fresh home with the selected CLI and verify the profile
 bundle and installed version. Use a writable checkout, pnpm on PATH and
 registry access. Set `DSH_ANCHOR_CLI` to the exact CLI from the pre-tag checklist.
 
-- M1 waits for the synced fixture and both session snapshots, then sends
+- M1 waits for the synced fixture and three session snapshots, then sends
   distinct prompts to a loopback DeepSeek Messages endpoint. Both fixture
   tools must appear in the enabled workspace and no fixture tool may appear
-  in the other. A missing model request, timeout or mismatch fails the job.
+  in the other workspace or the unassigned session sharing that directory.
+  Reversing the switches must reverse visibility in the same two sessions.
+  A missing model request, timeout or mismatch fails the job.
   The capture retains only the workspace label, model and tool names.
 - M0 verifies the inventory icon, revision conflict, credential redaction,
   tool synchronization before and after a host restart, and workspace edits.

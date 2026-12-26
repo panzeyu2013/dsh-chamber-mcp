@@ -18,7 +18,6 @@ import type { AgentApplier, ServerStateInput } from '../../src/agents.js'
 import type { UpstreamMcpClient } from '../../src/upstream.js'
 import type { SeatDeps, ServerSeat } from '../../src/server-fiber.js'
 import type { McpScopeDoc, ServerDef } from '../../src/shared/model.js'
-import type { WorkspaceLike } from '../../src/workspace.js'
 import type { CaptureSnapshot } from '../../src/facade.js'
 import { FakeSeat, type FakeSeatOptions } from './fake-seat.js'
 import { makeLogger, type CapturingLogger, type LoggedLine } from './fixture-kit.js'
@@ -133,7 +132,6 @@ function fakeCredentials(deleteRecordGate?: Promise<void>): CredentialProvider {
 interface BootManagerOptions {
   doc?: McpScopeDoc
   agents?: Agent[]
-  workspaces?: readonly WorkspaceLike[]
   /** Per-server fake-seat behavior. */
   seat?: FakeSeatOptions | ((serverName: string) => FakeSeatOptions)
   /** Read-only official-plane conflict pre-check. */
@@ -168,7 +166,6 @@ export interface BootedManager {
   docs: McpScopeDoc[]
   setDoc(next: McpScopeDoc): void
   setAgents(next: Agent[]): void
-  setWorkspaces(next: readonly WorkspaceLike[]): void
   /** Wait until the manager created the seat of one server. */
   waitSeat(serverName: string): Promise<FakeSeat>
   dispose(): Promise<void>
@@ -212,7 +209,6 @@ export async function bootManager(options: BootManagerOptions = {}): Promise<Boo
   const lines = logger.lines
   let doc = options.doc ?? emptyDoc()
   let agents = options.agents ?? []
-  let workspaces = options.workspaces ?? []
   const seats = new Map<string, FakeSeat>()
   const seatHistory: FakeSeat[] = []
   const applier = (options.applier ?? new RecordingApplier()) as RecordingApplier
@@ -222,7 +218,7 @@ export async function bootManager(options: BootManagerOptions = {}): Promise<Boo
     list: () => [...agents],
     get: (id: string) => agents.find((agent) => agent.id === id),
   } as never)
-  ctx.provide('workspaceRegistry', { list: () => [...workspaces] } as never)
+  ctx.provide('workspaceRegistry', { list: () => [], resolveBySession: () => undefined } as never)
   ctx.provide('credentials', { ...fakeCredentials(options.deleteRecordGate), ...options.credentials } as never)
   if (options.mcpManager !== undefined) ctx.provide('mcpManager', options.mcpManager as never)
 
@@ -264,9 +260,6 @@ export async function bootManager(options: BootManagerOptions = {}): Promise<Boo
     },
     setAgents(next: Agent[]): void {
       agents = next
-    },
-    setWorkspaces(next: readonly WorkspaceLike[]): void {
-      workspaces = next
     },
     async waitSeat(serverName: string): Promise<FakeSeat> {
       await waitFor(() => seats.has(serverName), 'seat for ' + serverName)

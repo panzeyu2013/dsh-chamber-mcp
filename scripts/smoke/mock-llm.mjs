@@ -8,7 +8,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 export async function startMock(port, logPath) {
   const turns = []
-  const prompts = { on: 'Reply pong ' + randomUUID(), off: 'Reply pong ' + randomUUID() }
+  // Match the most recent marker when the conversation includes earlier turns.
+  const prompts = Object.fromEntries(['granted', 'revoked', 'unassigned', 'off', 'on'].map(key => [key, 'Reply pong ' + randomUUID()]))
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/v1/messages') {
       res.writeHead(404).end()
@@ -19,8 +20,9 @@ export async function startMock(port, logPath) {
       req.setEncoding('utf8')
       for await (const chunk of req) body += chunk
       const { model, messages, tools = [] } = JSON.parse(body)
-      const workspace = Object.keys(prompts).find((key) => messages.some((message) =>
-        message.role === 'user' && JSON.stringify(message.content).includes(prompts[key])))
+      const workspace = messages.toReversed().filter(message => message.role === 'user')
+        .map(message => Object.keys(prompts).find(key => JSON.stringify(message.content).includes(prompts[key])))
+        .find(Boolean)
       // Title generation also sees the prompt but has no tools.
       const names = tools.map((tool) => tool.name)
       const record = { workspace, model, tools: names }

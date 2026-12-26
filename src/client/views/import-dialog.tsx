@@ -14,15 +14,20 @@ import {
   sourceLabelKey,
   sourceStateMessage,
   summarizeImportResults,
-  workspaceCountOf,
+  importTargets,
 } from '../import-flow.js'
-import type { ImportDialogState } from '../import-flow.js'
+import type { WorkspaceItem } from '../workspaces.js'
+import type { ImportDialogState, ImportScope } from '../import-flow.js'
 import type { ImportDefinitionView, ImportSourceView } from '../../shared/wire.js'
 
 export interface ImportDialogProps {
   t: SectionT
   state: ImportDialogState
   writable: boolean
+  scope: ImportScope
+  sessionId?: string
+  workspaces: readonly WorkspaceItem[]
+  onScope(scope: ImportScope): void
   onClose(): void
   onScanAgain(): void
   onTogglePick(id: string): void
@@ -68,7 +73,10 @@ function sourceView(
 ): ReactNode {
   const titleId = idPrefix + '-title-' + source.kind
   const status = sourceStateMessage(source)
-  const groups = importGroupsOf(source)
+  const held = source.state === 'read' ? source.servers.filter(item => item.blocked?.kind === 'already-imported') : []
+  const groups = importGroupsOf(source.state === 'read' && held.length
+    ? { ...source, servers: source.servers.filter(item => item.blocked?.kind !== 'already-imported') }
+    : source)
   return (
     <section
       key={source.kind}
@@ -81,6 +89,19 @@ function sourceView(
         {t(sourceLabelKey(source.kind))}
       </h3>
       <p className={styles.importSourcePath}>{source.path}</p>
+      {source.state === 'read' && source.servers.length > 0 && (
+        <div className={styles.hint}>{t('importScan.counts', {
+          available: source.servers.filter(isImportable).length,
+          conflicts: source.servers.filter(item => item.blocked?.kind === 'name-taken').length,
+          blocked: source.servers.filter(item => item.blocked && !['name-taken', 'already-imported'].includes(item.blocked.kind)).length,
+        })}</div>
+      )}
+      {held.length > 0 && (
+        <details>
+          <summary>{t('importScan.held', { count: held.length })}</summary>
+          <ul>{held.map(item => <li key={item.id}>{item.name} {item.project}</li>)}</ul>
+        </details>
+      )}
       {status !== undefined ? (
         <div
           className={source.state === 'unreadable' ? styles.fieldProblem : styles.hint}
@@ -203,6 +224,43 @@ function sourceView(
   )
 }
 
+function ScopePicker({ props, ids }: { props: ImportDialogProps; ids: readonly string[] }): ReactNode {
+  const { t, scope, onScope, workspaces, sessionId } = props
+  const byId = new Map(workspaces.map(ws => [ws.workspaceId, ws]))
+  const matches = sessionId ? ids.filter(id => byId.get(id)?.sessionIds.includes(sessionId)) : []
+  const current = scope.mode === 'current' ? scope.ids[0] : matches.length === 1 ? matches[0] : undefined
+  const label = (id: string) => {
+    const workspace = byId.get(id)
+    return workspace ? [workspace.title, workspace.path].filter(Boolean).join(' · ') || id : id
+  }
+  const selected = new Set(importTargets(scope, ids))
+
+  return (
+    <fieldset className={styles.importSource} disabled={!props.writable || props.state.phase !== 'preview' || props.state.importing}>
+      <legend className={styles.fieldLabel}>{t('importScan.scope')}</legend>
+      <select className={styles.input} aria-label={t('importScan.scope')} value={scope.mode}
+        onChange={event => {
+          const mode = event.currentTarget.value
+          if (mode === 'all' || mode === 'none') onScope({ mode })
+          if (mode === 'current' && current) onScope({ mode, ids: [current] })
+          if (mode === 'custom') onScope({ mode, ids: [] })
+        }}>
+        <option value="all">{ids.length ? t('importScan.enableAllHint', { count: ids.length }) : t('importScan.enableNoneHint')}</option>
+        <option value="none">{t('importScan.saveOnly')}</option>
+        {current && <option value="current">{t('importScan.current', { name: label(current) })}</option>}
+        <option disabled={!ids.length} value="custom">{t('importScan.custom', { count: scope.mode === 'custom' ? selected.size : 0 })}</option>
+      </select>
+      {scope.mode === 'custom' && ids.map(id => (
+        <CheckboxControl key={id} checked={selected.has(id)} label={label(id)} onChange={checked => {
+          if (checked) selected.add(id)
+          else selected.delete(id)
+          onScope({ mode: 'custom', ids: [...selected] })
+        }} />
+      ))}
+    </fieldset>
+  )
+}
+
 /** Host-file import dialog: scanning → preview (risk step inline) → results. */
 export function ImportDialog(props: ImportDialogProps): ReactNode {
   const { t, state } = props
@@ -251,7 +309,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
     previousRisk.current = 'idle'
     if (prevPhase === 'scanning' || prevScan !== state.scan) {
       const surface = primaryRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null
-      const first = surface?.querySelector<HTMLInputElement>('input[type="checkbox"]:not([disabled])')
+      const first = surface?.querySelector<HTMLInputElement>('[data-import-item] input[type="checkbox"]:not([disabled])')
       if (first !== null && first !== undefined) {
         first.focus()
         return
@@ -324,7 +382,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
             {t('importScan.result.enabledAll', { count: state.enabledWorkspaces })}
           </p>
           {state.enabledWorkspaces === 0 && (
-            <p className={styles.hint}>{t('importScan.result.enabledNone')}</p>
+            <p className={styles.hint}>{t(props.scope.mode === 'none' ? 'importScan.result.savedOnly' : 'importScan.result.enabledNone')}</p>
           )}
           <p className={styles.hint}>{t('importScan.result.futureHint')}</p>
           <p className={styles.hint}>{t('importScan.result.outsideHint')}</p>
@@ -384,7 +442,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
       body = (
         <div className={styles.field}>
           <h3 id={riskTitleId} className={styles.fieldLabel}>{t('importScan.riskTitle')}</h3>
-          <p id={riskBodyId} className={styles.hint}>{t('importScan.riskBody')}</p>
+          <p id={riskBodyId} className={styles.hint}>{t(props.scope.mode === 'none' ? 'importScan.riskDeferred' : 'importScan.riskBody')}</p>
           <p className={styles.fieldLabel}>{t('importScan.riskCommands')}</p>
           <ul id={riskCommandsId} className={styles.importCommands}>
             {commands.map((command) => (
@@ -425,18 +483,14 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
         </>
       )
     } else {
-      const workspaceCount = workspaceCountOf(state.workspaceIds)
+      const noTargets = 'ids' in props.scope && importTargets(props.scope, state.workspaceIds).length === 0
       const sameName = sameNameItemIds(state.sources)
       const items = importItemsOf(state.sources)
       const noneImportable = items.every((item) => !isImportable(item))
       body = (
         <div className={styles.importBody}>
           <p className={styles.hint}>{t('importScan.intro')}</p>
-          <p className={styles.hint}>
-            {workspaceCount > 0
-              ? t('importScan.enableAllHint', { count: workspaceCount })
-              : t('importScan.enableNoneHint')}
-          </p>
+          <ScopePicker props={props} ids={state.workspaceIds} />
           {state.stale && <InlineNotice tone="warn">{t('importScan.stale')}</InlineNotice>}
           {state.failureKey !== undefined && <InlineNotice tone="error">{t(state.failureKey)}</InlineNotice>}
           {!props.writable && <InlineNotice tone="warn">{t('state.readonly')}</InlineNotice>}
@@ -450,7 +504,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
               {t('importScan.noImportable')} {t('importScan.localHint')}
             </div>
           )}
-          {state.sources.map((source) =>
+          {state.sources.filter(source => source.state !== 'missing').map((source) =>
             sourceView(
               t,
               idPrefix,
@@ -460,6 +514,13 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
               state.importing || !props.writable,
               props.onTogglePick,
             ),
+          )}
+          {state.sources.some(source => source.state === 'missing') && (
+            <details>
+              <summary>{t('importScan.missingSources', { count: state.sources.filter(source => source.state === 'missing').length })}</summary>
+              {state.sources.filter(source => source.state === 'missing').map(source =>
+                sourceView(t, idPrefix, source, state, sameName, true, props.onTogglePick))}
+            </details>
           )}
         </div>
       )
@@ -488,7 +549,7 @@ export function ImportDialog(props: ImportDialogProps): ReactNode {
             ref={primaryRef}
             type="button"
             className={cx(styles.button, styles.buttonPrimary)}
-            disabled={state.picks.size === 0 || state.importing || !props.writable}
+            disabled={state.picks.size === 0 || noTargets || state.importing || !props.writable}
             aria-busy={state.importing || undefined}
             onClick={() => {
               if (commands.length > 0) props.onEnterRisk()

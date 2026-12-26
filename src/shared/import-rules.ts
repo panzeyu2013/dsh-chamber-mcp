@@ -1,5 +1,5 @@
 /**
- * Browser-safe pure rules for the Codex / Claude Code MCP import feature.
+ * Browser-safe pure rules for the host-file MCP import feature.
  *
  * This module has no Node or third-party runtime imports so the host scanner,
  * the client controller and the client runtime can share one predicate layer.
@@ -11,6 +11,7 @@ import { SERVER_NAME_PATTERN } from './defaults.js'
 import { RESERVED_OVERRIDE_KEYS } from './model.js'
 import {
   IMPORT_BLOCK_KINDS,
+  IMPORT_SOURCE_KINDS,
   type ImportBlockKind,
   type ImportBlockView,
   type ImportDefinitionView,
@@ -475,7 +476,7 @@ function validImportSource(raw: unknown, expectedKind: ImportSourceKind, ids: Se
     return false
   }
   for (const item of raw.servers) {
-    // A pick identifies exactly one definition across BOTH sources.
+    // A pick identifies exactly one definition across all sources.
     if (!isImportItemView(item) || ids.has(item.id)) return false
     ids.add(item.id)
   }
@@ -487,9 +488,12 @@ export function isImportScanView(raw: unknown): raw is ImportScanView {
   if (!isRecord(raw) || raw.v !== 1) return false
   if (Object.keys(raw).some(key => key !== 'v' && key !== 'workspaceIds' && key !== 'sources')) return false
   if (!validateWorkspaceIds(raw.workspaceIds).ok) return false
-  if (!Array.isArray(raw.sources) || raw.sources.length !== 2) return false
+  // Accept the original two-source response during a staggered client update.
+  if (!Array.isArray(raw.sources) || (raw.sources.length !== 2 && raw.sources.length !== IMPORT_SOURCE_KINDS.length)) return false
   const ids = new Set<string>()
-  if (!validImportSource(raw.sources[0], 'codex', ids) || !validImportSource(raw.sources[1], 'claude-code', ids)) return false
+  for (const [index, source] of raw.sources.entries()) {
+    if (!validImportSource(source, IMPORT_SOURCE_KINDS[index]!, ids)) return false
+  }
   if (ids.size > IMPORT_LIMITS.totalItems) return false
   return importUtf8Bytes(JSON.stringify(raw)) <= IMPORT_LIMITS.responseBytes
 }

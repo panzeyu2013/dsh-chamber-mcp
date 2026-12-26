@@ -14,9 +14,9 @@ changelog, gate) is fine. Runbook: `docs/RELEASE.md`.
 
 Upstream generation: the `@deepseek-ai/dsh-*` devDependencies pin **one
 generation** — the compile-time surface and the CI guard — while the peer range
-declares the ONE line that was verified; here both are **dsh `0.3.0-alpha.1`**
-(cordis `4.2.0-alpha.4`, `cordis-plugin-loader` `1.2.0-alpha.4`, schemastery
-`~3.20.0-alpha.4`). The multi-line window is closed: **0.2.5 is frozen as the
+declares the ONE line that was verified; here both are **dsh `0.4.0-alpha.1`**
+(cordis `4.2.2-alpha.4`, `cordis-plugin-loader` `1.2.2-alpha.4`, schemastery
+`~3.20.2-alpha.4`). The multi-line window is closed: **0.2.5 is frozen as the
 last release of the old line** and the tree carries no compatibility shims for
 older generations. Do not mix generations in the dev tree, and do not pin the
 umbrella's own version when its internals resolve past it. The live smoke boots
@@ -41,7 +41,7 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   wire mapping), `log.ts` (the one host logger surface + sanitizer),
   `agents.ts` + `delegation.ts` (the ONLY per-agent fan-out and the subagent
   narrowing), `routes.ts`, `schema.ts`, `workspace.ts`, `import-host.ts`
-  (read-only Codex/Claude user-config scanner + singleton HMAC importer:
+  (read-only user-config scanner + singleton HMAC importer:
   injectable I/O/environment/name/workspace ports; never writes documents or
   connects/starts servers); shared pure contract
   `src/shared/{model,defaults,wire,import-rules,oauth}.ts`
@@ -65,7 +65,7 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   (`server/transport/server-context/tools.ts`) and `client/nav-icon.ts` must
   not come back: the mounted official instance owns transport and definitions.
 - `tests/` — vitest, host + client (jsdom render flows); shared harnesses and
-  fixtures live in `tests/support/` (the 0.3.0 real-service mount recipe
+  fixtures live in `tests/support/` (the 0.4.0 real-service mount recipe
   `mount-real.ts`; `agent-kit`/`manager-kit`/`fake-seat`/`fixture-kit`;
   `http-fixture.ts`; `runtime-fixtures.ts`/`settings-scope.ts`; the section
   harnesses; per-test `setup.ts` and `wait.ts` helpers), the spawnable stdio server in
@@ -86,7 +86,7 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   `build.mjs` builds both entries. `verify-package.mjs` (pack, contents, consumer
   types, host entry, bundle purity, client artifact, determinism);
   `verify-generation.mjs` (scratch-tree typecheck against the declared line —
-  `node scripts/verify-generation.mjs 0.3.0-alpha.1`, no `--pin` while it is the
+  `node scripts/verify-generation.mjs 0.4.0-alpha.1`, no `--pin` while it is the
   dev pin); `release-notes.mjs`; `release-guard.mjs` (fail-closed Release rerun
   guard); `verify-workflow-action-pins.mjs`; `smoke/`
   (live M0/M1 drivers, transcripts under `.smoke/`).
@@ -98,6 +98,9 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 
 ## Invariants (do not break)
 
+- Resolve workspace membership by `workspaceRegistry.resolveBySession`. Only an
+  unaccounted subagent may follow its parent session. Never infer membership
+  from directory paths, which can be shared across workspaces.
 - Registrations are effects returning disposers; MCP tools register per agent
   scope, NEVER globally; keys follow the official `mcp__` contract; override
   presence is OWN-property (`Object.hasOwn`, so prototype-member server names
@@ -105,13 +108,13 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 - The Host MCP tab is READ-ONLY: it projects `mcpManager.list()` onto fixed
   wire fields and never calls probe/restart/authorize/sign-out, never writes the
   official settings namespace, and never registers a global tool.
-- Codex / Claude Code import is read-only on the host: `GET
-  /api/mcp-scope.imports` scans exactly two user-level files
-  (`CODEX_HOME`/`~/.codex/config.toml` and
-  `CLAUDE_CONFIG_DIR`/`~/.claude.json`; never repo `.mcp.json` or
-  `.codex/config.toml`), reads only name/type/environment_id/command/args/cwd/
-  url plus source disable markers (Codex `enabled`, Claude
-  `disabledMcpServers`) and Claude project scope markers (`projects.<dir>`) and
+- Host import is read-only. `GET /api/mcp-scope.imports` scans the fixed
+  user-level locations in README.md for Codex, Claude Code, Kimi Code, ZCode,
+  Antigravity, Cursor, VS Code and OpenCode (JSON fallback only if JSONC is
+  absent). Never scan repo configs. Read only name, transport/type, local
+  executor/environment_id, command/args/cwd/url/serverUrl, source disable
+  markers and Claude project scope markers. Shared JSON field adapters live
+  in `src/shared/import-adapters.ts`. Import connection fields only,
   never env/headers/tokens/OAuth/tool policies,
   never writes settings or credentials, never connects/starts a server, never
   returns raw parser/OS/file text beyond the bounded allowlisted import
@@ -119,8 +122,9 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   importer/HMAC key created in the plugin `apply` closure; the browser forces a
   second scan and matches id+digest before writing. Import writes only its own
   `mcp-scope` document through the existing client controller pipeline: new
-  rows plus `overrides` for EVERY currently registered workspace (including
-  0-session workspaces), clearing stale own-key `disabled[name]`, in one
+  rows plus `overrides` only for selected fresh workspace ids (default all,
+  including 0-session workspaces). Remove orphan overrides for those server names.
+  Save-only sets `disabled[name]`, other modes clear it. Use one
   revision-fenced mutate that preserves other rows/overrides/disabled. Future
   workspaces stay OFF and sessions outside every workspace stay invisible
   (limitation, no wildcard). Names are exact-only (existing rows + full
@@ -205,7 +209,7 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
   private REQUIRED event makes `validateStoredEvents` refuse the WHOLE log —
   including for the harness that wrote it. Upstream does expose a writer
   (`appendPluginRecord`: present on the 0.2.2 line and the current
-  0.3.0-alpha.1 line; absent from 0.2.0-rc.1), but this plugin deliberately
+  0.4.0-alpha.1 line; absent from 0.2.0-rc.1), but this plugin deliberately
   keeps the notice derived rather than persisted: it needs no log entry, plugin
   records are best-effort across format migrations (the owner validates restored
   data), and a write path would owe a feature-detect/format-migration story even
@@ -230,9 +234,9 @@ the CI smoke job requires `DSH_SMOKE_ANCHORS` (it hard-fails when unset).
 
 `npm run check`, `node scripts/release-notes.mjs <version>`,
 `node scripts/verify-workflow-action-pins.mjs`, and
-`node scripts/verify-generation.mjs 0.3.0-alpha.1` (no `--pin`), then the live
+`node scripts/verify-generation.mjs 0.4.0-alpha.1` (no `--pin`), then the live
 smoke (`npm run test:smoke`) **once per declared support line** — there is
-exactly one, dsh `0.3.0-alpha.1` — with `DSH_ANCHOR_CLI` pointing at that line's
+exactly one, dsh `0.4.0-alpha.1` — with `DSH_ANCHOR_CLI` pointing at that line's
 CLI (the CI smoke job requires `DSH_SMOKE_ANCHORS`). Details: `docs/RELEASE.md`.
 Run the checklist on the clean release commit; a stable tag also requires the
 real-browser pass (or an explicit maintainer waiver), a green CI run on `main`,

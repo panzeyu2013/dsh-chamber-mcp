@@ -624,3 +624,40 @@ describe('host-file import dialog and write flow', () => {
     expect(panel.textContent).toContain('beta')
   })
 })
+
+describe('workspace selection on host import', () => {
+  it.each(['all', 'none', 'current', 'custom'])('honors %s and only uses fresh workspace ids', async mode => {
+    const wsItems = WS.map((ws, i) => ({ ...ws, sessionIds: i === 0 ? ['visible'] : [] }))
+    const source = read('codex', [
+      item(ID(1), 'new', httpDef()),
+      item(ID(2), 'held', undefined, { blocked: { kind: 'already-imported' } }),
+    ])
+    let calls = 0
+    const mounted = mountSection({ servers: [], overrides: {} }, {
+      currentSessionId: () => 'visible',
+      scanServerImports: async () => ({ ok: true, value: scan(source, emptyClaude(),
+        ++calls === 1 ? ['ws-a', 'ws-b', 'gone'] : ['ws-a', 'ws-b', 'added']) }),
+    }, { wsItems })
+    await flush()
+    const panel = await openImport(mounted)
+    await waitFor(() => !!panel.querySelector('select'), 'scope picker')
+    expect(panel.querySelector('details')?.open).toBe(false)
+    expect(panel.querySelector('details')?.textContent).toContain('held')
+    const select = panel.querySelector('select')!
+    select.value = mode
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await flush()
+    if (mode === 'custom') {
+      labelCheckbox(panel, 'beta · /proj/beta').click()
+      await flush()
+      labelCheckbox(panel, 'gone').click()
+      await flush()
+    }
+    buttonByText(panel, t('importScan.import', { count: 1 }))!.click()
+    await waitFor(() => mounted.calls.writeArgs.length > 0, 'workspace write')
+    expect(mounted.calls.writeArgs[0]?.args[0]).toMatchObject({
+      ...(mode === 'none' ? { saveOnly: true } : {}),
+      workspaceIds: mode === 'custom' ? ['ws-b'] : mode === 'all' ? ['ws-a', 'ws-b', 'added'] : mode === 'current' ? ['ws-a'] : [],
+    })
+  })
+})

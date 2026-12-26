@@ -39,7 +39,7 @@ async function bootEnabled(): Promise<{
 }> {
   const h = await mountAgentHarness()
   const ws = await h.addWorkspace('a')
-  const agent = h.spawnAgent('agent-a', ws.path)
+  const agent = h.spawnAgent('agent-a', ws)
   h.overrides = { [ws.id]: { [SERVER]: true } }
   h.createAgent(agent)
   return { h, ws, agent }
@@ -104,7 +104,7 @@ describe('applier fan-out and on-demand admission', () => {
     const h = await mountAgentHarness()
     try {
       const ws = await h.addWorkspace('a')
-      const agent = h.spawnAgent('agent-a', ws.path)
+      const agent = h.spawnAgent('agent-a', ws)
       h.createAgent(agent)
       h.push(SERVER, 1, new Map([[TOOL_A, toolDef(TOOL_A)]]))
       expect(h.ctx.tools.get(TOOL_A, agent)).toBeUndefined()
@@ -122,10 +122,10 @@ describe('applier fan-out and on-demand admission', () => {
       h.overrides = { [ws.id]: { [SERVER]: true } }
       // Allow list admits one capture name (the server is not withheld), but
       // never the lazily-constructed loaded name.
-      const allowed = h.spawnAgent('agent-allow', ws.path, 'subagent', {
+      const allowed = h.spawnAgent('agent-allow', ws, 'subagent', {
         events: [descriptorEvent({ allow: [TOOL_A] })],
       })
-      const denied = h.spawnAgent('agent-deny', ws.path, 'subagent', {
+      const denied = h.spawnAgent('agent-deny', ws, 'subagent', {
         events: [descriptorEvent({ deny: [LOADED] })],
       })
       h.createAgent(allowed)
@@ -311,7 +311,7 @@ describe('applier fan-out and on-demand admission', () => {
       // A second agent in a workspace with no enable record: the server is not
       // published there, so a load from that scope fails closed.
       const wsB = await h.addWorkspace('b')
-      const agentB = h.spawnAgent('agent-b', wsB.path)
+      const agentB = h.spawnAgent('agent-b', wsB)
       h.createAgent(agentB)
       expect(() => h.admit(agentB, toolDef(LOADED))).toThrow(/is not enabled for this agent/)
       expect(h.ctx.tools.get(LOADED, agentB)).toBeUndefined()
